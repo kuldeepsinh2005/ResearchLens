@@ -1,0 +1,141 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+.env
+node_modules
+dist
+dist-ssr
+*.local
+repomix-output.xml
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+*uploads
+
+
+.env
+.env.local
+node_modules/
+dist/
+*.archive
+
+
+# ===== ResearchLens .gitignore =====
+
+# ---------- Secrets & environment ----------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials.json
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.python-version
+pip-wheel-metadata/
+
+# ---------- Testing & tooling caches ----------
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+
+# ---------- Django ----------
+*.log
+local_settings.py
+db.sqlite3
+db.sqlite3-journal
+staticfiles/
+media/
+# Keep migrations in git (do NOT ignore **/migrations/)
+
+# ---------- Celery ----------
+celerybeat-schedule
+celerybeat-schedule.*
+celerybeat.pid
+
+# ---------- Node / React / Next.js ----------
+node_modules/
+.next/
+out/
+.vite/
+.parcel-cache/
+.turbo/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.tsbuildinfo
+next-env.d.ts
+
+# ---------- Docker & local data ----------
+docker-compose.override.yml
+postgres_data/
+pgdata/
+redis_data/
+*.dump
+*.sql.gz
+backups/
+
+# ---------- Project data (scraped / generated) ----------
+# Raw scraper output may contain faculty personal data
+data/raw/
+data/scraped/
+data/exports/
+*.csv
+*.xlsx
+!tests/fixtures/*.csv
+
+# ---------- ML / NLP models & caches ----------
+models/
+*.bin
+*.safetensors
+*.gguf
+*.onnx
+.cache/
+huggingface/
+sentence_transformers/
+
+# ---------- IDEs & editors ----------
+.idea/
+.vscode/
+!.vscode/settings.example.json
+*.swp
+*.swo
+*~
+
+# ---------- OS files ----------
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- AI agent / local tooling ----------
+.antigravity/
+.agent-cache/
