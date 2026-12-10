@@ -30,6 +30,7 @@ from .serializers import (
     PublicPublicationSerializer,
 )
 from .services import (
+    _get_constraint_name,
     approve_faculty_association,
     create_manual_publication,
     get_faculty_associations_queryset,
@@ -78,7 +79,7 @@ class PublicationDetailUpdateView(generics.RetrieveUpdateAPIView):
             with transaction.atomic():
                 publication = serializer.save(last_updated_by=request.user)
         except IntegrityError as exc:
-            if "uq_publication_normalized_doi" in str(exc):
+            if _get_constraint_name(exc) == "uq_publication_normalized_doi":
                 raise ValidationError({"doi": ["A publication with this normalized DOI already exists."]}) from exc
             raise
         publication = get_public_publications_queryset().get(pk=publication.pk)

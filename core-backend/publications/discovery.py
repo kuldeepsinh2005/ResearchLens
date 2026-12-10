@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 from typing import Any
 from urllib.parse import urlparse
 
@@ -15,6 +16,13 @@ from faculty.models import FacultyProfile
 
 from .models import ApprovalStatus, MetadataSource, Publication, PublicationAuthor, VenueType
 from .services import _get_constraint_name, normalize_doi, normalize_title
+
+MAX_AUTHOR_NAME_LENGTH = 200
+MAX_PUBLISHER_LENGTH = 200
+MAX_VENUE_NAME_LENGTH = 350
+MAX_DOI_LENGTH = 255
+MAX_URL_LENGTH = 1000
+MAX_NORMALIZED_TITLE_LENGTH = 512
 
 _BIBTEX_VENUE_TYPE_MAP = {
     "article": VenueType.JOURNAL,
@@ -35,7 +43,6 @@ def _clean_bibtex_text(value: Any) -> str | None:
         return None
     text = value.strip()
     while len(text) >= 2 and text.startswith("{") and text.endswith("}"):
-        # Only strip matching outer braces if they enclose the whole string.
         depth = 0
         enclosed = True
         for idx, ch in enumerate(text):
@@ -107,6 +114,18 @@ def _is_valid_url(value: str | None) -> bool:
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
+def _is_valid_uuid(value: Any) -> bool:
+    if isinstance(value, uuid.UUID):
+        return True
+    if not isinstance(value, str):
+        return False
+    try:
+        uuid.UUID(value.strip())
+        return True
+    except (ValueError, AttributeError):
+        return False
+
+
 def _parse_keywords(raw_keywords: Any) -> list[str]:
     if isinstance(raw_keywords, list):
         return [
@@ -135,6 +154,46 @@ def _parse_positive_year(raw_year: Any) -> int | None:
             val = int(stripped)
             return val if val >= 1 else None
     return None
+
+
+def _validate_common_field_lengths(
+    *,
+    title: str | None,
+    doi: str | None,
+    venue_name: str | None,
+    publisher: str | None,
+    paper_url: str | None,
+    source_url: str,
+    authors: list[dict[str, Any]],
+    errors: list[str],
+) -> None:
+    if title and len(normalize_title(title)) > MAX_NORMALIZED_TITLE_LENGTH:
+        errors.append(
+            f"Normalized title exceeds maximum length of {MAX_NORMALIZED_TITLE_LENGTH} characters."
+        )
+    if doi and len(doi) > MAX_DOI_LENGTH:
+        errors.append(f"doi exceeds maximum length of {MAX_DOI_LENGTH} characters.")
+    if venue_name and len(venue_name) > MAX_VENUE_NAME_LENGTH:
+        errors.append(
+            f"venue_name exceeds maximum length of {MAX_VENUE_NAME_LENGTH} characters."
+        )
+    if publisher and len(publisher) > MAX_PUBLISHER_LENGTH:
+        errors.append(
+            f"publisher exceeds maximum length of {MAX_PUBLISHER_LENGTH} characters."
+        )
+    if paper_url and len(paper_url) > MAX_URL_LENGTH:
+        errors.append(
+            f"paper_url exceeds maximum length of {MAX_URL_LENGTH} characters."
+        )
+    if source_url and len(source_url) > MAX_URL_LENGTH:
+        errors.append(
+            f"source_url exceeds maximum length of {MAX_URL_LENGTH} characters."
+        )
+    for author in authors:
+        if len(author["author_name"]) > MAX_AUTHOR_NAME_LENGTH:
+            errors.append(
+                f"Author name at position {author['author_position']} exceeds maximum length of {MAX_AUTHOR_NAME_LENGTH} characters."
+            )
 
 
 def parse_bibtex_entries(bibtex_text: str) -> list[dict[str, Any]]:
@@ -206,6 +265,17 @@ def parse_bibtex_entries(bibtex_text: str) -> list[dict[str, Any]]:
             }
             for pos, name in enumerate(author_names, start=1)
         ]
+
+        _validate_common_field_lengths(
+            title=title,
+            doi=doi,
+            venue_name=venue_name,
+            publisher=publisher,
+            paper_url=paper_url,
+            source_url="",
+            authors=authors,
+            errors=errors,
+        )
 
         record = {
             "title": title,
@@ -350,11 +420,16 @@ def parse_structured_records(records: list[Any]) -> list[dict[str, Any]]:
                             errors.append("Author positions must not contain duplicates.")
                             continue
                         seen_positions.add(a_pos)
+                        fid = author_entry.get("faculty_profile_id")
+                        if fid is not None and not _is_valid_uuid(fid):
+                            errors.append(
+                                f"Invalid UUID syntax for faculty_profile_id at position {a_pos}."
+                            )
                         authors.append(
                             {
                                 "author_name": name,
                                 "author_position": a_pos,
-                                "faculty_profile_id": author_entry.get("faculty_profile_id"),
+                                "faculty_profile_id": str(fid).strip() if fid is not None else None,
                             }
                         )
                     else:
@@ -374,6 +449,17 @@ def parse_structured_records(records: list[Any]) -> list[dict[str, Any]]:
             ):
                 errors.append("author_position must be an integer >= 1.")
                 item_author_pos = None
+
+        _validate_common_field_lengths(
+            title=title,
+            doi=doi,
+            venue_name=venue_name,
+            publisher=publisher,
+            paper_url=paper_url,
+            source_url=source_url,
+            authors=authors,
+            errors=errors,
+        )
 
         record = {
             "title": title,
@@ -493,6 +579,123 @@ def preview_discovery_records(parsed_items: list[dict[str, Any]]) -> dict[str, A
     return {"summary": summary, "items": classified}
 
 
+def _resolve_importer_position(
+    *,
+    idx_key: str,
+    record: dict[str, Any],
+    faculty_profile: FacultyProfile,
+    author_positions: dict[str, int],
+) -> int | None:
+    """Resolve explicit author position for the importing faculty member or raise ValidationError."""
+    map_pos = author_positions.get(idx_key)
+    item_pos = record.get("author_position")
+    author_entry_positions = [
+        a["author_position"]
+        for a in record["authors"]
+        if a.get("faculty_profile_id") is not None
+        and str(a["faculty_profile_id"]) == str(faculty_profile.id)
+    ]
+
+    if len(author_entry_positions) > 1:
+        raise ValidationError(
+            "Duplicate faculty_profile_id for importing faculty member in author list."
+        )
+
+    explicit_positions = [
+        pos for pos in (map_pos, item_pos, *author_entry_positions) if pos is not None
+    ]
+    distinct = set(explicit_positions)
+    if len(distinct) > 1:
+        raise ValidationError(
+            "Conflicting author_position confirmations for importing faculty member."
+        )
+    if len(distinct) == 1:
+        return explicit_positions[0]
+    return None
+
+
+def _prevalidate_import_request(
+    *,
+    classified_items: list[dict[str, Any]],
+    confirmed_matches: dict[str, str],
+    author_positions: dict[str, int],
+) -> None:
+    """Validate request-wide confirmation maps and UUID syntax before any DB writes."""
+    total_items = len(classified_items)
+
+    for idx_key in confirmed_matches:
+        idx_int = int(idx_key)
+        if idx_int < 0 or idx_int >= total_items:
+            raise ValidationError(
+                {
+                    "confirmed_matches": (
+                        f"Item index {idx_key} is out of range for batch of size {total_items}."
+                    )
+                }
+            )
+
+    for idx_key in author_positions:
+        idx_int = int(idx_key)
+        if idx_int < 0 or idx_int >= total_items:
+            raise ValidationError(
+                {
+                    "author_positions": (
+                        f"Item index {idx_key} is out of range for batch of size {total_items}."
+                    )
+                }
+            )
+
+    for idx_key, selected_candidate_id in confirmed_matches.items():
+        classified = classified_items[int(idx_key)]
+        if classified["classification"] != "TITLE_YEAR_CANDIDATE":
+            raise ValidationError(
+                {
+                    "confirmed_matches": (
+                        f"Item {idx_key} is not a TITLE_YEAR_CANDIDATE and cannot use confirmed_matches."
+                    )
+                }
+            )
+        if str(selected_candidate_id) not in classified["candidate_publication_ids"]:
+            raise ValidationError(
+                {
+                    "confirmed_matches": (
+                        f"Selected publication {selected_candidate_id} is not a valid matching candidate for item {idx_key}."
+                    )
+                }
+            )
+
+    # Validate UUID syntax of all explicitly supplied faculty_profile_id values request-wide.
+    for item in classified_items:
+        record = item.get("record")
+        if not record:
+            continue
+        for author in record.get("authors", []):
+            fid = author.get("faculty_profile_id")
+            if fid is not None and not _is_valid_uuid(fid):
+                raise ValidationError(
+                    {
+                        "records": (
+                            f"Invalid UUID syntax for faculty_profile_id '{fid}' in item {item['index']}."
+                        )
+                    }
+                )
+
+
+def _format_validation_error(exc: ValidationError) -> list[str]:
+    detail = exc.detail
+    if isinstance(detail, list):
+        return [str(item) for item in detail]
+    if isinstance(detail, dict):
+        messages: list[str] = []
+        for val in detail.values():
+            if isinstance(val, list):
+                messages.extend(str(item) for item in val)
+            else:
+                messages.append(str(val))
+        return messages
+    return [str(detail)]
+
+
 def _reuse_publication_preserving_state(
     *,
     pub: Publication,
@@ -580,9 +783,16 @@ def import_discovered_records(
     confirmed_matches: dict[str, str] | None = None,
     author_positions: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Import discovery items with per-record transactions and strict state preservation."""
+    """Import discovery items with request-wide pre-validation and per-record transactions."""
     confirmed_matches = confirmed_matches or {}
     author_positions = author_positions or {}
+
+    classified_items = [classify_record(item) for item in parsed_items]
+    _prevalidate_import_request(
+        classified_items=classified_items,
+        confirmed_matches=confirmed_matches,
+        author_positions=author_positions,
+    )
 
     results: list[dict[str, Any]] = []
     counts = {
@@ -594,10 +804,9 @@ def import_discovered_records(
         "errors": 0,
     }
 
-    for parsed_item in parsed_items:
-        idx = parsed_item["index"]
+    for classified in classified_items:
+        idx = classified["index"]
         idx_key = str(idx)
-        classified = classify_record(parsed_item)
         classification = classified["classification"]
 
         if classification == "INVALID":
@@ -613,29 +822,7 @@ def import_discovered_records(
             continue
 
         record = classified["record"]
-        confirmed_pos = author_positions.get(idx_key)
-        if confirmed_pos is None:
-            confirmed_pos = record.get("author_position")
-
-        # Validate explicit confirmed_matches candidate selection before writes.
         selected_candidate_id = confirmed_matches.get(idx_key)
-        if selected_candidate_id is not None:
-            if classification != "TITLE_YEAR_CANDIDATE":
-                raise ValidationError(
-                    {
-                        "confirmed_matches": (
-                            f"Item {idx} is not a TITLE_YEAR_CANDIDATE and cannot use confirmed_matches."
-                        )
-                    }
-                )
-            if str(selected_candidate_id) not in classified["candidate_publication_ids"]:
-                raise ValidationError(
-                    {
-                        "confirmed_matches": (
-                            f"Selected publication {selected_candidate_id} is not a valid matching candidate for item {idx}."
-                        )
-                    }
-                )
 
         if classification == "TITLE_YEAR_CANDIDATE" and selected_candidate_id is None:
             counts["skipped_unconfirmed_candidates"] += 1
@@ -650,22 +837,27 @@ def import_discovered_records(
             )
             continue
 
+        try:
+            confirmed_pos = _resolve_importer_position(
+                idx_key=idx_key,
+                record=record,
+                faculty_profile=faculty_profile,
+                author_positions=author_positions,
+            )
+        except ValidationError as exc:
+            counts["errors"] += 1
+            results.append(
+                {
+                    "index": idx,
+                    "classification": classification,
+                    "action": "ERROR",
+                    "errors": _format_validation_error(exc),
+                }
+            )
+            continue
+
         if classification == "NEW":
             authors = record["authors"]
-            if confirmed_pos is None:
-                # Check if structured record explicitly linked caller on one author entry.
-                caller_positions = [
-                    a["author_position"]
-                    for a in authors
-                    if str(a.get("faculty_profile_id")) == str(faculty_profile.id)
-                ]
-                if len(caller_positions) == 1:
-                    confirmed_pos = caller_positions[0]
-                elif len(caller_positions) > 1:
-                    raise ValidationError(
-                        {"authors": f"Item {idx} links your faculty profile more than once."}
-                    )
-
             if confirmed_pos is None:
                 counts["skipped_unconfirmed_candidates"] += 1
                 results.append(
@@ -679,51 +871,70 @@ def import_discovered_records(
                 continue
 
             if confirmed_pos < 1 or confirmed_pos > len(authors):
-                raise ValidationError(
+                counts["errors"] += 1
+                results.append(
                     {
-                        "author_positions": (
+                        "index": idx,
+                        "classification": classification,
+                        "action": "ERROR",
+                        "errors": [
                             f"Selected author_position {confirmed_pos} is out of range for item {idx}."
-                        )
+                        ],
                     }
                 )
+                continue
 
-            # Validate any explicitly supplied co-author FacultyProfile IDs.
-            explicit_fac_ids: list[str] = []
-            for a in authors:
-                fid = a.get("faculty_profile_id")
-                if fid is not None:
-                    explicit_fac_ids.append(str(fid))
-            if str(faculty_profile.id) in explicit_fac_ids:
-                # Ensure caller's explicit ID matches confirmed_pos.
-                for a in authors:
-                    if (
-                        str(a.get("faculty_profile_id")) == str(faculty_profile.id)
-                        and a["author_position"] != confirmed_pos
-                    ):
-                        raise ValidationError(
-                            {
-                                "author_positions": (
-                                    f"Conflicting author_position for caller on item {idx}."
-                                )
-                            }
-                        )
-            if len(set(explicit_fac_ids)) != len(explicit_fac_ids):
-                raise ValidationError(
-                    {"authors": f"Duplicate faculty_profile_id in item {idx}."}
+            # Reject if a different faculty_profile_id was supplied at caller's confirmed_pos.
+            confirmed_author_entry = authors[confirmed_pos - 1]
+            entry_fid = confirmed_author_entry.get("faculty_profile_id")
+            if entry_fid is not None and str(entry_fid) != str(faculty_profile.id):
+                counts["errors"] += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "classification": classification,
+                        "action": "ERROR",
+                        "errors": [
+                            "Conflicting faculty_profile_id at your confirmed author position."
+                        ],
+                    }
                 )
+                continue
+
+            explicit_fac_ids = [
+                str(a["faculty_profile_id"])
+                for a in authors
+                if a.get("faculty_profile_id") is not None
+            ]
+            if len(set(explicit_fac_ids)) != len(explicit_fac_ids):
+                counts["errors"] += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "classification": classification,
+                        "action": "ERROR",
+                        "errors": [f"Duplicate faculty_profile_id in item {idx}."],
+                    }
+                )
+                continue
 
             faculty_map = {
                 str(fp.id): fp
                 for fp in FacultyProfile.objects.filter(id__in=explicit_fac_ids)
             }
             if len(faculty_map) != len(set(explicit_fac_ids)):
-                raise ValidationError(
+                counts["errors"] += 1
+                results.append(
                     {
-                        "authors": (
+                        "index": idx,
+                        "classification": classification,
+                        "action": "ERROR",
+                        "errors": [
                             f"One or more faculty_profile_id values in item {idx} do not exist."
-                        )
+                        ],
                     }
                 )
+                continue
 
             try:
                 with transaction.atomic():
@@ -796,6 +1007,17 @@ def import_discovered_records(
                                     confirmed_pos=confirmed_pos,
                                     reused_action="REUSED_EXACT_DOI",
                                 )
+                        except ValidationError as reuse_val_exc:
+                            counts["errors"] += 1
+                            results.append(
+                                {
+                                    "index": idx,
+                                    "classification": "EXACT_DOI_MATCH",
+                                    "action": "ERROR",
+                                    "errors": _format_validation_error(reuse_val_exc),
+                                }
+                            )
+                            continue
                         except IntegrityError as reuse_exc:
                             reuse_constraint = _get_constraint_name(reuse_exc)
                             if reuse_constraint in (
@@ -874,6 +1096,17 @@ def import_discovered_records(
                     confirmed_pos=confirmed_pos,
                     reused_action=reused_action,
                 )
+        except ValidationError as val_exc:
+            counts["errors"] += 1
+            results.append(
+                {
+                    "index": idx,
+                    "classification": classification,
+                    "action": "ERROR",
+                    "errors": _format_validation_error(val_exc),
+                }
+            )
+            continue
         except IntegrityError as exc:
             constraint = _get_constraint_name(exc)
             if constraint == "uq_pub_author_faculty":

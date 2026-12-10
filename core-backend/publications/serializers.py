@@ -156,7 +156,7 @@ class ManualAuthorInputSerializer(serializers.Serializer):
     author_name = serializers.CharField(
         required=True,
         allow_blank=False,
-        max_length=255,
+        max_length=200,
     )
     author_position = serializers.IntegerField(required=True, min_value=1)
     faculty_profile_id = serializers.UUIDField(
@@ -186,7 +186,7 @@ class ManualSubmitReuseSerializer(serializers.Serializer):
         required=False,
         allow_blank=True,
         allow_null=True,
-        max_length=255,
+        max_length=200,
         default=None,
     )
 
@@ -218,7 +218,7 @@ class ManualSubmitCreateSerializer(serializers.Serializer):
         required=False,
         allow_blank=True,
         allow_null=True,
-        max_length=255,
+        max_length=350,
         default=None,
     )
     venue_type = serializers.ChoiceField(
@@ -231,7 +231,7 @@ class ManualSubmitCreateSerializer(serializers.Serializer):
         required=False,
         allow_blank=True,
         allow_null=True,
-        max_length=255,
+        max_length=200,
         default=None,
     )
     keywords = serializers.ListField(
@@ -369,4 +369,15 @@ class DiscoveryImportSerializer(DiscoveryPreviewSerializer):
         }
 
     def validate_author_positions(self, value):
+        raw_map = (
+            self.initial_data.get("author_positions")
+            if isinstance(self.initial_data, dict)
+            else None
+        )
+        if isinstance(raw_map, dict):
+            for raw_k, raw_v in raw_map.items():
+                if isinstance(raw_v, bool) or not isinstance(raw_v, int):
+                    raise serializers.ValidationError(
+                        f"Position for key '{raw_k}' must be a positive integer."
+                    )
         return self._normalize_index_map(value, "author_positions")

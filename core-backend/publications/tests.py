@@ -437,10 +437,18 @@ class Module4PublicationAndAssociationAPITests(TestCase):
                 400,
             )
 
-        # Concurrent DB normalized_doi collision -> 400; unrelated IntegrityError -> re-raised
+        # Concurrent DB normalized_doi collision -> 400; missing/unrelated IntegrityError -> re-raised
+        class _FakePgError(Exception):
+            pass
+
+        pg_cause = _FakePgError("duplicate key value")
+        pg_cause.diag = MagicMock(constraint_name="uq_publication_normalized_doi")
+        doi_exc = IntegrityError("duplicate key value")
+        doi_exc.__cause__ = pg_cause
+
         with patch(
             "publications.serializers.PublicationMetadataUpdateSerializer.save",
-            side_effect=IntegrityError('duplicate key value violates unique constraint "uq_publication_normalized_doi"'),
+            side_effect=doi_exc,
         ):
             col_res = self.client.patch(
                 f"/api/v1/publications/{self.pub.id}/",
@@ -449,6 +457,18 @@ class Module4PublicationAndAssociationAPITests(TestCase):
             )
             self.assertEqual(col_res.status_code, 400)
             self.assertIn("doi", col_res.data)
+
+        # Missing constraint_name (even if message contains constraint text) -> re-raised
+        with patch(
+            "publications.serializers.PublicationMetadataUpdateSerializer.save",
+            side_effect=IntegrityError('mentions "uq_publication_normalized_doi"'),
+        ):
+            with self.assertRaises(IntegrityError):
+                self.client.patch(
+                    f"/api/v1/publications/{self.pub.id}/",
+                    {"title": "Missing Constraint Name Error"},
+                    format="json",
+                )
 
         with patch(
             "publications.serializers.PublicationMetadataUpdateSerializer.save",
@@ -1652,7 +1672,10 @@ class DiscoveryStatePreservationAndSecurityTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(res_oob.status_code, 400)
+        self.assertEqual(res_oob.status_code, 200)
+        self.assertEqual(res_oob.data["errors"], 1)
+        self.assertEqual(res_oob.data["items"][0]["action"], "ERROR")
+        self.assertEqual(Publication.objects.count(), 0)
 
     def test_state_preservation_and_idempotency_across_all_states(self):
         self.client.force_authenticate(user=self.user_a)
@@ -1765,4 +1788,356 @@ class DiscoveryStatePreservationAndSecurityTests(TestCase):
                     },
                     format="json",
                 )
+
+
+class Module6HardeningRegressionTests(TestCase):
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.user_a = User.objects.create_user(
+            email="hard.a@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_a = FacultyProfile.objects.create(
+            user=self.user_a,
+            department=self.dept,
+            full_name="Dr. Hardening A",
+            designation="Professor",
+        )
+        self.user_b = User.objects.create_user(
+            email="hard.b@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_b = FacultyProfile.objects.create(
+            user=self.user_b,
+            department=self.dept,
+            full_name="Dr. Hardening B",
+            designation="Assistant Professor",
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user_a)
+
+    def test_field_length_boundaries_across_discovery_and_manual(self):
+        # Exactly max lengths accepted (200 author_name, 200 publisher, 350 venue_name)
+        res_ok_json = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Exact Max Length Paper",
+                        "publication_year": 2025,
+                        "publisher": "P" * 200,
+                        "venue_name": "V" * 350,
+                        "authors": ["A" * 200],
+                    }
+                ],
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_ok_json.status_code, 200)
+        self.assertEqual(res_ok_json.data["created_publications"], 1)
+
+        # Max + 1 rejected per-item in JSON preview/import without DataError
+        res_bad_json = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Oversized Author",
+                        "publication_year": 2025,
+                        "authors": ["A" * 201],
+                    },
+                    {
+                        "title": "Oversized Publisher",
+                        "publication_year": 2025,
+                        "publisher": "P" * 201,
+                        "authors": ["Valid Author"],
+                    },
+                    {
+                        "title": "Oversized Venue",
+                        "publication_year": 2025,
+                        "venue_name": "V" * 351,
+                        "authors": ["Valid Author"],
+                    },
+                ],
+                "author_positions": {"0": 1, "1": 1, "2": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_bad_json.status_code, 200)
+        self.assertEqual(res_bad_json.data["errors"], 3)
+        self.assertEqual(res_bad_json.data["created_publications"], 0)
+
+        # BibTeX max+1 rejected in preview
+        bib_bad = (
+            f"@article{{b1, title={{Bib Oversized}}, year={{2025}}, "
+            f"author={{{'A' * 201}}}, publisher={{{'P' * 201}}}, journal={{{'V' * 351}}}}}"
+        )
+        res_bib = self.client.post(
+            "/api/v1/discovery/preview/", {"bibtex": bib_bad}, format="json"
+        )
+        self.assertEqual(res_bib.status_code, 200)
+        self.assertEqual(res_bib.data["summary"]["INVALID"], 1)
+        self.assertGreaterEqual(len(res_bib.data["items"][0]["errors"]), 3)
+
+        # Manual submit serializer max+1 rejected with 400; exact max accepted with 201
+        res_man_bad = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "title": "Manual Oversized",
+                "publication_year": 2025,
+                "publisher": "P" * 201,
+                "venue_name": "V" * 351,
+                "authors": [
+                    {
+                        "author_name": "A" * 201,
+                        "author_position": 1,
+                        "faculty_profile_id": str(self.fac_a.id),
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(res_man_bad.status_code, 400)
+
+        res_man_ok = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "title": "Manual Exact Max",
+                "publication_year": 2025,
+                "publisher": "P" * 200,
+                "venue_name": "V" * 350,
+                "authors": [
+                    {
+                        "author_name": "A" * 200,
+                        "author_position": 1,
+                        "faculty_profile_id": str(self.fac_a.id),
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(res_man_ok.status_code, 201)
+
+    def test_batch_prevalidation_zero_writes_and_confirmation_map_indices(self):
+        pub_ty = Publication.objects.create(title="Confirm Target", publication_year=2024)
+        unrelated = Publication.objects.create(title="Other Target", publication_year=2020)
+
+        # Out-of-range, negative, malformed indices, wrong value type, invalid candidate -> 400 & zero writes
+        bad_payloads = [
+            {
+                "records": [{"title": "Should Not Commit", "publication_year": 2025, "authors": ["Dr. Hardening A"]}],
+                "author_positions": {"0": 1, "5": 1},
+            },
+            {
+                "records": [{"title": "Should Not Commit", "publication_year": 2025, "authors": ["Dr. Hardening A"]}],
+                "author_positions": {"-1": 1},
+            },
+            {
+                "records": [{"title": "Should Not Commit", "publication_year": 2025, "authors": ["Dr. Hardening A"]}],
+                "author_positions": {"abc": 1},
+            },
+            {
+                "records": [{"title": "Should Not Commit", "publication_year": 2025, "authors": ["Dr. Hardening A"]}],
+                "author_positions": {"0": True},
+            },
+            {
+                "records": [
+                    {"title": "Should Not Commit", "publication_year": 2025, "authors": ["Dr. Hardening A"]},
+                    {"title": "Confirm Target", "publication_year": 2024},
+                ],
+                "author_positions": {"0": 1, "1": 1},
+                "confirmed_matches": {"1": str(unrelated.id)},
+            },
+            {
+                "records": [
+                    {"title": "Should Not Commit", "publication_year": 2025, "authors": ["Dr. Hardening A"]},
+                    {
+                        "title": "Malformed Faculty UUID",
+                        "publication_year": 2025,
+                        "authors": [{"author_name": "X", "author_position": 1, "faculty_profile_id": "bad-uuid"}],
+                    },
+                ],
+                "author_positions": {"0": 1},
+            },
+        ]
+        for payload in bad_payloads:
+            res = self.client.post("/api/v1/discovery/import/", payload, format="json")
+            self.assertEqual(res.status_code, 400, msg=f"Expected 400 for {payload}")
+            self.assertEqual(Publication.objects.filter(title="Should Not Commit").count(), 0)
+            self.assertEqual(Publication.objects.count(), 2)
+
+        # Item-level author-position error on item 1 must NOT roll back item 0
+        res_partial = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {"title": "Item 0 Persists", "publication_year": 2025, "authors": ["Dr. Hardening A"]},
+                    {"title": "Item 1 Fails Pos", "publication_year": 2025, "authors": ["Dr. Hardening A"]},
+                ],
+                "author_positions": {"0": 1, "1": 9},
+            },
+            format="json",
+        )
+        self.assertEqual(res_partial.status_code, 200)
+        self.assertEqual(res_partial.data["created_publications"], 1)
+        self.assertEqual(res_partial.data["errors"], 1)
+        self.assertEqual(Publication.objects.filter(title="Item 0 Persists").count(), 1)
+        self.assertEqual(Publication.objects.filter(title="Item 1 Fails Pos").count(), 0)
+        self.assertEqual(pub_ty.authors.count(), 0)
+
+    def test_author_identity_via_explicit_faculty_id_and_faculty_id_validation(self):
+        # 1. NEW record with explicit importer faculty_profile_id (no author_positions map needed)
+        res_new = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Explicit Importer ID New",
+                        "publication_year": 2025,
+                        "authors": [
+                            {"author_name": "External First", "author_position": 1},
+                            {
+                                "author_name": "Dr. Hardening A",
+                                "author_position": 2,
+                                "faculty_profile_id": str(self.fac_a.id),
+                            },
+                        ],
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res_new.status_code, 200)
+        self.assertEqual(res_new.data["created_publications"], 1)
+        new_pub = Publication.objects.get(title="Explicit Importer ID New")
+        self.assertEqual(
+            PublicationAuthor.objects.get(publication=new_pub, faculty=self.fac_a).author_position,
+            2,
+        )
+
+        # 2. Existing DOI match with explicit importer faculty_profile_id
+        pub_doi = Publication.objects.create(
+            title="Existing DOI Explicit ID", doi="10.4321/EXPLICIT", publication_year=2024
+        )
+        PublicationAuthor.objects.create(
+            publication=pub_doi, faculty=None, author_name="Slot 1", author_position=1
+        )
+        res_doi = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Existing DOI Explicit ID",
+                        "doi": "10.4321/EXPLICIT",
+                        "publication_year": 2024,
+                        "authors": [
+                            {
+                                "author_name": "Dr. Hardening A",
+                                "author_position": 1,
+                                "faculty_profile_id": str(self.fac_a.id),
+                            }
+                        ],
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res_doi.status_code, 200)
+        self.assertEqual(res_doi.data["items"][0]["action"], "REUSED_EXACT_DOI")
+
+        # 3. Confirmed TITLE_YEAR_CANDIDATE with explicit importer faculty_profile_id
+        pub_ty = Publication.objects.create(title="Existing TY Explicit ID", publication_year=2023)
+        PublicationAuthor.objects.create(
+            publication=pub_ty, faculty=None, author_name="Slot 1", author_position=1
+        )
+        res_ty = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Existing TY Explicit ID",
+                        "publication_year": 2023,
+                        "authors": [
+                            {
+                                "author_name": "Dr. Hardening A",
+                                "author_position": 1,
+                                "faculty_profile_id": str(self.fac_a.id),
+                            }
+                        ],
+                    }
+                ],
+                "confirmed_matches": {"0": str(pub_ty.id)},
+            },
+            format="json",
+        )
+        self.assertEqual(res_ty.status_code, 200)
+        self.assertEqual(res_ty.data["items"][0]["action"], "REUSED_CONFIRMED_TITLE_YEAR")
+
+        # 4. Nonexistent UUID, duplicate faculty IDs, conflicting position, and impersonation -> item ERRORs
+        res_bad_ids = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Nonexistent Faculty UUID",
+                        "publication_year": 2025,
+                        "authors": [
+                            {
+                                "author_name": "Dr. Hardening A",
+                                "author_position": 1,
+                                "faculty_profile_id": str(self.fac_a.id),
+                            },
+                            {
+                                "author_name": "Ghost",
+                                "author_position": 2,
+                                "faculty_profile_id": "00000000-0000-0000-0000-000000000099",
+                            },
+                        ],
+                    },
+                    {
+                        "title": "Duplicate Faculty ID",
+                        "publication_year": 2025,
+                        "authors": [
+                            {
+                                "author_name": "Dr. Hardening A",
+                                "author_position": 1,
+                                "faculty_profile_id": str(self.fac_a.id),
+                            },
+                            {
+                                "author_name": "Dr. Hardening A Again",
+                                "author_position": 2,
+                                "faculty_profile_id": str(self.fac_a.id),
+                            },
+                        ],
+                    },
+                    {
+                        "title": "Conflicting Position",
+                        "publication_year": 2025,
+                        "authors": [
+                            {"author_name": "Ext", "author_position": 1},
+                            {
+                                "author_name": "Dr. Hardening A",
+                                "author_position": 2,
+                                "faculty_profile_id": str(self.fac_a.id),
+                            },
+                        ],
+                    },
+                    {
+                        "title": "Impersonation Attempt",
+                        "publication_year": 2025,
+                        "authors": [
+                            {
+                                "author_name": "Dr. Hardening B",
+                                "author_position": 1,
+                                "faculty_profile_id": str(self.fac_b.id),
+                            }
+                        ],
+                    },
+                ],
+                "author_positions": {"2": 1, "3": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_bad_ids.status_code, 200)
+        self.assertEqual(res_bad_ids.data["errors"], 4)
+        self.assertEqual(res_bad_ids.data["created_publications"], 0)
 

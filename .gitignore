@@ -140,3 +140,4 @@ desktop.ini
 .antigravity/
 .agent-cache/
 audit_bundle.txt
+*_bundle.txt
