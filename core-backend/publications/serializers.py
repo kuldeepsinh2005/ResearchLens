@@ -3,7 +3,7 @@
 from rest_framework import serializers
 
 from .models import MetadataSource, Publication, PublicationAuthor, VenueType
-from .services import normalize_doi
+from .services import normalize_doi, normalize_title
 
 
 class PublicAuthorSerializer(serializers.ModelSerializer):
@@ -74,6 +74,16 @@ class PublicationMetadataUpdateSerializer(serializers.ModelSerializer):
             "paper_url",
             "source_url",
         )
+
+    def validate_title(self, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("Title cannot be blank.")
+        if len(normalize_title(cleaned)) > 512:
+            raise serializers.ValidationError(
+                "Normalized title exceeds maximum length of 512 characters."
+            )
+        return cleaned
 
     def validate_publication_year(self, value: int) -> int:
         if value < 1:
@@ -263,6 +273,10 @@ class ManualSubmitCreateSerializer(serializers.Serializer):
         cleaned = value.strip()
         if not cleaned:
             raise serializers.ValidationError("title cannot be blank.")
+        if len(normalize_title(cleaned)) > 512:
+            raise serializers.ValidationError(
+                "Normalized title exceeds maximum length of 512 characters."
+            )
         return cleaned
 
     def validate_doi(self, value):

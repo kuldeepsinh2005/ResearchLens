@@ -31,7 +31,7 @@ def normalize_title(title: str | None) -> str:
     no_punct = re.sub(r"[^\w\s]", " ", lowercased)
     no_underscores = no_punct.replace("_", " ")
     collapsed = re.sub(r"\s+", " ", no_underscores).strip()
-    return collapsed[:512]
+    return collapsed
 
 
 def get_public_publications_queryset():
@@ -105,34 +105,26 @@ def filter_public_publications_queryset(queryset, params):
         queryset = queryset.filter(venue_type=venue_type)
 
     department = (params.get("department") or "").strip()
-    if department:
-        dept_filter = {
+    faculty = (params.get("faculty") or "").strip()
+    if department or faculty:
+        author_filter = {
             "authors__approval_status": ApprovalStatus.APPROVED,
             "authors__is_removed": False,
             "authors__faculty__is_active": True,
             "authors__faculty__user__is_active": True,
             "authors__faculty__department__is_active": True,
         }
-        try:
-            dept_filter["authors__faculty__department_id"] = uuid.UUID(department)
-        except ValueError:
-            dept_filter["authors__faculty__department__code__iexact"] = department
-        queryset = queryset.filter(**dept_filter).distinct()
-
-    faculty = (params.get("faculty") or "").strip()
-    if faculty:
-        try:
-            faculty_uuid = uuid.UUID(faculty)
-        except ValueError as exc:
-            raise ValidationError({"faculty": "faculty must be a valid UUID."}) from exc
-        queryset = queryset.filter(
-            authors__faculty_id=faculty_uuid,
-            authors__approval_status=ApprovalStatus.APPROVED,
-            authors__is_removed=False,
-            authors__faculty__is_active=True,
-            authors__faculty__user__is_active=True,
-            authors__faculty__department__is_active=True,
-        ).distinct()
+        if department:
+            try:
+                author_filter["authors__faculty__department_id"] = uuid.UUID(department)
+            except ValueError:
+                author_filter["authors__faculty__department__code__iexact"] = department
+        if faculty:
+            try:
+                author_filter["authors__faculty_id"] = uuid.UUID(faculty)
+            except ValueError as exc:
+                raise ValidationError({"faculty": "faculty must be a valid UUID."}) from exc
+        queryset = queryset.filter(**author_filter).distinct()
 
     return queryset
 

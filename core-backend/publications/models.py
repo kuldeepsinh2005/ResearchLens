@@ -41,7 +41,7 @@ class PublicationQuerySet(models.QuerySet):
         if "title" in kwargs:
             raw_title = kwargs["title"]
             if raw_title is None or isinstance(raw_title, str):
-                kwargs["normalized_title"] = normalize_title(raw_title)
+                kwargs["normalized_title"] = normalize_title(raw_title)[:512]
         return super().update(**kwargs)
 
     def bulk_create(self, objs, *args, **kwargs):
@@ -127,7 +127,7 @@ class Publication(models.Model):
         if self.doi is not None:
             self.doi = self.doi.strip() or None
         self.normalized_doi = normalize_doi(self.doi)
-        self.normalized_title = normalize_title(self.title)
+        self.normalized_title = normalize_title(self.title)[:512]
 
     def clean(self):
         self.apply_normalization()

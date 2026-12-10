@@ -2350,6 +2350,172 @@ class Module7PublicationSearchAndFilterTests(TestCase):
         self.assertEqual(res_combo.data["count"], 1)
         self.assertEqual(res_combo.data["results"][0]["id"], str(self.pub1.id))
 
+    def test_combined_department_and_faculty_filter_matches_same_association(self):
+        coauthored_pub = Publication.objects.create(
+            title="Joint CE and IT Research",
+            publication_year=2025,
+            venue_type="JOURNAL",
+        )
+        PublicationAuthor.objects.create(
+            publication=coauthored_pub,
+            faculty=self.fac_ce,
+            author_name="Dr. CE Researcher",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+        PublicationAuthor.objects.create(
+            publication=coauthored_pub,
+            faculty=self.fac_it,
+            author_name="Dr. IT Researcher",
+            author_position=2,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+
+        # 1. department=CE returns the publication
+        res_ce = self.client.get("/api/v1/publications/?department=CE")
+        self.assertIn(str(coauthored_pub.id), [p["id"] for p in res_ce.data["results"]])
+
+        # 2. faculty=<Faculty A UUID> returns the publication
+        res_fac_a = self.client.get(f"/api/v1/publications/?faculty={self.fac_ce.id}")
+        self.assertIn(str(coauthored_pub.id), [p["id"] for p in res_fac_a.data["results"]])
+
+        # 3. department=CE&faculty=<Faculty A UUID> returns the publication
+        res_ce_a = self.client.get(
+            f"/api/v1/publications/?department=CE&faculty={self.fac_ce.id}"
+        )
+        self.assertIn(
+            str(coauthored_pub.id),
+            [p["id"] for p in res_ce_a.data["results"]],
+        )
+
+        # 4. department=IT&faculty=<Faculty B UUID> returns the publication
+        res_it_b = self.client.get(
+            f"/api/v1/publications/?department=IT&faculty={self.fac_it.id}"
+        )
+        self.assertIn(
+            str(coauthored_pub.id),
+            [p["id"] for p in res_it_b.data["results"]],
+        )
+
+        # 5. department=CE&faculty=<Faculty B UUID> returns zero results
+        res_ce_b = self.client.get(
+            f"/api/v1/publications/?department=CE&faculty={self.fac_it.id}"
+        )
+        self.assertEqual(res_ce_b.status_code, 200)
+        self.assertEqual(res_ce_b.data["results"], [])
+
+        # 6. department=IT&faculty=<Faculty A UUID> returns zero results
+        res_it_a = self.client.get(
+            f"/api/v1/publications/?department=IT&faculty={self.fac_ce.id}"
+        )
+        self.assertEqual(res_it_a.status_code, 200)
+        self.assertEqual(res_it_a.data["results"], [])
+
+    def test_normalized_title_length_validation_across_discovery_manual_and_update(self):
+        self.client.force_authenticate(user=self.user_ce)
+
+        exact_512 = "a" * 512
+        over_512 = "a" * 513
+        nfkd_expanding = "ﬃ" * 200  # 200 raw chars -> 600 normalized chars ("ffi" * 200)
+
+        # 1 & 2. Exact 512 normalized chars accepted in discovery import & manual submit
+        res_disc_512 = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": exact_512,
+                        "publication_year": 2025,
+                        "authors": ["Dr. CE Researcher"],
+                    }
+                ],
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_disc_512.status_code, 200)
+        self.assertEqual(res_disc_512.data["created_publications"], 1)
+
+        res_man_512 = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "title": "B" * 512,
+                "publication_year": 2024,
+                "authors": [
+                    {
+                        "author_name": "Dr. CE Researcher",
+                        "author_position": 1,
+                        "faculty_profile_id": str(self.fac_ce.id),
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(res_man_512.status_code, 201)
+
+        # 3 & 4. Over-512 and NFKD-expanding (<512 raw, >512 normalized) rejected in preview
+        res_preview = self.client.post(
+            "/api/v1/discovery/preview/",
+            {
+                "records": [
+                    {"title": over_512, "publication_year": 2025, "authors": ["Dr. CE Researcher"]},
+                    {"title": nfkd_expanding, "publication_year": 2025, "authors": ["Dr. CE Researcher"]},
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res_preview.status_code, 200)
+        self.assertEqual(res_preview.data["summary"]["INVALID"], 2)
+
+        # 5 & 6. Rejected per-item in discovery import without creating publications
+        before_count = Publication.objects.count()
+        res_disc_bad = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {"title": over_512, "publication_year": 2025, "authors": ["Dr. CE Researcher"]},
+                    {"title": nfkd_expanding, "publication_year": 2025, "authors": ["Dr. CE Researcher"]},
+                ],
+                "author_positions": {"0": 1, "1": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_disc_bad.status_code, 200)
+        self.assertEqual(res_disc_bad.data["errors"], 2)
+        self.assertEqual(res_disc_bad.data["created_publications"], 0)
+        self.assertEqual(Publication.objects.count(), before_count)
+
+        # 7. Manual submission and metadata PATCH reject both oversized and NFKD-expanding titles
+        for bad_title in (over_512, nfkd_expanding):
+            res_man_bad = self.client.post(
+                "/api/v1/publications/manual-submit/",
+                {
+                    "title": bad_title,
+                    "publication_year": 2025,
+                    "authors": [
+                        {
+                            "author_name": "Dr. CE Researcher",
+                            "author_position": 1,
+                            "faculty_profile_id": str(self.fac_ce.id),
+                        }
+                    ],
+                },
+                format="json",
+            )
+            self.assertEqual(res_man_bad.status_code, 400)
+
+            res_patch_bad = self.client.patch(
+                f"/api/v1/publications/{self.pub1.id}/",
+                {"title": bad_title},
+                format="json",
+            )
+            self.assertEqual(res_patch_bad.status_code, 400)
+
+        self.pub1.refresh_from_db()
+        self.assertEqual(self.pub1.title, "Graph Neural Networks for Security")
+
     def test_request_wide_nonexistent_faculty_id_and_canonical_index_aliases(self):
         self.client.force_authenticate(user=self.user_ce)
         pub_doi = Publication.objects.create(

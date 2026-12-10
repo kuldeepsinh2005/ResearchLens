@@ -172,6 +172,18 @@ export const authApi = {
 
 export const departmentsApi = {
   listPublic: (params = {}) => apiRequest(`/departments/${toQueryString(params)}`),
+  listAllPublic: async () => {
+    const collected = [];
+    let page = 1;
+    while (true) {
+      const res = await apiRequest(`/departments/${toQueryString({ page })}`);
+      const items = res?.results || [];
+      collected.push(...items);
+      if (!res?.next) break;
+      page += 1;
+    }
+    return collected;
+  },
   listAdmin: (params = {}) =>
     apiRequest(`/departments/${toQueryString(params)}`, { auth: true }),
   create: (payload) =>

@@ -15,10 +15,18 @@ export default function FacultyDirectoryPage() {
   const [error, setError] = useState("");
 
   useEffect(() => {
+    let active = true;
     departmentsApi
-      .listPublic({ page: 1 })
-      .then((res) => setDepartments(res?.results || []))
-      .catch(() => setDepartments([]));
+      .listAllPublic()
+      .then((list) => {
+        if (active) setDepartments(list);
+      })
+      .catch(() => {
+        if (active) setDepartments([]);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {

@@ -26,10 +26,18 @@ export default function PublicationsPage() {
   const page = Number(searchParams.get("page") || "1") || 1;
 
   useEffect(() => {
+    let active = true;
     departmentsApi
-      .listPublic()
-      .then((res) => setDepartments(res?.results || []))
-      .catch(() => setDepartments([]));
+      .listAllPublic()
+      .then((list) => {
+        if (active) setDepartments(list);
+      })
+      .catch(() => {
+        if (active) setDepartments([]);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
