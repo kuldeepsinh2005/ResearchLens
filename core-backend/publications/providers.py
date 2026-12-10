@@ -359,7 +359,9 @@ class OpenAlexClient:
             if isinstance(primary_location, dict)
             else None
         )
-        paper_url = landing_url or raw_doi
+        paper_url = landing_url or (
+            f"https://doi.org/{normalized_doi_val}" if normalized_doi_val else None
+        )
         source_url = _clean_str(item.get("id")) or ""
 
         authors: list[dict[str, Any]] = []

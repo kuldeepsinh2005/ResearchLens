@@ -787,9 +787,17 @@ class ManualPublicationSubmissionTests(TestCase):
         self.assertEqual(res_gap.status_code, 400)
 
         # Concurrent uq_publication_normalized_doi collision -> 400
+        class _FakePgError(Exception):
+            pass
+
+        pg_cause = _FakePgError("duplicate key value")
+        pg_cause.diag = MagicMock(constraint_name="uq_publication_normalized_doi")
+        doi_exc = IntegrityError("duplicate key value")
+        doi_exc.__cause__ = pg_cause
+
         with patch(
             "publications.models.Publication.objects.create",
-            side_effect=IntegrityError('duplicate key value violates unique constraint "uq_publication_normalized_doi"'),
+            side_effect=doi_exc,
         ):
             res_col = self.client.post(
                 "/api/v1/publications/manual-submit/",
@@ -809,6 +817,56 @@ class ManualPublicationSubmissionTests(TestCase):
             )
             self.assertEqual(res_col.status_code, 400)
             self.assertIn("doi", res_col.data)
+
+        # Missing constraint_name (even if message contains constraint text) -> re-raised
+        no_diag_exc = IntegrityError('mentions "uq_publication_normalized_doi" in message')
+        with patch(
+            "publications.models.Publication.objects.create",
+            side_effect=no_diag_exc,
+        ):
+            with self.assertRaises(IntegrityError):
+                self.client.post(
+                    "/api/v1/publications/manual-submit/",
+                    {
+                        "title": "Unidentified IntegrityError",
+                        "doi": "10.9999/unidentified",
+                        "publication_year": 2024,
+                        "authors": [
+                            {
+                                "author_name": "Dr. Submitter A",
+                                "author_position": 1,
+                                "faculty_profile_id": str(self.fac_a.id),
+                            }
+                        ],
+                    },
+                    format="json",
+                )
+
+        # Unrecognized constraint_name -> re-raised
+        other_cause = _FakePgError("other constraint failed")
+        other_cause.diag = MagicMock(constraint_name="some_other_constraint")
+        other_exc = IntegrityError("other constraint failed")
+        other_exc.__cause__ = other_cause
+        with patch(
+            "publications.models.Publication.objects.create",
+            side_effect=other_exc,
+        ):
+            with self.assertRaises(IntegrityError):
+                self.client.post(
+                    "/api/v1/publications/manual-submit/",
+                    {
+                        "title": "Other Constraint Error",
+                        "publication_year": 2024,
+                        "authors": [
+                            {
+                                "author_name": "Dr. Submitter A",
+                                "author_position": 1,
+                                "faculty_profile_id": str(self.fac_a.id),
+                            }
+                        ],
+                    },
+                    format="json",
+                )
 
     def test_workflow_a_reuse_existing_publication(self):
         pub = Publication.objects.create(
@@ -904,4 +962,336 @@ class ManualPublicationSubmissionTests(TestCase):
         self.assertEqual(res_append.status_code, 200)
         self.assertEqual(res_append.data["author_position"], 2)
         self.assertEqual(res_append.data["approval_status"], ApprovalStatus.APPROVED)
+
+    def test_manual_submit_null_and_invalid_routing(self):
+        self.client.force_authenticate(user=self.user_a)
+
+        # 1. Explicit existing_publication_id: null -> routes to Workflow B (201)
+        res_null = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "existing_publication_id": None,
+                "title": "Null Reuse Routes To Create",
+                "publication_year": 2025,
+                "authors": [
+                    {
+                        "author_name": "Dr. Submitter A",
+                        "author_position": 1,
+                        "faculty_profile_id": str(self.fac_a.id),
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(res_null.status_code, 201)
+        created_pub_id = res_null.data["publication"]["id"]
+
+        # 2. Omitted existing_publication_id -> routes to Workflow B (201)
+        res_omitted = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "title": "Omitted Reuse Routes To Create",
+                "publication_year": 2025,
+                "authors": [
+                    {
+                        "author_name": "Dr. Submitter A",
+                        "author_position": 1,
+                        "faculty_profile_id": str(self.fac_a.id),
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(res_omitted.status_code, 201)
+
+        # 3. Valid existing_publication_id -> routes to Workflow A (200)
+        res_valid = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": created_pub_id},
+            format="json",
+        )
+        self.assertEqual(res_valid.status_code, 200)
+        self.assertEqual(str(res_valid.data["publication"]["id"]), str(created_pub_id))
+
+        # 4. Invalid non-null existing_publication_id -> 400 (bad UUID) / 404 (missing UUID)
+        res_bad_uuid = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": "not-a-uuid"},
+            format="json",
+        )
+        self.assertEqual(res_bad_uuid.status_code, 400)
+
+        res_missing_uuid = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": "00000000-0000-0000-0000-000000000099"},
+            format="json",
+        )
+        self.assertEqual(res_missing_uuid.status_code, 404)
+
+
+class OpenAlexPaperUrlAndProviderEdgeCaseTests(TestCase):
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.faculty_user = User.objects.create_user(
+            email="edge.fac@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        FacultyProfile.objects.create(
+            user=self.faculty_user,
+            department=self.dept,
+            full_name="Dr. Edge Faculty",
+            designation="Professor",
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.faculty_user)
+
+    def _mock_httpx(self, fake_get):
+        fake_client = MagicMock()
+        fake_client.get.side_effect = fake_get
+        fake_cm = MagicMock()
+        fake_cm.__enter__.return_value = fake_client
+        fake_cm.__exit__.return_value = False
+        return patch("publications.providers.httpx.Client", return_value=fake_cm)
+
+    def test_openalex_paper_url_fallback_variants(self):
+        from publications.providers import OpenAlexClient
+
+        client = OpenAlexClient()
+
+        # 1. Landing URL present
+        item_with_landing = client._normalize_item(
+            {
+                "id": "https://openalex.org/W1",
+                "title": "Landing Present",
+                "doi": "https://doi.org/10.1000/LANDING",
+                "primary_location": {"landing_page_url": "https://publisher.example/paper/1"},
+            }
+        )
+        self.assertEqual(item_with_landing["paper_url"], "https://publisher.example/paper/1")
+        self.assertEqual(item_with_landing["source_url"], "https://openalex.org/W1")
+
+        # 2. Landing URL absent, DOI present -> https://doi.org/<normalized_doi>
+        item_doi_only = client._normalize_item(
+            {
+                "id": "https://openalex.org/W2",
+                "title": "DOI Only",
+                "doi": "DOI: 10.1000/ONLY.DOI",
+                "primary_location": {},
+            }
+        )
+        self.assertEqual(item_doi_only["paper_url"], "https://doi.org/10.1000/only.doi")
+        self.assertEqual(item_doi_only["source_url"], "https://openalex.org/W2")
+
+        # 3. Both landing URL and DOI absent -> paper_url is None
+        item_neither = client._normalize_item(
+            {
+                "id": "https://openalex.org/W3",
+                "title": "Neither URL",
+                "primary_location": None,
+            }
+        )
+        self.assertIsNone(item_neither["paper_url"])
+        self.assertEqual(item_neither["source_url"], "https://openalex.org/W3")
+
+    def test_independent_provider_clients_edge_cases(self):
+        from publications.providers import CrossrefClient, OpenAlexClient
+
+        cr = CrossrefClient()
+        oa = OpenAlexClient()
+
+        # No results (404)
+        def get_404(url, params=None):
+            r = MagicMock()
+            r.status_code = 404
+            return r
+
+        with self._mock_httpx(get_404):
+            self.assertEqual(cr.search(doi="10.1000/missing"), ([], None))
+            self.assertEqual(oa.search(doi="10.1000/missing"), ([], None))
+
+        # HTTP 503 error
+        def get_503(url, params=None):
+            r = MagicMock()
+            r.status_code = 503
+            return r
+
+        with self._mock_httpx(get_503):
+            c_res, c_warn = cr.search(query="test")
+            o_res, o_warn = oa.search(query="test")
+            self.assertEqual(c_res, [])
+            self.assertIn("503", c_warn)
+            self.assertEqual(o_res, [])
+            self.assertIn("503", o_warn)
+
+        # Connection failure
+        def get_connect_err(url, params=None):
+            raise httpx.ConnectError("connection refused")
+
+        with self._mock_httpx(get_connect_err):
+            c_res, c_warn = cr.search(query="test")
+            o_res, o_warn = oa.search(query="test")
+            self.assertEqual(c_res, [])
+            self.assertIsNotNone(c_warn)
+            self.assertEqual(o_res, [])
+            self.assertIsNotNone(o_warn)
+
+        # Malformed JSON
+        def get_bad_json(url, params=None):
+            r = MagicMock()
+            r.status_code = 200
+            r.json.side_effect = ValueError("Expecting value")
+            return r
+
+        with self._mock_httpx(get_bad_json):
+            c_res, c_warn = cr.search(query="test")
+            o_res, o_warn = oa.search(query="test")
+            self.assertEqual(c_res, [])
+            self.assertIn("malformed JSON", c_warn)
+            self.assertEqual(o_res, [])
+            self.assertIn("malformed JSON", o_warn)
+
+        # Unexpected structure (non-dict payload)
+        def get_bad_struct(url, params=None):
+            r = MagicMock()
+            r.status_code = 200
+            r.json.return_value = ["unexpected-list"]
+            return r
+
+        with self._mock_httpx(get_bad_struct):
+            c_res, c_warn = cr.search(query="test")
+            o_res, o_warn = oa.search(query="test")
+            self.assertEqual(c_res, [])
+            self.assertIn("unexpected", c_warn)
+            self.assertEqual(o_res, [])
+            self.assertIn("unexpected", o_warn)
+
+        # Incomplete/invalid item metadata filtered or defaulted safely
+        def get_incomplete_items(url, params=None):
+            r = MagicMock()
+            r.status_code = 200
+            if "crossref.org" in url:
+                r.json.return_value = {
+                    "message": {
+                        "items": [
+                            {"title": []},  # missing title -> skipped
+                            {
+                                "title": ["Valid Partial Crossref"],
+                                "published-print": {"date-parts": [["bad-year"]]},
+                                "author": ["not-a-dict", {"given": "A", "family": "B"}],
+                            },
+                        ]
+                    }
+                }
+            else:
+                r.json.return_value = {
+                    "results": [
+                        {"id": "https://openalex.org/W0"},  # missing title -> skipped
+                        {
+                            "id": "https://openalex.org/W9",
+                            "title": "Valid Partial OpenAlex",
+                            "publication_year": "not-an-int",
+                            "publication_date": "invalid-date",
+                            "authorships": ["bad-entry", {"author": {"display_name": "C D"}}],
+                        },
+                    ]
+                }
+            return r
+
+        with self._mock_httpx(get_incomplete_items):
+            c_res, c_warn = cr.search(query="partial")
+            o_res, o_warn = oa.search(query="partial")
+            self.assertIsNone(c_warn)
+            self.assertEqual(len(c_res), 1)
+            self.assertIsNone(c_res[0]["publication_year"])
+            self.assertEqual(len(c_res[0]["authors"]), 1)
+
+            self.assertIsNone(o_warn)
+            self.assertEqual(len(o_res), 1)
+            self.assertIsNone(o_res[0]["publication_year"])
+            self.assertIsNone(o_res[0]["publication_date"])
+            self.assertEqual(len(o_res[0]["authors"]), 1)
+
+    def test_combined_provider_matrix_and_no_db_writes(self):
+        # 1. Both providers return no results
+        def both_empty(url, params=None):
+            r = MagicMock()
+            r.status_code = 200
+            r.json.return_value = (
+                {"message": {"items": []}} if "crossref.org" in url else {"results": []}
+            )
+            return r
+
+        with self._mock_httpx(both_empty):
+            res = self.client.post(
+                "/api/v1/publications/enrichment/search/",
+                {"query": "nonexistent paper"},
+                format="json",
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["candidates"], [])
+        self.assertEqual(res.data["warnings"], [])
+
+        # 2. Crossref HTTP 500 while OpenAlex succeeds
+        def crossref_http_err(url, params=None):
+            r = MagicMock()
+            if "crossref.org" in url:
+                r.status_code = 500
+                return r
+            r.status_code = 200
+            r.json.return_value = {
+                "results": [{"id": "https://openalex.org/W1", "title": "OA Only"}]
+            }
+            return r
+
+        with self._mock_httpx(crossref_http_err):
+            res = self.client.post(
+                "/api/v1/publications/enrichment/search/",
+                {"query": "OA Only"},
+                format="json",
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.data["candidates"]), 1)
+        self.assertEqual(res.data["candidates"][0]["metadata_source"], MetadataSource.OPENALEX)
+        self.assertEqual(len(res.data["warnings"]), 1)
+        self.assertEqual(res.data["warnings"][0]["provider"], MetadataSource.CROSSREF)
+
+        # 3. OpenAlex malformed JSON while Crossref succeeds
+        def openalex_bad_json(url, params=None):
+            r = MagicMock()
+            r.status_code = 200
+            if "crossref.org" in url:
+                r.json.return_value = {"message": {"items": [{"title": ["CR Only"]}]}}
+                return r
+            r.json.side_effect = ValueError("bad json")
+            return r
+
+        with self._mock_httpx(openalex_bad_json):
+            res = self.client.post(
+                "/api/v1/publications/enrichment/search/",
+                {"query": "CR Only"},
+                format="json",
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.data["candidates"]), 1)
+        self.assertEqual(res.data["candidates"][0]["metadata_source"], MetadataSource.CROSSREF)
+        self.assertEqual(len(res.data["warnings"]), 1)
+        self.assertEqual(res.data["warnings"][0]["provider"], MetadataSource.OPENALEX)
+
+        # 4. Both providers fail -> controlled 200 with 2 warnings and empty candidates
+        def both_fail(url, params=None):
+            if "crossref.org" in url:
+                raise httpx.TimeoutException("timeout")
+            r = MagicMock()
+            r.status_code = 502
+            return r
+
+        with self._mock_httpx(both_fail):
+            res = self.client.post(
+                "/api/v1/publications/enrichment/search/",
+                {"query": "both fail"},
+                format="json",
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["candidates"], [])
+        self.assertEqual(len(res.data["warnings"]), 2)
+        self.assertEqual(Publication.objects.count(), 0)
 

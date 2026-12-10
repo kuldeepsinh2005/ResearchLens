@@ -644,7 +644,7 @@ exist.
 
 # Module 5 --- Manual publication submission & metadata enrichment
 
-**Status: Next (Pending)**
+**Status: Completed**
 
 ## Objective
 

@@ -236,8 +236,7 @@ def reuse_existing_publication_for_faculty(
             )
     except IntegrityError as exc:
         constraint = _get_constraint_name(exc)
-        msg = str(exc)
-        if constraint == "uq_pub_author_faculty" or "uq_pub_author_faculty" in msg:
+        if constraint == "uq_pub_author_faculty":
             existing = PublicationAuthor.objects.filter(
                 publication_id=publication_id,
                 faculty=faculty_profile,
@@ -247,7 +246,7 @@ def reuse_existing_publication_for_faculty(
             raise ValidationError(
                 {"detail": "Faculty association already exists for this publication."}
             ) from exc
-        if constraint == "uq_pub_author_position" or "uq_pub_author_position" in msg:
+        if constraint == "uq_pub_author_position":
             raise ValidationError(
                 {"author_position": "This author position is already taken."}
             ) from exc
@@ -334,11 +333,7 @@ def create_manual_publication(*, faculty_profile, user, validated_data: dict):
             return publication
     except IntegrityError as exc:
         constraint = _get_constraint_name(exc)
-        msg = str(exc)
-        if (
-            constraint == "uq_publication_normalized_doi"
-            or "uq_publication_normalized_doi" in msg
-        ):
+        if constraint == "uq_publication_normalized_doi":
             existing = (
                 Publication.objects.filter(normalized_doi=doi_val).first()
                 if doi_val
@@ -348,11 +343,11 @@ def create_manual_publication(*, faculty_profile, user, validated_data: dict):
             if existing is not None:
                 detail["existing_publication_id"] = str(existing.id)
             raise ValidationError(detail) from exc
-        if constraint == "uq_pub_author_faculty" or "uq_pub_author_faculty" in msg:
+        if constraint == "uq_pub_author_faculty":
             raise ValidationError(
                 {"authors": "Duplicate faculty member in author list."}
             ) from exc
-        if constraint == "uq_pub_author_position" or "uq_pub_author_position" in msg:
+        if constraint == "uq_pub_author_position":
             raise ValidationError(
                 {"authors": "Duplicate author_position in author list."}
             ) from exc

@@ -136,7 +136,7 @@ class ManualPublicationSubmitView(APIView):
         except FacultyProfile.DoesNotExist as exc:
             raise NotFound("Faculty profile not found for this user.") from exc
 
-        if "existing_publication_id" in request.data:
+        if request.data.get("existing_publication_id") is not None:
             serializer = ManualSubmitReuseSerializer(data=request.data)
             serializer.is_valid(raise_exception=True)
             association = reuse_existing_publication_for_faculty(
