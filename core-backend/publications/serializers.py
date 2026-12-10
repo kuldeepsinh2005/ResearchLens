@@ -359,7 +359,12 @@ class DiscoveryImportSerializer(DiscoveryPreviewSerializer):
                 raise serializers.ValidationError(
                     {field_name: f"Keys must be non-negative integer item indices (got '{raw_key}')."}
                 )
-            normalized[key_str] = val
+            canonical_key = str(int(key_str))
+            if canonical_key in normalized:
+                raise serializers.ValidationError(
+                    {field_name: f"Duplicate item index '{canonical_key}' in {field_name}."}
+                )
+            normalized[canonical_key] = val
         return normalized
 
     def validate_confirmed_matches(self, value):

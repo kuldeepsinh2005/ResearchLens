@@ -2072,27 +2072,11 @@ class Module6HardeningRegressionTests(TestCase):
         self.assertEqual(res_ty.status_code, 200)
         self.assertEqual(res_ty.data["items"][0]["action"], "REUSED_CONFIRMED_TITLE_YEAR")
 
-        # 4. Nonexistent UUID, duplicate faculty IDs, conflicting position, and impersonation -> item ERRORs
+        # 4. Duplicate faculty IDs, conflicting position, and impersonation -> item ERRORs
         res_bad_ids = self.client.post(
             "/api/v1/discovery/import/",
             {
                 "records": [
-                    {
-                        "title": "Nonexistent Faculty UUID",
-                        "publication_year": 2025,
-                        "authors": [
-                            {
-                                "author_name": "Dr. Hardening A",
-                                "author_position": 1,
-                                "faculty_profile_id": str(self.fac_a.id),
-                            },
-                            {
-                                "author_name": "Ghost",
-                                "author_position": 2,
-                                "faculty_profile_id": "00000000-0000-0000-0000-000000000099",
-                            },
-                        ],
-                    },
                     {
                         "title": "Duplicate Faculty ID",
                         "publication_year": 2025,
@@ -2133,11 +2117,139 @@ class Module6HardeningRegressionTests(TestCase):
                         ],
                     },
                 ],
-                "author_positions": {"2": 1, "3": 1},
+                "author_positions": {"1": 1, "2": 1},
             },
             format="json",
         )
         self.assertEqual(res_bad_ids.status_code, 200)
-        self.assertEqual(res_bad_ids.data["errors"], 4)
+        self.assertEqual(res_bad_ids.data["errors"], 3)
         self.assertEqual(res_bad_ids.data["created_publications"], 0)
+
+    def test_request_wide_nonexistent_faculty_id_and_canonical_index_aliases(self):
+        pub_doi = Publication.objects.create(
+            title="DOI Reuse Target", doi="10.9090/PREVAL", publication_year=2024
+        )
+        PublicationAuthor.objects.create(
+            publication=pub_doi, faculty=None, author_name="Slot 1", author_position=1
+        )
+        pub_ty = Publication.objects.create(
+            title="TY Reuse Target", publication_year=2023
+        )
+        PublicationAuthor.objects.create(
+            publication=pub_ty, faculty=None, author_name="Slot 1", author_position=1
+        )
+
+        initial_pub_count = Publication.objects.count()
+        initial_author_count = PublicationAuthor.objects.count()
+        ghost_uuid = "00000000-0000-0000-0000-000000000099"
+
+        # 1. Earlier valid record + later nonexistent faculty UUID -> 400 & zero DB writes
+        res_new_ghost = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Earlier Valid Record",
+                        "publication_year": 2025,
+                        "authors": ["Dr. Hardening A"],
+                    },
+                    {
+                        "title": "Later Ghost Faculty Record",
+                        "publication_year": 2025,
+                        "authors": [
+                            {"author_name": "Dr. Hardening A", "author_position": 1},
+                            {
+                                "author_name": "Ghost",
+                                "author_position": 2,
+                                "faculty_profile_id": ghost_uuid,
+                            },
+                        ],
+                    },
+                ],
+                "author_positions": {"0": 1, "1": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_new_ghost.status_code, 400)
+        self.assertEqual(Publication.objects.count(), initial_pub_count)
+        self.assertEqual(PublicationAuthor.objects.count(), initial_author_count)
+
+        # 2. Nonexistent faculty UUID on EXACT_DOI_MATCH and TITLE_YEAR_CANDIDATE -> 400 & zero writes
+        res_doi_ghost = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "DOI Reuse Target",
+                        "doi": "10.9090/PREVAL",
+                        "publication_year": 2024,
+                        "authors": [
+                            {
+                                "author_name": "Ghost",
+                                "author_position": 1,
+                                "faculty_profile_id": ghost_uuid,
+                            }
+                        ],
+                    }
+                ],
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_doi_ghost.status_code, 400)
+        self.assertEqual(PublicationAuthor.objects.count(), initial_author_count)
+
+        res_ty_ghost = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "TY Reuse Target",
+                        "publication_year": 2023,
+                        "authors": [
+                            {
+                                "author_name": "Ghost",
+                                "author_position": 1,
+                                "faculty_profile_id": ghost_uuid,
+                            }
+                        ],
+                    }
+                ],
+                "confirmed_matches": {"0": str(pub_ty.id)},
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_ty_ghost.status_code, 400)
+        self.assertEqual(PublicationAuthor.objects.count(), initial_author_count)
+
+        # 3. Duplicate canonical index aliases ("0" and "00") in author_positions & confirmed_matches -> 400
+        res_dup_pos_alias = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Alias Test",
+                        "publication_year": 2025,
+                        "authors": ["Dr. Hardening A"],
+                    }
+                ],
+                "author_positions": {"0": 1, "00": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_dup_pos_alias.status_code, 400)
+        self.assertEqual(Publication.objects.count(), initial_pub_count)
+
+        res_dup_match_alias = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [{"title": "TY Reuse Target", "publication_year": 2023}],
+                "confirmed_matches": {"0": str(pub_ty.id), "00": str(pub_ty.id)},
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_dup_match_alias.status_code, 400)
+        self.assertEqual(PublicationAuthor.objects.count(), initial_author_count)
 

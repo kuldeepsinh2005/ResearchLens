@@ -664,21 +664,42 @@ def _prevalidate_import_request(
                 }
             )
 
-    # Validate UUID syntax of all explicitly supplied faculty_profile_id values request-wide.
+    # Validate UUID syntax and existence of all explicitly supplied faculty_profile_id values request-wide.
+    referenced_faculty_ids: set[str] = set()
     for item in classified_items:
         record = item.get("record")
         if not record:
             continue
         for author in record.get("authors", []):
             fid = author.get("faculty_profile_id")
-            if fid is not None and not _is_valid_uuid(fid):
-                raise ValidationError(
-                    {
-                        "records": (
-                            f"Invalid UUID syntax for faculty_profile_id '{fid}' in item {item['index']}."
-                        )
-                    }
-                )
+            if fid is not None:
+                if not _is_valid_uuid(fid):
+                    raise ValidationError(
+                        {
+                            "records": (
+                                f"Invalid UUID syntax for faculty_profile_id '{fid}' in item {item['index']}."
+                            )
+                        }
+                    )
+                referenced_faculty_ids.add(str(uuid.UUID(str(fid).strip())))
+
+    if referenced_faculty_ids:
+        existing_faculty_ids = {
+            str(fid)
+            for fid in FacultyProfile.objects.filter(
+                id__in=referenced_faculty_ids
+            ).values_list("id", flat=True)
+        }
+        missing_faculty_ids = sorted(referenced_faculty_ids - existing_faculty_ids)
+        if missing_faculty_ids:
+            raise ValidationError(
+                {
+                    "records": (
+                        "Referenced faculty_profile_id values do not exist: "
+                        + ", ".join(missing_faculty_ids)
+                    )
+                }
+            )
 
 
 def _format_validation_error(exc: ValidationError) -> list[str]:
