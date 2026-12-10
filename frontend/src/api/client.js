@@ -1,10 +1,244 @@
 export const API_BASE_URL =
-  import.meta.env.VITE_API_URL || "http://localhost:8000/api/v1";
+  import.meta.env.VITE_API_BASE_URL ||
+  import.meta.env.VITE_API_URL ||
+  "http://localhost:8000/api/v1";
+
+const ACCESS_KEY = "researchlens_access_token";
+const REFRESH_KEY = "researchlens_refresh_token";
+
+let refreshPromise = null;
+let authFailureHandler = null;
+
+export function setAuthFailureHandler(handler) {
+  authFailureHandler = handler;
+}
+
+export function getAccessToken() {
+  return localStorage.getItem(ACCESS_KEY);
+}
+
+export function getRefreshToken() {
+  return localStorage.getItem(REFRESH_KEY);
+}
+
+export function setTokens({ access, refresh }) {
+  if (access) localStorage.setItem(ACCESS_KEY, access);
+  if (refresh) localStorage.setItem(REFRESH_KEY, refresh);
+}
+
+export function clearTokens() {
+  localStorage.removeItem(ACCESS_KEY);
+  localStorage.removeItem(REFRESH_KEY);
+}
+
+export class ApiError extends Error {
+  constructor(message, status, data = null) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.data = data;
+  }
+}
+
+export function formatApiError(err, fallback = "An unexpected error occurred.") {
+  if (!err) return fallback;
+  const data = err.data;
+  if (typeof data === "string" && data.trim()) return data;
+  if (data && typeof data === "object") {
+    if (typeof data.detail === "string") return data.detail;
+    const parts = [];
+    for (const [key, val] of Object.entries(data)) {
+      if (Array.isArray(val)) {
+        parts.push(`${key}: ${val.join(", ")}`);
+      } else if (typeof val === "string") {
+        parts.push(`${key}: ${val}`);
+      } else if (val && typeof val === "object") {
+        parts.push(`${key}: ${JSON.stringify(val)}`);
+      }
+    }
+    if (parts.length > 0) return parts.join(" | ");
+  }
+  return err.message || fallback;
+}
+
+async function performRefresh() {
+  const refresh = getRefreshToken();
+  if (!refresh) {
+    clearTokens();
+    if (authFailureHandler) authFailureHandler();
+    throw new ApiError("Session expired. Please log in again.", 401);
+  }
+
+  const response = await fetch(`${API_BASE_URL}/auth/refresh/`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ refresh }),
+  });
+
+  if (!response.ok) {
+    clearTokens();
+    if (authFailureHandler) authFailureHandler();
+    throw new ApiError("Session expired. Please log in again.", 401);
+  }
+
+  const data = await response.json();
+  setTokens({ access: data.access, refresh: data.refresh });
+  return data.access;
+}
+
+async function getValidRefreshedToken() {
+  if (!refreshPromise) {
+    refreshPromise = performRefresh().finally(() => {
+      refreshPromise = null;
+    });
+  }
+  return refreshPromise;
+}
+
+export async function apiRequest(
+  path,
+  { method = "GET", body = null, auth = false, _retry = false } = {}
+) {
+  const headers = { Accept: "application/json" };
+  if (body !== null) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  if (auth) {
+    const token = getAccessToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
+
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    method,
+    headers,
+    body: body !== null ? JSON.stringify(body) : undefined,
+  });
+
+  if (response.status === 401 && auth && !_retry && getRefreshToken()) {
+    try {
+      await getValidRefreshedToken();
+      return apiRequest(path, { method, body, auth, _retry: true });
+    } catch (refreshErr) {
+      throw refreshErr;
+    }
+  }
+
+  let data = null;
+  const text = await response.text();
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = text;
+    }
+  }
+
+  if (!response.ok) {
+    const err = new ApiError(
+      `Request failed (${response.status})`,
+      response.status,
+      data
+    );
+    err.message = formatApiError(err, `Request failed (${response.status})`);
+    throw err;
+  }
+
+  return data;
+}
+
+function toQueryString(params = {}) {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && String(value).trim() !== "") {
+      search.set(key, String(value).trim());
+    }
+  }
+  const str = search.toString();
+  return str ? `?${str}` : "";
+}
 
 export async function fetchBackendHealth() {
-  const response = await fetch(`${API_BASE_URL}/health/`);
-  if (!response.ok) {
-    throw new Error(`Health check failed (${response.status})`);
-  }
-  return response.json();
+  return apiRequest("/health/");
 }
+
+export const authApi = {
+  login: (email, password) =>
+    apiRequest("/auth/login/", { method: "POST", body: { email, password } }),
+  me: () => apiRequest("/auth/me/", { auth: true }),
+};
+
+export const departmentsApi = {
+  listPublic: (params = {}) => apiRequest(`/departments/${toQueryString(params)}`),
+  listAdmin: (params = {}) =>
+    apiRequest(`/departments/${toQueryString(params)}`, { auth: true }),
+  create: (payload) =>
+    apiRequest("/departments/", { method: "POST", body: payload, auth: true }),
+  update: (id, payload) =>
+    apiRequest(`/departments/${id}/`, { method: "PATCH", body: payload, auth: true }),
+  activate: (id) =>
+    apiRequest(`/departments/${id}/activate/`, { method: "POST", auth: true }),
+  deactivate: (id) =>
+    apiRequest(`/departments/${id}/deactivate/`, { method: "POST", auth: true }),
+};
+
+export const facultyApi = {
+  listPublic: (params = {}) => apiRequest(`/faculty/${toQueryString(params)}`),
+  getPublicDetail: (id) => apiRequest(`/faculty/${id}/`),
+  getPublicPublications: (id, params = {}) =>
+    apiRequest(`/faculty/${id}/publications/${toQueryString(params)}`),
+  getMe: () => apiRequest("/faculty/me/", { auth: true }),
+  updateMe: (payload) =>
+    apiRequest("/faculty/me/", { method: "PATCH", body: payload, auth: true }),
+  getMyPublications: (params = {}) =>
+    apiRequest(`/faculty/me/publications/${toQueryString(params)}`, { auth: true }),
+};
+
+export const publicationsApi = {
+  listPublic: (params = {}) => apiRequest(`/publications/${toQueryString(params)}`),
+  getPublicDetail: (id) => apiRequest(`/publications/${id}/`),
+  updateMetadata: (id, payload) =>
+    apiRequest(`/publications/${id}/`, { method: "PATCH", body: payload, auth: true }),
+  approveAssociation: (id) =>
+    apiRequest(`/publications/${id}/association/approve/`, { method: "POST", auth: true }),
+  rejectAssociation: (id) =>
+    apiRequest(`/publications/${id}/association/reject/`, { method: "POST", auth: true }),
+  removeAssociation: (id) =>
+    apiRequest(`/publications/${id}/association/remove/`, { method: "POST", auth: true }),
+  restoreAssociation: (id) =>
+    apiRequest(`/publications/${id}/association/restore/`, { method: "POST", auth: true }),
+  enrichmentSearch: (payload) =>
+    apiRequest("/publications/enrichment/search/", {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }),
+  manualSubmit: (payload) =>
+    apiRequest("/publications/manual-submit/", {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }),
+};
+
+export const discoveryApi = {
+  preview: (payload) =>
+    apiRequest("/discovery/preview/", { method: "POST", body: payload, auth: true }),
+  importRecords: (payload) =>
+    apiRequest("/discovery/import/", { method: "POST", body: payload, auth: true }),
+};
+
+export const adminFacultyApi = {
+  list: (params = {}) =>
+    apiRequest(`/admin/faculty/${toQueryString(params)}`, { auth: true }),
+  onboard: (payload) =>
+    apiRequest("/admin/faculty/", { method: "POST", body: payload, auth: true }),
+  update: (id, payload) =>
+    apiRequest(`/admin/faculty/${id}/`, { method: "PATCH", body: payload, auth: true }),
+  deactivate: (id) =>
+    apiRequest(`/admin/faculty/${id}/deactivate/`, { method: "POST", auth: true }),
+  reactivate: (id) =>
+    apiRequest(`/admin/faculty/${id}/reactivate/`, { method: "POST", auth: true }),
+};

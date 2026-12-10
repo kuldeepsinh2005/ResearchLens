@@ -1,0 +1,649 @@
+import { useCallback, useEffect, useState } from "react";
+import { adminFacultyApi, departmentsApi } from "../api/client.js";
+import AlertBanner from "../components/AlertBanner.jsx";
+import PaginationControls from "../components/PaginationControls.jsx";
+import { useAuth } from "../context/AuthContext.jsx";
+
+export default function AdminWorkspacePage() {
+  const { user } = useAuth();
+  const isSuperAdmin = user?.role === "SUPER_ADMIN";
+
+  const [departments, setDepartments] = useState([]);
+  const [facultyData, setFacultyData] = useState({ count: 0, results: [], next: null, previous: null });
+  const [facultyPage, setFacultyPage] = useState(1);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+
+  // Department form (SUPER_ADMIN only)
+  const [newDept, setNewDept] = useState({ code: "", name: "" });
+  const [editingDeptId, setEditingDeptId] = useState(null);
+  const [editDeptForm, setEditDeptForm] = useState({ code: "", name: "" });
+
+  // Faculty onboarding form
+  const [onboardForm, setOnboardForm] = useState({
+    email: "",
+    password: "",
+    department_id: "",
+    full_name: "",
+    designation: "",
+    institutional_email: "",
+    scholar_id: "",
+    orcid: "",
+  });
+
+  // Faculty edit form
+  const [editingFacultyId, setEditingFacultyId] = useState(null);
+  const [editFacultyForm, setEditFacultyForm] = useState({});
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const [deptRes, facRes] = await Promise.all([
+        departmentsApi.listAdmin({ page: 1 }),
+        adminFacultyApi.list({ page: facultyPage }),
+      ]);
+      setDepartments(deptRes?.results || []);
+      setFacultyData(facRes || { count: 0, results: [] });
+    } catch (err) {
+      setError(err.message || "Failed to load admin workspace data.");
+    } finally {
+      setLoading(false);
+    }
+  }, [facultyPage]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const handleCreateDept = async (e) => {
+    e.preventDefault();
+    setError("");
+    setSuccess("");
+    try {
+      await departmentsApi.create({
+        code: newDept.code.trim().toUpperCase(),
+        name: newDept.name.trim(),
+      });
+      setNewDept({ code: "", name: "" });
+      setSuccess("Department created.");
+      await loadData();
+    } catch (err) {
+      setError(err.message || "Failed to create department.");
+    }
+  };
+
+  const handleSaveDept = async (e, deptId) => {
+    e.preventDefault();
+    setError("");
+    setSuccess("");
+    try {
+      await departmentsApi.update(deptId, {
+        code: editDeptForm.code.trim().toUpperCase(),
+        name: editDeptForm.name.trim(),
+      });
+      setEditingDeptId(null);
+      setSuccess("Department updated.");
+      await loadData();
+    } catch (err) {
+      setError(err.message || "Failed to update department.");
+    }
+  };
+
+  const handleToggleDept = async (dept) => {
+    setError("");
+    setSuccess("");
+    try {
+      if (dept.is_active) {
+        await departmentsApi.deactivate(dept.id);
+        setSuccess(`Department ${dept.code} deactivated.`);
+      } else {
+        await departmentsApi.activate(dept.id);
+        setSuccess(`Department ${dept.code} activated.`);
+      }
+      await loadData();
+    } catch (err) {
+      setError(err.message || "Failed to update department status.");
+    }
+  };
+
+  const handleOnboardFaculty = async (e) => {
+    e.preventDefault();
+    setError("");
+    setSuccess("");
+    try {
+      const payload = {
+        email: onboardForm.email.trim(),
+        full_name: onboardForm.full_name.trim(),
+        designation: onboardForm.designation.trim(),
+        institutional_email: onboardForm.institutional_email.trim() || null,
+        scholar_id: onboardForm.scholar_id.trim() || null,
+        orcid: onboardForm.orcid.trim() || null,
+      };
+      if (onboardForm.password.trim()) {
+        payload.password = onboardForm.password;
+      }
+      if (isSuperAdmin) {
+        payload.department_id = onboardForm.department_id;
+      }
+      await adminFacultyApi.onboard(payload);
+      setOnboardForm({
+        email: "",
+        password: "",
+        department_id: "",
+        full_name: "",
+        designation: "",
+        institutional_email: "",
+        scholar_id: "",
+        orcid: "",
+      });
+      setSuccess("Faculty account and profile onboarded.");
+      await loadData();
+    } catch (err) {
+      setError(err.message || "Failed to onboard faculty.");
+    }
+  };
+
+  const openFacultyEditor = (fac) => {
+    setEditingFacultyId(fac.id);
+    setEditFacultyForm({
+      designation: fac.designation || "",
+      department_id: fac.department_id || "",
+      institutional_email: fac.institutional_email || "",
+      official_profile_url: fac.official_profile_url || "",
+      scholar_profile_url: fac.scholar_profile_url || "",
+      scholar_id: fac.scholar_id || "",
+      orcid: fac.orcid || "",
+    });
+  };
+
+  const handleSaveFaculty = async (e, facId) => {
+    e.preventDefault();
+    setError("");
+    setSuccess("");
+    try {
+      const payload = {
+        designation: editFacultyForm.designation.trim(),
+        institutional_email: editFacultyForm.institutional_email.trim() || null,
+        official_profile_url: editFacultyForm.official_profile_url.trim() || null,
+        scholar_profile_url: editFacultyForm.scholar_profile_url.trim() || null,
+        scholar_id: editFacultyForm.scholar_id.trim() || null,
+        orcid: editFacultyForm.orcid.trim() || null,
+      };
+      if (isSuperAdmin && editFacultyForm.department_id) {
+        payload.department_id = editFacultyForm.department_id;
+      }
+      await adminFacultyApi.update(facId, payload);
+      setEditingFacultyId(null);
+      setSuccess("Faculty administrative fields updated.");
+      await loadData();
+    } catch (err) {
+      setError(err.message || "Failed to update faculty.");
+    }
+  };
+
+  const handleToggleFaculty = async (fac) => {
+    setError("");
+    setSuccess("");
+    try {
+      if (fac.is_active) {
+        await adminFacultyApi.deactivate(fac.id);
+        setSuccess(`Deactivated ${fac.full_name}.`);
+      } else {
+        await adminFacultyApi.reactivate(fac.id);
+        setSuccess(`Reactivated ${fac.full_name}.`);
+      }
+      await loadData();
+    } catch (err) {
+      setError(err.message || "Failed to toggle faculty status.");
+    }
+  };
+
+  return (
+    <div className="space-y-8">
+      <div>
+        <h1 className="text-2xl font-bold text-slate-900">
+          {isSuperAdmin ? "Super Admin Workspace" : "Department Admin Workspace"}
+        </h1>
+        <p className="text-sm text-slate-600 mt-1">
+          {isSuperAdmin
+            ? "Manage departments and institution-wide faculty accounts."
+            : "Manage faculty accounts and profiles within your assigned department."}
+        </p>
+      </div>
+
+      <AlertBanner message={error} onDismiss={() => setError("")} />
+      <AlertBanner type="success" message={success} onDismiss={() => setSuccess("")} />
+
+      <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+        <h2 className="text-base font-semibold text-slate-900">
+          {isSuperAdmin ? "Departments" : "Your Department"}
+        </h2>
+
+        {isSuperAdmin && (
+          <form onSubmit={handleCreateDept} className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end text-sm">
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Code *</label>
+              <input
+                type="text"
+                required
+                maxLength={20}
+                value={newDept.code}
+                onChange={(e) => setNewDept((d) => ({ ...d, code: e.target.value }))}
+                placeholder="e.g. EC"
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-600 mb-1">Name *</label>
+              <input
+                type="text"
+                required
+                maxLength={150}
+                value={newDept.name}
+                onChange={(e) => setNewDept((d) => ({ ...d, name: e.target.value }))}
+                placeholder="Department Name"
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+              />
+            </div>
+            <button
+              type="submit"
+              className="rounded-lg bg-indigo-600 text-white px-4 py-2 font-medium hover:bg-indigo-700"
+            >
+              Create Department
+            </button>
+          </form>
+        )}
+
+        <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg">
+          {departments.map((dept) => (
+            <div key={dept.id} className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm">
+              {editingDeptId === dept.id ? (
+                <form
+                  onSubmit={(e) => handleSaveDept(e, dept.id)}
+                  className="flex flex-wrap items-center gap-2 flex-1"
+                >
+                  <input
+                    type="text"
+                    required
+                    value={editDeptForm.code}
+                    onChange={(e) => setEditDeptForm((f) => ({ ...f, code: e.target.value }))}
+                    className="rounded border border-slate-300 px-2 py-1 w-24"
+                  />
+                  <input
+                    type="text"
+                    required
+                    value={editDeptForm.name}
+                    onChange={(e) => setEditDeptForm((f) => ({ ...f, name: e.target.value }))}
+                    className="rounded border border-slate-300 px-2 py-1 flex-1 min-w-[200px]"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3 py-1 rounded bg-indigo-600 text-white text-xs font-medium"
+                  >
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingDeptId(null)}
+                    className="px-3 py-1 rounded border border-slate-300 text-xs"
+                  >
+                    Cancel
+                  </button>
+                </form>
+              ) : (
+                <>
+                  <div>
+                    <span className="font-semibold text-slate-900">{dept.code}</span> —{" "}
+                    <span>{dept.name}</span>{" "}
+                    <span
+                      className={`ml-2 px-2 py-0.5 rounded text-xs font-medium ${
+                        dept.is_active
+                          ? "bg-emerald-50 text-emerald-700"
+                          : "bg-slate-100 text-slate-600"
+                      }`}
+                    >
+                      {dept.is_active ? "Active" : "Inactive"}
+                    </span>
+                  </div>
+                  {isSuperAdmin && (
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingDeptId(dept.id);
+                          setEditDeptForm({ code: dept.code, name: dept.name });
+                        }}
+                        className="px-2.5 py-1 rounded border border-slate-300 text-xs hover:bg-slate-50"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleDept(dept)}
+                        className="px-2.5 py-1 rounded border border-slate-300 text-xs hover:bg-slate-50"
+                      >
+                        {dept.is_active ? "Deactivate" : "Activate"}
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+        <h2 className="text-base font-semibold text-slate-900">Onboard Faculty</h2>
+        <form onSubmit={handleOnboardFaculty} className="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Login Email *</label>
+            <input
+              type="email"
+              required
+              value={onboardForm.email}
+              onChange={(e) => setOnboardForm((f) => ({ ...f, email: e.target.value }))}
+              placeholder="faculty@ddu.ac.in"
+              className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">
+              Initial Password (optional, min 8)
+            </label>
+            <input
+              type="password"
+              minLength={8}
+              value={onboardForm.password}
+              onChange={(e) => setOnboardForm((f) => ({ ...f, password: e.target.value }))}
+              placeholder="Leave blank for unusable password"
+              className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+            />
+          </div>
+          {isSuperAdmin && (
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Department *</label>
+              <select
+                required
+                value={onboardForm.department_id}
+                onChange={(e) =>
+                  setOnboardForm((f) => ({ ...f, department_id: e.target.value }))
+                }
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 bg-white"
+              >
+                <option value="">Select department</option>
+                {departments
+                  .filter((d) => d.is_active)
+                  .map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.code} — {d.name}
+                    </option>
+                  ))}
+              </select>
+            </div>
+          )}
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Full Name *</label>
+            <input
+              type="text"
+              required
+              value={onboardForm.full_name}
+              onChange={(e) => setOnboardForm((f) => ({ ...f, full_name: e.target.value }))}
+              className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Designation *</label>
+            <input
+              type="text"
+              required
+              value={onboardForm.designation}
+              onChange={(e) => setOnboardForm((f) => ({ ...f, designation: e.target.value }))}
+              placeholder="Assistant Professor"
+              className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">
+              Institutional Email
+            </label>
+            <input
+              type="email"
+              value={onboardForm.institutional_email}
+              onChange={(e) =>
+                setOnboardForm((f) => ({ ...f, institutional_email: e.target.value }))
+              }
+              className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Scholar ID</label>
+            <input
+              type="text"
+              value={onboardForm.scholar_id}
+              onChange={(e) => setOnboardForm((f) => ({ ...f, scholar_id: e.target.value }))}
+              className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">ORCID</label>
+            <input
+              type="text"
+              value={onboardForm.orcid}
+              onChange={(e) => setOnboardForm((f) => ({ ...f, orcid: e.target.value }))}
+              className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+            />
+          </div>
+          <div className="flex items-end">
+            <button
+              type="submit"
+              className="w-full rounded-lg bg-indigo-600 text-white px-4 py-2 font-medium hover:bg-indigo-700"
+            >
+              Onboard Faculty
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-base font-semibold text-slate-900">
+            Faculty Accounts ({facultyData.count})
+          </h2>
+        </div>
+
+        {loading ? (
+          <div className="py-8 text-center text-sm text-slate-500">Loading faculty...</div>
+        ) : (
+          <div className="space-y-3">
+            {(facultyData.results || []).map((fac) => (
+              <div
+                key={fac.id}
+                className="rounded-lg border border-slate-200 p-4 space-y-3 text-sm"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-slate-900">
+                      {fac.full_name}{" "}
+                      <span
+                        className={`ml-2 px-2 py-0.5 rounded text-xs font-medium ${
+                          fac.is_active
+                            ? "bg-emerald-50 text-emerald-700"
+                            : "bg-rose-50 text-rose-700"
+                        }`}
+                      >
+                        {fac.is_active ? "Active" : "Inactive"}
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-500">
+                      {fac.designation} • {fac.department_code} • {fac.email}
+                    </div>
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        editingFacultyId === fac.id
+                          ? setEditingFacultyId(null)
+                          : openFacultyEditor(fac)
+                      }
+                      className="px-3 py-1 rounded border border-slate-300 text-xs hover:bg-slate-50"
+                    >
+                      {editingFacultyId === fac.id ? "Cancel" : "Edit Admin Fields"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleFaculty(fac)}
+                      className="px-3 py-1 rounded border border-slate-300 text-xs hover:bg-slate-50"
+                    >
+                      {fac.is_active ? "Deactivate" : "Reactivate"}
+                    </button>
+                  </div>
+                </div>
+
+                {editingFacultyId === fac.id && (
+                  <form
+                    onSubmit={(e) => handleSaveFaculty(e, fac.id)}
+                    className="border-t border-slate-100 pt-3 grid grid-cols-1 md:grid-cols-3 gap-3"
+                  >
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Designation
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={editFacultyForm.designation}
+                        onChange={(e) =>
+                          setEditFacultyForm((f) => ({ ...f, designation: e.target.value }))
+                        }
+                        className="w-full rounded border border-slate-300 px-2.5 py-1.5"
+                      />
+                    </div>
+                    {isSuperAdmin && (
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          Department
+                        </label>
+                        <select
+                          value={editFacultyForm.department_id}
+                          onChange={(e) =>
+                            setEditFacultyForm((f) => ({
+                              ...f,
+                              department_id: e.target.value,
+                            }))
+                          }
+                          className="w-full rounded border border-slate-300 px-2.5 py-1.5 bg-white"
+                        >
+                          {departments
+                            .filter((d) => d.is_active || d.id === editFacultyForm.department_id)
+                            .map((d) => (
+                              <option key={d.id} value={d.id}>
+                                {d.code} — {d.name}
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+                    )}
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Institutional Email
+                      </label>
+                      <input
+                        type="email"
+                        value={editFacultyForm.institutional_email}
+                        onChange={(e) =>
+                          setEditFacultyForm((f) => ({
+                            ...f,
+                            institutional_email: e.target.value,
+                          }))
+                        }
+                        className="w-full rounded border border-slate-300 px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Official Profile URL
+                      </label>
+                      <input
+                        type="url"
+                        value={editFacultyForm.official_profile_url}
+                        onChange={(e) =>
+                          setEditFacultyForm((f) => ({
+                            ...f,
+                            official_profile_url: e.target.value,
+                          }))
+                        }
+                        className="w-full rounded border border-slate-300 px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Scholar Profile URL
+                      </label>
+                      <input
+                        type="url"
+                        value={editFacultyForm.scholar_profile_url}
+                        onChange={(e) =>
+                          setEditFacultyForm((f) => ({
+                            ...f,
+                            scholar_profile_url: e.target.value,
+                          }))
+                        }
+                        className="w-full rounded border border-slate-300 px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Scholar ID
+                      </label>
+                      <input
+                        type="text"
+                        value={editFacultyForm.scholar_id}
+                        onChange={(e) =>
+                          setEditFacultyForm((f) => ({ ...f, scholar_id: e.target.value }))
+                        }
+                        className="w-full rounded border border-slate-300 px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        ORCID
+                      </label>
+                      <input
+                        type="text"
+                        value={editFacultyForm.orcid}
+                        onChange={(e) =>
+                          setEditFacultyForm((f) => ({ ...f, orcid: e.target.value }))
+                        }
+                        className="w-full rounded border border-slate-300 px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div className="md:col-span-3 flex justify-end gap-2">
+                      <button
+                        type="submit"
+                        className="px-4 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700"
+                      >
+                        Save Changes
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        <PaginationControls
+          count={facultyData.count}
+          page={facultyPage}
+          hasNext={Boolean(facultyData.next)}
+          hasPrevious={Boolean(facultyData.previous)}
+          onPageChange={setFacultyPage}
+        />
+      </section>
+    </div>
+  );
+}

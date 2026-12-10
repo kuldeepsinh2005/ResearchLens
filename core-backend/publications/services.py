@@ -2,10 +2,11 @@
 
 import re
 import unicodedata
+import uuid
 
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import IntegrityError, transaction
-from django.db.models import Max, Prefetch
+from django.db.models import Max, Prefetch, Q
 from rest_framework.exceptions import NotFound, ValidationError
 
 
@@ -40,6 +41,100 @@ def get_public_publications_queryset():
     return Publication.objects.prefetch_related(
         Prefetch("authors", queryset=PublicationAuthor.objects.order_by("author_position"))
     ).order_by("-publication_year", "-created_at")
+
+
+def _parse_int_query_param(raw_value: str | None, field_name: str) -> int | None:
+    if raw_value is None:
+        return None
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return None
+    try:
+        val = int(cleaned)
+    except ValueError as exc:
+        raise ValidationError({field_name: f"{field_name} must be a valid integer."}) from exc
+    if val < 1:
+        raise ValidationError({field_name: f"{field_name} must be at least 1."})
+    return val
+
+
+def filter_public_publications_queryset(queryset, params):
+    """Apply validated public search and filter parameters to a publication queryset."""
+    from .models import ApprovalStatus, VenueType
+
+    q = (params.get("q") or "").strip()
+    if q:
+        queryset = queryset.filter(
+            Q(title__icontains=q)
+            | Q(normalized_title__icontains=q)
+            | Q(doi__icontains=q)
+            | Q(normalized_doi__icontains=q)
+            | Q(authors__author_name__icontains=q)
+        ).distinct()
+
+    year = _parse_int_query_param(params.get("year"), "year")
+    year_from = _parse_int_query_param(params.get("year_from"), "year_from")
+    year_to = _parse_int_query_param(params.get("year_to"), "year_to")
+
+    if year is not None and (year_from is not None or year_to is not None):
+        raise ValidationError(
+            {"year": "Cannot combine 'year' with 'year_from' or 'year_to'."}
+        )
+    if year_from is not None and year_to is not None and year_from > year_to:
+        raise ValidationError(
+            {"year_from": "'year_from' cannot be greater than 'year_to'."}
+        )
+
+    if year is not None:
+        queryset = queryset.filter(publication_year=year)
+    if year_from is not None:
+        queryset = queryset.filter(publication_year__gte=year_from)
+    if year_to is not None:
+        queryset = queryset.filter(publication_year__lte=year_to)
+
+    venue_type = (params.get("venue_type") or "").strip()
+    if venue_type:
+        if venue_type not in VenueType.values:
+            raise ValidationError(
+                {
+                    "venue_type": (
+                        f"Invalid venue_type. Allowed values: {', '.join(VenueType.values)}."
+                    )
+                }
+            )
+        queryset = queryset.filter(venue_type=venue_type)
+
+    department = (params.get("department") or "").strip()
+    if department:
+        dept_filter = {
+            "authors__approval_status": ApprovalStatus.APPROVED,
+            "authors__is_removed": False,
+            "authors__faculty__is_active": True,
+            "authors__faculty__user__is_active": True,
+            "authors__faculty__department__is_active": True,
+        }
+        try:
+            dept_filter["authors__faculty__department_id"] = uuid.UUID(department)
+        except ValueError:
+            dept_filter["authors__faculty__department__code__iexact"] = department
+        queryset = queryset.filter(**dept_filter).distinct()
+
+    faculty = (params.get("faculty") or "").strip()
+    if faculty:
+        try:
+            faculty_uuid = uuid.UUID(faculty)
+        except ValueError as exc:
+            raise ValidationError({"faculty": "faculty must be a valid UUID."}) from exc
+        queryset = queryset.filter(
+            authors__faculty_id=faculty_uuid,
+            authors__approval_status=ApprovalStatus.APPROVED,
+            authors__is_removed=False,
+            authors__faculty__is_active=True,
+            authors__faculty__user__is_active=True,
+            authors__faculty__department__is_active=True,
+        ).distinct()
+
+    return queryset
 
 
 def get_visible_faculty_publications_queryset(faculty_profile):
@@ -357,6 +452,7 @@ def create_manual_publication(*, faculty_profile, user, validated_data: dict):
 __all__ = [
     "approve_faculty_association",
     "create_manual_publication",
+    "filter_public_publications_queryset",
     "get_faculty_associations_queryset",
     "get_public_publications_queryset",
     "get_visible_faculty_publications_queryset",

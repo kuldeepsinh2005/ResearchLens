@@ -3,6 +3,7 @@
 import uuid
 
 from django.db import transaction
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status, viewsets
 from rest_framework.decorators import action
@@ -135,6 +136,13 @@ class PublicFacultyListView(generics.ListAPIView):
                 qs = qs.filter(department_id=dept_uuid)
             except ValueError:
                 qs = qs.filter(department__code__iexact=dept_param)
+        q_param = (self.request.query_params.get("q") or "").strip()
+        if q_param:
+            qs = qs.filter(
+                Q(full_name__icontains=q_param)
+                | Q(designation__icontains=q_param)
+                | Q(research_interests__icontains=q_param)
+            )
         return qs
 
 

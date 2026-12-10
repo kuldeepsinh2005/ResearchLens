@@ -1,0 +1,424 @@
+import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { facultyApi, publicationsApi } from "../../api/client.js";
+import AlertBanner from "../AlertBanner.jsx";
+import PaginationControls from "../PaginationControls.jsx";
+
+const VENUE_TYPES = ["", "JOURNAL", "CONFERENCE", "BOOK_CHAPTER", "PATENT", "OTHER"];
+
+function StatusBadge({ status, isRemoved }) {
+  const statusStyles = {
+    APPROVED: "bg-emerald-50 text-emerald-700 border-emerald-200",
+    PENDING: "bg-amber-50 text-amber-700 border-amber-200",
+    REJECTED: "bg-rose-50 text-rose-700 border-rose-200",
+  };
+  return (
+    <div className="flex items-center gap-1.5 flex-wrap">
+      <span
+        className={`px-2 py-0.5 rounded border text-xs font-semibold ${
+          statusStyles[status] || "bg-slate-100 text-slate-700 border-slate-200"
+        }`}
+      >
+        {status}
+      </span>
+      {isRemoved && (
+        <span className="px-2 py-0.5 rounded border text-xs font-semibold bg-slate-100 text-slate-600 border-slate-300">
+          REMOVED
+        </span>
+      )}
+    </div>
+  );
+}
+
+export default function MyPublicationsTab() {
+  const [data, setData] = useState({ count: 0, results: [], next: null, previous: null });
+  const [page, setPage] = useState(1);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+  const [busyId, setBusyId] = useState(null);
+  const [editingPubId, setEditingPubId] = useState(null);
+  const [editForm, setEditForm] = useState({});
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  const loadAssociations = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const res = await facultyApi.getMyPublications({ page });
+      setData(res);
+    } catch (err) {
+      setError(err.message || "Failed to load your publication associations.");
+    } finally {
+      setLoading(false);
+    }
+  }, [page]);
+
+  useEffect(() => {
+    loadAssociations();
+  }, [loadAssociations]);
+
+  const handleAction = async (pubId, actionFn, label) => {
+    setBusyId(pubId);
+    setError("");
+    setSuccess("");
+    try {
+      await actionFn(pubId);
+      setSuccess(`Association ${label} successfully.`);
+      await loadAssociations();
+    } catch (err) {
+      setError(err.message || `Failed to ${label} association.`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const openEditor = (pub) => {
+    setEditingPubId(pub.id);
+    setEditForm({
+      title: pub.title || "",
+      doi: pub.doi || "",
+      abstract: pub.abstract || "",
+      publication_year: pub.publication_year || "",
+      publication_date: pub.publication_date || "",
+      venue_name: pub.venue_name || "",
+      venue_type: pub.venue_type || "",
+      publisher: pub.publisher || "",
+      keywords: Array.isArray(pub.keywords) ? pub.keywords.join(", ") : "",
+      paper_url: pub.paper_url || "",
+      source_url: pub.source_url || "",
+    });
+  };
+
+  const handleSaveMetadata = async (e, pubId) => {
+    e.preventDefault();
+    setSavingEdit(true);
+    setError("");
+    setSuccess("");
+    try {
+      const payload = {
+        title: editForm.title,
+        doi: editForm.doi.trim() || null,
+        abstract: editForm.abstract.trim() || null,
+        publication_year: Number(editForm.publication_year),
+        publication_date: editForm.publication_date.trim() || null,
+        venue_name: editForm.venue_name.trim() || null,
+        venue_type: editForm.venue_type || null,
+        publisher: editForm.publisher.trim() || null,
+        keywords: editForm.keywords
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        paper_url: editForm.paper_url.trim() || null,
+        source_url: editForm.source_url.trim(),
+      };
+      await publicationsApi.updateMetadata(pubId, payload);
+      setSuccess("Shared publication metadata updated.");
+      setEditingPubId(null);
+      await loadAssociations();
+    } catch (err) {
+      setError(err.message || "Failed to update publication metadata.");
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <AlertBanner message={error} onDismiss={() => setError("")} />
+      <AlertBanner type="success" message={success} onDismiss={() => setSuccess("")} />
+
+      {loading ? (
+        <div className="py-10 text-center text-sm text-slate-500">
+          Loading your publications...
+        </div>
+      ) : data.results.length === 0 ? (
+        <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
+          You have no publication associations yet. Use Manual Submit or Discovery Import to add publications.
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {data.results.map((assoc) => {
+            const pub = assoc.publication;
+            const isBusy = busyId === pub.id;
+            const isEditing = editingPubId === pub.id;
+
+            return (
+              <div
+                key={assoc.id}
+                className="bg-white rounded-xl border border-slate-200 p-5 space-y-3"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <StatusBadge
+                        status={assoc.approval_status}
+                        isRemoved={assoc.is_removed}
+                      />
+                      <span className="text-xs text-slate-500">
+                        Position #{assoc.author_position} ({assoc.author_name})
+                      </span>
+                      {assoc.is_publicly_visible && (
+                        <span className="text-xs text-emerald-700 font-medium">
+                          Publicly Visible
+                        </span>
+                      )}
+                    </div>
+                    <Link
+                      to={`/publications/${pub.id}`}
+                      className="block text-base font-semibold text-slate-900 hover:text-indigo-600"
+                    >
+                      {pub.title}
+                    </Link>
+                    <div className="text-xs text-slate-500">
+                      {pub.publication_year}
+                      {pub.venue_name ? ` • ${pub.venue_name}` : ""}
+                      {pub.doi ? ` • DOI: ${pub.doi}` : ""}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2 shrink-0">
+                    {(assoc.approval_status === "PENDING" ||
+                      assoc.approval_status === "REJECTED") && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          handleAction(pub.id, publicationsApi.approveAssociation, "approved")
+                        }
+                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        Approve
+                      </button>
+                    )}
+                    {assoc.approval_status === "PENDING" && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          handleAction(pub.id, publicationsApi.rejectAssociation, "rejected")
+                        }
+                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50"
+                      >
+                        Reject
+                      </button>
+                    )}
+                    {!assoc.is_removed ? (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          handleAction(pub.id, publicationsApi.removeAssociation, "removed")
+                        }
+                        className="px-3 py-1.5 rounded-md text-xs font-medium border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        Remove from Profile
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          handleAction(pub.id, publicationsApi.restoreAssociation, "restored")
+                        }
+                        className="px-3 py-1.5 rounded-md text-xs font-medium border border-indigo-300 text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+                      >
+                        Restore
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => (isEditing ? setEditingPubId(null) : openEditor(pub))}
+                      className="px-3 py-1.5 rounded-md text-xs font-medium border border-slate-300 text-slate-700 hover:bg-slate-50"
+                    >
+                      {isEditing ? "Cancel Edit" : "Edit Metadata"}
+                    </button>
+                  </div>
+                </div>
+
+                {isEditing && (
+                  <form
+                    onSubmit={(e) => handleSaveMetadata(e, pub.id)}
+                    className="border-t border-slate-200 pt-4 grid grid-cols-1 md:grid-cols-2 gap-3 text-sm"
+                  >
+                    <div className="md:col-span-2">
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Title *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={editForm.title}
+                        onChange={(e) => setEditForm((f) => ({ ...f, title: e.target.value }))}
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        DOI
+                      </label>
+                      <input
+                        type="text"
+                        value={editForm.doi}
+                        onChange={(e) => setEditForm((f) => ({ ...f, doi: e.target.value }))}
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Publication Year *
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        required
+                        value={editForm.publication_year}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, publication_year: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Venue Name
+                      </label>
+                      <input
+                        type="text"
+                        value={editForm.venue_name}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, venue_name: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Venue Type
+                      </label>
+                      <select
+                        value={editForm.venue_type}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, venue_type: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5 bg-white"
+                      >
+                        {VENUE_TYPES.map((vt) => (
+                          <option key={vt || "none"} value={vt}>
+                            {vt || "Unspecified"}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Publisher
+                      </label>
+                      <input
+                        type="text"
+                        value={editForm.publisher}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, publisher: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Publication Date (YYYY-MM-DD)
+                      </label>
+                      <input
+                        type="date"
+                        value={editForm.publication_date}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, publication_date: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Paper URL
+                      </label>
+                      <input
+                        type="url"
+                        value={editForm.paper_url}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, paper_url: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Source URL
+                      </label>
+                      <input
+                        type="url"
+                        value={editForm.source_url}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, source_url: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Keywords (comma-separated)
+                      </label>
+                      <input
+                        type="text"
+                        value={editForm.keywords}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, keywords: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Abstract
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={editForm.abstract}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, abstract: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div className="md:col-span-2 flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingPubId(null)}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={savingEdit}
+                        className="px-4 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-700 disabled:opacity-50"
+                      >
+                        {savingEdit ? "Saving..." : "Save Shared Metadata"}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <PaginationControls
+        count={data.count}
+        page={page}
+        hasNext={Boolean(data.next)}
+        hasPrevious={Boolean(data.previous)}
+        onPageChange={setPage}
+      />
+    </div>
+  );
+}

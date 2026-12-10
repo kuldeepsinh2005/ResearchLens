@@ -898,7 +898,7 @@ association services from Module 4 and enrichment logic from Module 5.
 
 # Module 7 --- Search, filtering & frontend integration
 
-**Status: Pending**
+**Status: Completed**
 
 ## Objective
 
@@ -1102,10 +1102,8 @@ approval before implementation.
 
 According to `IMPLEMENTATION_STATUS.md`:
 
--   Modules 1, 2, 3, 4, 5, and 6 are complete.
--   Module 7 is the next module: Search, filtering & frontend integration.
+-   Modules 1, 2, 3, 4, 5, 6, and 7 are complete.
 
-Therefore, the next implementation task should be **Module 7 only**. The
-coding agent should inspect the current backend and `frontend/`
-implementations, then implement Module 7 according to this guide without
-rebuilding Modules 1--6 or changing the agreed five-table architecture.
+All planned core modules (Modules 1--7) are implemented and verified within
+the agreed five-table architecture. Any future work (such as deferred full
+deduplication or analytics) should be scoped as a separate approved milestone.

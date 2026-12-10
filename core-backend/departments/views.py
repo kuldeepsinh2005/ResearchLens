@@ -4,32 +4,41 @@ from django.db import IntegrityError, transaction
 from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from accounts.models import UserRole
 from accounts.permissions import IsDeptAdminOrSuperAdmin, IsSuperAdmin
 
 from .models import Department
-from .serializers import DepartmentSerializer
+from .serializers import DepartmentSerializer, PublicDepartmentSerializer
 
 
 class DepartmentViewSet(viewsets.ModelViewSet):
-    """Manage departments (SUPER_ADMIN full access; DEPT_ADMIN read-only for own dept)."""
+    """Manage departments (public read-only active list; DEPT_ADMIN own; SUPER_ADMIN full)."""
 
     serializer_class = DepartmentSerializer
     http_method_names = ["get", "post", "patch", "head", "options"]
 
     def get_permissions(self):
         if self.action in {"list", "retrieve"}:
-            return [IsDeptAdminOrSuperAdmin()]
+            return [AllowAny()]
         return [IsSuperAdmin()]
+
+    def get_serializer_class(self):
+        user = self.request.user
+        if user.is_authenticated and user.role in {UserRole.SUPER_ADMIN, UserRole.DEPT_ADMIN}:
+            return DepartmentSerializer
+        return PublicDepartmentSerializer
 
     def get_queryset(self):
         qs = Department.objects.all().order_by("code")
         user = self.request.user
+        if user.is_authenticated and user.role == UserRole.SUPER_ADMIN:
+            return qs
         if user.is_authenticated and user.role == UserRole.DEPT_ADMIN:
             return qs.filter(id=user.department_id)
-        return qs
+        return qs.filter(is_active=True)
 
     def _handle_integrity_error(self, exc: IntegrityError) -> None:
         constraint_name = (

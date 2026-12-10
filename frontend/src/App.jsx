@@ -1,32 +1,46 @@
-import { useEffect, useState } from "react";
-import { fetchBackendHealth } from "./api/client.js";
+import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import Layout from "./components/Layout.jsx";
+import ProtectedRoute from "./components/ProtectedRoute.jsx";
+import { AuthProvider } from "./context/AuthContext.jsx";
+import AdminWorkspacePage from "./pages/AdminWorkspacePage.jsx";
+import FacultyDirectoryPage from "./pages/FacultyDirectoryPage.jsx";
+import FacultyProfilePage from "./pages/FacultyProfilePage.jsx";
+import FacultyWorkspacePage from "./pages/FacultyWorkspacePage.jsx";
+import LoginPage from "./pages/LoginPage.jsx";
+import PublicationDetailPage from "./pages/PublicationDetailPage.jsx";
+import PublicationsPage from "./pages/PublicationsPage.jsx";
 
 export default function App() {
-  const [backendStatus, setBackendStatus] = useState("checking...");
-
-  useEffect(() => {
-    fetchBackendHealth()
-      .then((data) => setBackendStatus(data.status || "ok"))
-      .catch(() => setBackendStatus("offline"));
-  }, []);
-
   return (
-    <main className="min-h-screen flex items-center justify-center p-6">
-      <section className="max-w-xl w-full bg-white rounded-xl shadow-sm border border-slate-200 p-8 space-y-4">
-        <div className="space-y-1">
-          <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600">
-            Dharmsinh Desai University
-          </p>
-          <h1 className="text-2xl font-bold text-slate-900">ResearchLens</h1>
-          <p className="text-sm text-slate-600">
-            Centralized Research Publication Repository for DDU Faculty
-          </p>
-        </div>
-        <div className="rounded-lg border border-slate-200 p-3 text-sm">
-          <div className="text-slate-500">Backend API</div>
-          <div className="font-semibold text-slate-900">{backendStatus}</div>
-        </div>
-      </section>
-    </main>
+    <AuthProvider>
+      <BrowserRouter>
+        <Routes>
+          <Route element={<Layout />}>
+            <Route path="/" element={<FacultyDirectoryPage />} />
+            <Route path="/faculty/:id" element={<FacultyProfilePage />} />
+            <Route path="/publications" element={<PublicationsPage />} />
+            <Route path="/publications/:id" element={<PublicationDetailPage />} />
+            <Route path="/login" element={<LoginPage />} />
+            <Route
+              path="/faculty-workspace"
+              element={
+                <ProtectedRoute allowedRoles={["FACULTY"]}>
+                  <FacultyWorkspacePage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/admin"
+              element={
+                <ProtectedRoute allowedRoles={["DEPT_ADMIN", "SUPER_ADMIN"]}>
+                  <AdminWorkspacePage />
+                </ProtectedRoute>
+              }
+            />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Route>
+        </Routes>
+      </BrowserRouter>
+    </AuthProvider>
   );
 }

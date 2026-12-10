@@ -2,7 +2,7 @@
 
 ## Current phase
 
-**Modules 1–6 complete — Ready for Module 7.**
+**Modules 1–7 complete — Core ResearchLens MVP ready.**
 
 This status reflects the current repository progress reported on 2026-12-10. Update this file whenever implementation work is completed.
 
@@ -38,10 +38,15 @@ This status reflects the current repository progress reported on 2026-12-10. Upd
   - Discovery preview (`POST /api/v1/discovery/preview/`) and import (`POST /api/v1/discovery/import/`): `IsFaculty`-protected, `request.user.faculty_profile`-resolved endpoints supporting mutually exclusive `bibtex` (via `bibtexparser` + brace-aware author splitting) and structured `records` JSON inputs.
   - Matching & classification (`publications/discovery.py`): reuses `normalize_doi()` and `normalize_title()` for `EXACT_DOI_MATCH`, `TITLE_YEAR_CANDIDATE` (requiring explicit `confirmed_matches`), `NEW`, and `INVALID` per-item validation without fuzzy matching, auto-merging, or DB writes during preview.
   - State preservation & per-record transactions: per-item `transaction.atomic()` + `select_for_update()` + exact `diag.constraint_name` `IntegrityError` handling, request-wide pre-validation of confirmation maps (`confirmed_matches`, `author_positions`) and UUID syntax before writes, model-aligned field-length validation (`author_name` ≤ 200, `publisher` ≤ 200, `venue_name` ≤ 350), explicit `faculty_profile_id` identity confirmation across `NEW`/`EXACT_DOI_MATCH`/`TITLE_YEAR_CANDIDATE`, and item-level `ValidationError` isolation. Creates new canonical records with `metadata_source = GOOGLE_SCHOLAR`, creates `PENDING` associations only when author position / faculty ID is explicitly confirmed (external authors `faculty=None, approval_status=None`), never infers faculty from names, and preserves existing `APPROVED`, `REJECTED`, `PENDING`, `is_removed`, author order, and canonical metadata on repeated imports.
-- [x] **Validation:** `manage.py check`, `makemigrations --check --dry-run`, `manage.py migrate`, and `48/48` tests passed across `accounts`, `departments`, `faculty`, and `publications`.
+- [x] **Module 7 — Search, filtering, and frontend integration:**
+  - Public department listing (`GET /api/v1/departments/`): `AllowAny` read-only access returning `is_active=True` departments via `PublicDepartmentSerializer` (`id`, `code`, `name`), while `SUPER_ADMIN` and `DEPT_ADMIN` retain their full/department-scoped administrative views and write permissions remain strictly restricted.
+  - Publication repository search (`GET /api/v1/publications/`): service-layer filtering via `filter_public_publications_queryset()` supporting `q` (`title`, `normalized_title`, `doi`, `normalized_doi`, `authors__author_name`), `year`, `year_from`, `year_to` (with HTTP `400` validation for invalid/conflicting year combinations), `venue_type` (validated against `VenueType`), `department` (UUID or code, requiring `APPROVED`, `is_removed=False`, active faculty/user/department), and `faculty` (validated UUID with same visibility/active enforcement).
+  - Faculty directory search (`GET /api/v1/faculty/`): `q` partial search across `full_name`, `designation`, and `research_interests`, combined with `?department=` and active faculty/user/department exclusions.
+  - React + Vite + Tailwind frontend (`frontend/src/`): centralized API client (`api/client.js` with `VITE_API_BASE_URL || VITE_API_URL` and single-flight JWT refresh), `AuthContext`, role-aware `Layout` & `ProtectedRoute`, Public Faculty Directory (`/`), Faculty Profile (`/faculty/:id`), Publications Repository (`/publications`), Publication Detail (`/publications/:id`), Login (`/login`), Faculty Workspace (`/faculty-workspace` for association actions, shared metadata editing, profile settings, Crossref/OpenAlex enrichment, manual submission, and BibTeX/JSON discovery preview & import), and Admin Workspace (`/admin` for `DEPT_ADMIN` and `SUPER_ADMIN`).
+- [x] **Validation:** `manage.py check`, `makemigrations --check --dry-run`, `53/53` backend tests (`accounts`, `departments`, `faculty`, `publications`), and `frontend` `npm run build` (`vite build`) passed.
 
 ## Upcoming modules
-- [ ] **Module 7 — Search, filtering, and frontend integration:** React + JavaScript + Tailwind UI.
+- None — Modules 1–7 core implementation complete.
 
 ## Explicitly deferred
 

@@ -94,10 +94,52 @@ class DepartmentAPITests(TestCase):
 
     def test_faculty_cannot_access_department_admin_endpoints(self):
         self.client.force_authenticate(user=self.faculty_user)
-        self.assertEqual(self.client.get("/api/v1/departments/").status_code, 403)
+        # Faculty can read active departments via public-safe serializer
+        get_res = self.client.get("/api/v1/departments/")
+        self.assertEqual(get_res.status_code, 200)
+        self.assertEqual(set(get_res.data["results"][0].keys()), {"id", "code", "name"})
+        # Write/admin actions remain forbidden (403)
         self.assertEqual(
             self.client.post("/api/v1/departments/", {"code": "ME", "name": "Mech"}, format="json").status_code,
             403,
+        )
+        self.assertEqual(
+            self.client.patch(f"/api/v1/departments/{self.dept_ce.id}/", {"name": "Changed"}, format="json").status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/v1/departments/{self.dept_ce.id}/deactivate/").status_code,
+            403,
+        )
+
+    def test_public_visitor_can_list_active_departments_only(self):
+        inactive_dept = Department.objects.create(
+            code="MECH", name="Mechanical Engineering", is_active=False
+        )
+        # Unauthenticated public visitor sees active departments only with public-safe fields
+        list_res = self.client.get("/api/v1/departments/")
+        self.assertEqual(list_res.status_code, 200)
+        codes = [item["code"] for item in list_res.data["results"]]
+        self.assertEqual(codes, ["CE", "IT"])
+        self.assertNotIn("MECH", codes)
+        self.assertEqual(set(list_res.data["results"][0].keys()), {"id", "code", "name"})
+
+        # Active detail -> 200; inactive detail -> 404
+        self.assertEqual(self.client.get(f"/api/v1/departments/{self.dept_ce.id}/").status_code, 200)
+        self.assertEqual(self.client.get(f"/api/v1/departments/{inactive_dept.id}/").status_code, 404)
+
+        # Unauthenticated writes -> 401
+        self.assertEqual(
+            self.client.post("/api/v1/departments/", {"code": "EC", "name": "EC"}, format="json").status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.patch(f"/api/v1/departments/{self.dept_ce.id}/", {"name": "X"}, format="json").status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/v1/departments/{self.dept_ce.id}/activate/").status_code,
+            401,
         )
 
     def test_department_concurrency_integrity_error_and_pagination(self):

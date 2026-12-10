@@ -473,3 +473,31 @@ class FacultySelfServiceAndPublicDirectoryTests(TestCase):
         self.assertEqual(self.client.get(f"/api/v1/faculty/{self.profile_disabled_user.id}/").status_code, 404)
         self.assertEqual(self.client.get(f"/api/v1/faculty/{self.profile_inactive_dept.id}/").status_code, 404)
 
+    def test_public_directory_q_search_and_active_exclusions(self):
+        self.profile_ce.research_interests = "Distributed Systems, Machine Learning"
+        self.profile_ce.save(update_fields=["research_interests"])
+        self.profile_it.research_interests = "Cybersecurity, Networks"
+        self.profile_it.save(update_fields=["research_interests"])
+        # Inactive profile has matching keyword but must remain excluded
+        self.profile_inactive.research_interests = "Machine Learning"
+        self.profile_inactive.save(update_fields=["research_interests"])
+
+        # Search by research_interests
+        res_ml = self.client.get("/api/v1/faculty/?q=Machine Learning")
+        self.assertEqual(res_ml.status_code, 200)
+        self.assertEqual([item["id"] for item in res_ml.data["results"]], [str(self.profile_ce.id)])
+
+        # Search by designation
+        res_desig = self.client.get("/api/v1/faculty/?q=Assistant")
+        self.assertEqual(res_desig.status_code, 200)
+        self.assertEqual([item["id"] for item in res_desig.data["results"]], [str(self.profile_it.id)])
+
+        # Search by full_name combined with department filter
+        res_combo = self.client.get("/api/v1/faculty/?department=CE&q=CE Prof")
+        self.assertEqual(res_combo.status_code, 200)
+        self.assertEqual([item["id"] for item in res_combo.data["results"]], [str(self.profile_ce.id)])
+
+        res_mismatch = self.client.get("/api/v1/faculty/?department=IT&q=CE Prof")
+        self.assertEqual(res_mismatch.status_code, 200)
+        self.assertEqual(res_mismatch.data["results"], [])
+

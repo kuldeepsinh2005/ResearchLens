@@ -5,6 +5,15 @@ from rest_framework import serializers
 from .models import Department
 
 
+class PublicDepartmentSerializer(serializers.ModelSerializer):
+    """Public-safe department representation (id, code, name only)."""
+
+    class Meta:
+        model = Department
+        fields = ("id", "code", "name")
+        read_only_fields = fields
+
+
 class DepartmentSerializer(serializers.ModelSerializer):
     class Meta:
         model = Department

@@ -2125,7 +2125,233 @@ class Module6HardeningRegressionTests(TestCase):
         self.assertEqual(res_bad_ids.data["errors"], 3)
         self.assertEqual(res_bad_ids.data["created_publications"], 0)
 
+
+class Module7PublicationSearchAndFilterTests(TestCase):
+    def setUp(self):
+        self.dept_ce = Department.objects.create(code="CE", name="Computer Engineering")
+        self.dept_it = Department.objects.create(code="IT", name="Information Technology")
+        self.dept_inactive = Department.objects.create(
+            code="MECH", name="Mechanical Engineering", is_active=False
+        )
+
+        self.user_ce = User.objects.create_user(
+            email="m7.ce@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_ce = FacultyProfile.objects.create(
+            user=self.user_ce,
+            department=self.dept_ce,
+            full_name="Dr. CE Researcher",
+            designation="Professor",
+        )
+        self.user_it = User.objects.create_user(
+            email="m7.it@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_it = FacultyProfile.objects.create(
+            user=self.user_it,
+            department=self.dept_it,
+            full_name="Dr. IT Researcher",
+            designation="Associate Professor",
+        )
+        self.user_inactive = User.objects.create_user(
+            email="m7.inact@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.FACULTY,
+            is_active=False,
+        )
+        self.fac_inactive_user = FacultyProfile.objects.create(
+            user=self.user_inactive,
+            department=self.dept_ce,
+            full_name="Dr. Disabled User",
+            designation="Professor",
+        )
+        self.user_inact_prof = User.objects.create_user(
+            email="m7.inactprof@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_inactive_prof = FacultyProfile.objects.create(
+            user=self.user_inact_prof,
+            department=self.dept_ce,
+            full_name="Dr. Inactive Profile",
+            designation="Professor",
+            is_active=False,
+        )
+        self.user_inact_dept = User.objects.create_user(
+            email="m7.inactdept@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_inactive_dept = FacultyProfile.objects.create(
+            user=self.user_inact_dept,
+            department=self.dept_inactive,
+            full_name="Dr. Inactive Dept",
+            designation="Professor",
+        )
+
+        self.pub1 = Publication.objects.create(
+            title="Graph Neural Networks for Security",
+            doi="10.1000/GNN.2024",
+            publication_year=2024,
+            venue_type="JOURNAL",
+        )
+        PublicationAuthor.objects.create(
+            publication=self.pub1,
+            faculty=self.fac_ce,
+            author_name="Dr. CE Researcher",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+
+        self.pub2 = Publication.objects.create(
+            title="Cloud Native Compilers",
+            doi="10.1000/CLOUD.2022",
+            publication_year=2022,
+            venue_type="CONFERENCE",
+        )
+        PublicationAuthor.objects.create(
+            publication=self.pub2,
+            faculty=self.fac_it,
+            author_name="Dr. IT Researcher",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+
+        # Pending, rejected, removed, and inactive faculty/user/dept associations
+        self.pub_hidden = Publication.objects.create(
+            title="Hidden Association Paper",
+            publication_year=2023,
+            venue_type="JOURNAL",
+        )
+        PublicationAuthor.objects.create(
+            publication=self.pub_hidden,
+            faculty=self.fac_ce,
+            author_name="Dr. CE Researcher",
+            author_position=1,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=False,
+        )
+        PublicationAuthor.objects.create(
+            publication=self.pub_hidden,
+            faculty=self.fac_it,
+            author_name="Dr. IT Researcher",
+            author_position=2,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=True,
+        )
+        PublicationAuthor.objects.create(
+            publication=self.pub_hidden,
+            faculty=self.fac_inactive_user,
+            author_name="Dr. Disabled User",
+            author_position=3,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+        PublicationAuthor.objects.create(
+            publication=self.pub_hidden,
+            faculty=self.fac_inactive_prof,
+            author_name="Dr. Inactive Profile",
+            author_position=4,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+        PublicationAuthor.objects.create(
+            publication=self.pub_hidden,
+            faculty=self.fac_inactive_dept,
+            author_name="Dr. Inactive Dept",
+            author_position=5,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+
+        self.client = APIClient()
+
+    def test_search_q_year_venue_and_validation_errors(self):
+        # No filters returns all 3 ordered by -publication_year
+        res_all = self.client.get("/api/v1/publications/")
+        self.assertEqual(res_all.status_code, 200)
+        self.assertEqual(res_all.data["count"], 3)
+        self.assertEqual(
+            [p["id"] for p in res_all.data["results"]],
+            [str(self.pub1.id), str(self.pub_hidden.id), str(self.pub2.id)],
+        )
+
+        # q by title, doi, and author_name
+        self.assertEqual(
+            [p["id"] for p in self.client.get("/api/v1/publications/?q=neural").data["results"]],
+            [str(self.pub1.id)],
+        )
+        self.assertEqual(
+            [p["id"] for p in self.client.get("/api/v1/publications/?q=10.1000/cloud").data["results"]],
+            [str(self.pub2.id)],
+        )
+        self.assertEqual(
+            [p["id"] for p in self.client.get("/api/v1/publications/?q=IT Researcher").data["results"]],
+            [str(self.pub_hidden.id), str(self.pub2.id)],
+        )
+
+        # Exact year and year range
+        self.assertEqual(
+            [p["id"] for p in self.client.get("/api/v1/publications/?year=2022").data["results"]],
+            [str(self.pub2.id)],
+        )
+        self.assertEqual(
+            [p["id"] for p in self.client.get("/api/v1/publications/?year_from=2023&year_to=2024").data["results"]],
+            [str(self.pub1.id), str(self.pub_hidden.id)],
+        )
+
+        # Venue type
+        self.assertEqual(
+            [p["id"] for p in self.client.get("/api/v1/publications/?venue_type=CONFERENCE").data["results"]],
+            [str(self.pub2.id)],
+        )
+
+        # Invalid parameters -> 400
+        for bad_url in (
+            "/api/v1/publications/?year=abc",
+            "/api/v1/publications/?year=0",
+            "/api/v1/publications/?year=2024&year_from=2020",
+            "/api/v1/publications/?year_from=2025&year_to=2020",
+            "/api/v1/publications/?venue_type=INVALID_TYPE",
+            "/api/v1/publications/?faculty=not-a-uuid",
+        ):
+            self.assertEqual(self.client.get(bad_url).status_code, 400, msg=bad_url)
+
+    def test_department_and_faculty_filters_enforce_visibility_and_active_state(self):
+        # Department by code and UUID only matches pub1 (pub_hidden is PENDING for CE, inactive user/prof for CE)
+        res_ce_code = self.client.get("/api/v1/publications/?department=CE")
+        self.assertEqual([p["id"] for p in res_ce_code.data["results"]], [str(self.pub1.id)])
+
+        res_ce_uuid = self.client.get(f"/api/v1/publications/?department={self.dept_ce.id}")
+        self.assertEqual([p["id"] for p in res_ce_uuid.data["results"]], [str(self.pub1.id)])
+
+        # IT filter matches pub2 only (pub_hidden has is_removed=True for IT)
+        res_it = self.client.get("/api/v1/publications/?department=IT")
+        self.assertEqual([p["id"] for p in res_it.data["results"]], [str(self.pub2.id)])
+
+        # Inactive department returns empty
+        self.assertEqual(self.client.get("/api/v1/publications/?department=MECH").data["results"], [])
+
+        # Faculty filter matches APPROVED & non-removed & active faculty/user/dept only
+        res_fac_ce = self.client.get(f"/api/v1/publications/?faculty={self.fac_ce.id}")
+        self.assertEqual([p["id"] for p in res_fac_ce.data["results"]], [str(self.pub1.id)])
+
+        # Inactive faculty/user/dept and nonexistent faculty return empty
+        for fac_id in (
+            self.fac_inactive_user.id,
+            self.fac_inactive_prof.id,
+            self.fac_inactive_dept.id,
+            "00000000-0000-0000-0000-000000000099",
+        ):
+            res = self.client.get(f"/api/v1/publications/?faculty={fac_id}")
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.data["results"], [])
+
+        # Combined filters + pagination compatibility
+        res_combo = self.client.get("/api/v1/publications/?department=CE&venue_type=JOURNAL&year_from=2024")
+        self.assertEqual(res_combo.status_code, 200)
+        self.assertEqual(res_combo.data["count"], 1)
+        self.assertEqual(res_combo.data["results"][0]["id"], str(self.pub1.id))
+
     def test_request_wide_nonexistent_faculty_id_and_canonical_index_aliases(self):
+        self.client.force_authenticate(user=self.user_ce)
         pub_doi = Publication.objects.create(
             title="DOI Reuse Target", doi="10.9090/PREVAL", publication_year=2024
         )
@@ -2252,4 +2478,3 @@ class Module6HardeningRegressionTests(TestCase):
         )
         self.assertEqual(res_dup_match_alias.status_code, 400)
         self.assertEqual(PublicationAuthor.objects.count(), initial_author_count)
-

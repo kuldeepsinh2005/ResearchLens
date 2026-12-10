@@ -33,6 +33,7 @@ from .services import (
     _get_constraint_name,
     approve_faculty_association,
     create_manual_publication,
+    filter_public_publications_queryset,
     get_faculty_associations_queryset,
     get_public_publications_queryset,
     reject_faculty_association,
@@ -49,7 +50,10 @@ class PublicationListView(generics.ListAPIView):
     serializer_class = PublicPublicationSerializer
 
     def get_queryset(self):
-        return get_public_publications_queryset()
+        return filter_public_publications_queryset(
+            get_public_publications_queryset(),
+            self.request.query_params,
+        )
 
 
 class PublicationDetailUpdateView(generics.RetrieveUpdateAPIView):
@@ -63,7 +67,10 @@ class PublicationDetailUpdateView(generics.RetrieveUpdateAPIView):
         return [AllowAny()]
 
     def get_queryset(self):
-        return get_public_publications_queryset()
+        return filter_public_publications_queryset(
+            get_public_publications_queryset(),
+            self.request.query_params,
+        )
 
     def get_serializer_class(self):
         if self.request.method == "PATCH":

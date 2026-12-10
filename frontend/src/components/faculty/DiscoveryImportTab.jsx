@@ -1,0 +1,316 @@
+import { useState } from "react";
+import { discoveryApi } from "../../api/client.js";
+import AlertBanner from "../AlertBanner.jsx";
+
+export default function DiscoveryImportTab({ onImported }) {
+  const [format, setFormat] = useState("bibtex"); // "bibtex" | "records"
+  const [rawInput, setRawInput] = useState("");
+  const [previewData, setPreviewData] = useState(null);
+  const [confirmedMatches, setConfirmedMatches] = useState({});
+  const [authorPositions, setAuthorPositions] = useState({});
+  const [importResult, setImportResult] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const handleFileRead = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      setRawInput(String(reader.result || ""));
+      if (file.name.toLowerCase().endsWith(".json")) {
+        setFormat("records");
+      } else if (file.name.toLowerCase().endsWith(".bib")) {
+        setFormat("bibtex");
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const buildPayload = () => {
+    if (format === "bibtex") {
+      return { bibtex: rawInput };
+    }
+    const parsed = JSON.parse(rawInput);
+    const records = Array.isArray(parsed) ? parsed : parsed?.records;
+    if (!Array.isArray(records)) {
+      throw new Error("Structured JSON must be an array of records or { \"records\": [...] }.");
+    }
+    return { records };
+  };
+
+  const handlePreview = async (e) => {
+    e.preventDefault();
+    setError("");
+    setImportResult(null);
+    setLoading(true);
+    try {
+      const payload = buildPayload();
+      const res = await discoveryApi.preview(payload);
+      setPreviewData(res);
+      setConfirmedMatches({});
+      setAuthorPositions({});
+    } catch (err) {
+      setError(err.message || "Preview failed.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleImport = async () => {
+    setError("");
+    setLoading(true);
+    try {
+      const payload = buildPayload();
+      const cleanMatches = {};
+      for (const [k, v] of Object.entries(confirmedMatches)) {
+        if (v) cleanMatches[k] = v;
+      }
+      const cleanPositions = {};
+      for (const [k, v] of Object.entries(authorPositions)) {
+        if (v) cleanPositions[k] = Number(v);
+      }
+
+      const res = await discoveryApi.importRecords({
+        ...payload,
+        confirmed_matches: cleanMatches,
+        author_positions: cleanPositions,
+      });
+      setImportResult(res);
+      if (onImported) onImported();
+    } catch (err) {
+      setError(err.message || "Import failed.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <AlertBanner message={error} onDismiss={() => setError("")} />
+
+      <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              Google Scholar BibTeX / Structured JSON Discovery
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Paste your exported BibTeX or JSON records (or load a local .bib/.json file), preview matches, and confirm your author position.
+            </p>
+          </div>
+          <div className="inline-flex rounded-lg border border-slate-200 p-0.5 bg-slate-50 text-xs">
+            <button
+              type="button"
+              onClick={() => setFormat("bibtex")}
+              className={`px-3 py-1.5 rounded-md font-medium ${
+                format === "bibtex" ? "bg-white shadow-sm text-indigo-700" : "text-slate-600"
+              }`}
+            >
+              BibTeX
+            </button>
+            <button
+              type="button"
+              onClick={() => setFormat("records")}
+              className={`px-3 py-1.5 rounded-md font-medium ${
+                format === "records" ? "bg-white shadow-sm text-indigo-700" : "text-slate-600"
+              }`}
+            >
+              Structured JSON
+            </button>
+          </div>
+        </div>
+
+        <form onSubmit={handlePreview} className="space-y-3">
+          <div className="flex items-center gap-3 text-xs">
+            <label className="font-medium text-slate-700">Load local file (.bib / .json):</label>
+            <input type="file" accept=".bib,.json,.txt" onChange={handleFileRead} />
+          </div>
+
+          <textarea
+            rows={8}
+            required
+            value={rawInput}
+            onChange={(e) => setRawInput(e.target.value)}
+            placeholder={
+              format === "bibtex"
+                ? "@article{key, title={Paper Title}, author={Author One and Author Two}, year={2024}, journal={IEEE TSE}}"
+                : '[{"title": "Paper Title", "publication_year": 2024, "authors": ["Author One", "Author Two"]}]'
+            }
+            className="w-full rounded-lg border border-slate-300 p-3 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          />
+
+          <div className="flex gap-2">
+            <button
+              type="submit"
+              disabled={loading}
+              className="rounded-lg bg-slate-900 text-white px-4 py-2 text-sm font-medium hover:bg-slate-800 disabled:opacity-50"
+            >
+              {loading ? "Processing..." : "Preview Matches"}
+            </button>
+            {previewData && (
+              <button
+                type="button"
+                disabled={loading}
+                onClick={handleImport}
+                className="rounded-lg bg-indigo-600 text-white px-4 py-2 text-sm font-medium hover:bg-indigo-700 disabled:opacity-50"
+              >
+                Confirm &amp; Import
+              </button>
+            )}
+          </div>
+        </form>
+      </section>
+
+      {previewData && (
+        <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+          <div className="flex flex-wrap gap-2 text-xs font-semibold">
+            <span className="px-2.5 py-1 rounded bg-slate-100 text-slate-700">
+              Total: {previewData.summary?.total}
+            </span>
+            <span className="px-2.5 py-1 rounded bg-indigo-50 text-indigo-700">
+              NEW: {previewData.summary?.NEW}
+            </span>
+            <span className="px-2.5 py-1 rounded bg-emerald-50 text-emerald-700">
+              EXACT_DOI_MATCH: {previewData.summary?.EXACT_DOI_MATCH}
+            </span>
+            <span className="px-2.5 py-1 rounded bg-amber-50 text-amber-700">
+              TITLE_YEAR_CANDIDATE: {previewData.summary?.TITLE_YEAR_CANDIDATE}
+            </span>
+            <span className="px-2.5 py-1 rounded bg-rose-50 text-rose-700">
+              INVALID: {previewData.summary?.INVALID}
+            </span>
+          </div>
+
+          <div className="space-y-3">
+            {(previewData.items || []).map((item) => {
+              const idxKey = String(item.index);
+              const candidateList = item.candidates || [];
+              const parsedAuthors = item.record?.authors || [];
+              const selectedCandidate = candidateList.find(
+                (c) => c.id === confirmedMatches[idxKey]
+              );
+              const positionChoices =
+                item.classification === "EXACT_DOI_MATCH" && candidateList[0]
+                  ? candidateList[0].authors || []
+                  : item.classification === "TITLE_YEAR_CANDIDATE" && selectedCandidate
+                  ? selectedCandidate.authors || []
+                  : parsedAuthors;
+
+              return (
+                <div
+                  key={item.index}
+                  className="rounded-lg border border-slate-200 p-4 space-y-2 text-sm"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900">
+                      Item #{item.index + 1}: {item.record?.title || "(Invalid Record)"}
+                    </span>
+                    <span className="px-2 py-0.5 rounded text-xs font-semibold bg-slate-100 text-slate-700">
+                      {item.classification}
+                    </span>
+                  </div>
+
+                  {item.errors?.length > 0 && (
+                    <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded p-2">
+                      {item.errors.join(" | ")}
+                    </div>
+                  )}
+
+                  {item.classification === "TITLE_YEAR_CANDIDATE" && (
+                    <div className="bg-amber-50 border border-amber-200 rounded p-3 space-y-2 text-xs">
+                      <div className="font-semibold text-amber-900">
+                        Select matching canonical publication (or leave unselected to skip):
+                      </div>
+                      {candidateList.map((cand) => (
+                        <label key={cand.id} className="flex items-start gap-2 cursor-pointer">
+                          <input
+                            type="radio"
+                            name={`match-${idxKey}`}
+                            checked={confirmedMatches[idxKey] === cand.id}
+                            onChange={() =>
+                              setConfirmedMatches((m) => ({ ...m, [idxKey]: cand.id }))
+                            }
+                          />
+                          <span>
+                            <strong>{cand.title}</strong> ({cand.publication_year})
+                            {cand.venue_name ? ` — ${cand.venue_name}` : ""}
+                            {cand.doi ? ` — DOI: ${cand.doi}` : ""}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+
+                  {item.classification !== "INVALID" && positionChoices.length > 0 && (
+                    <div className="pt-1 flex flex-wrap items-center gap-2 text-xs">
+                      <label className="font-medium text-slate-700">
+                        Confirm your author position:
+                      </label>
+                      <select
+                        value={authorPositions[idxKey] || ""}
+                        onChange={(e) =>
+                          setAuthorPositions((p) => ({ ...p, [idxKey]: e.target.value }))
+                        }
+                        className="rounded border border-slate-300 px-2 py-1 bg-white"
+                      >
+                        <option value="">-- Not confirmed (will skip if needed) --</option>
+                        {positionChoices.map((a) => (
+                          <option key={a.author_position} value={a.author_position}>
+                            #{a.author_position}: {a.author_name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {importResult && (
+        <section className="bg-white rounded-xl border border-emerald-200 p-5 space-y-3">
+          <h3 className="text-base font-semibold text-slate-900">Import Summary</h3>
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2 text-xs">
+            <div className="p-2 rounded bg-slate-50 border">
+              Created Pubs: <strong>{importResult.created_publications}</strong>
+            </div>
+            <div className="p-2 rounded bg-slate-50 border">
+              Reused Pubs: <strong>{importResult.reused_publications}</strong>
+            </div>
+            <div className="p-2 rounded bg-slate-50 border">
+              New Pending: <strong>{importResult.created_pending_associations}</strong>
+            </div>
+            <div className="p-2 rounded bg-slate-50 border">
+              Preserved: <strong>{importResult.preserved_existing_associations}</strong>
+            </div>
+            <div className="p-2 rounded bg-slate-50 border">
+              Skipped: <strong>{importResult.skipped_unconfirmed_candidates}</strong>
+            </div>
+            <div className="p-2 rounded bg-slate-50 border">
+              Errors: <strong>{importResult.errors}</strong>
+            </div>
+          </div>
+
+          <div className="space-y-1.5 text-xs">
+            {(importResult.items || []).map((it) => (
+              <div
+                key={it.index}
+                className="flex items-center justify-between gap-2 p-2 rounded border border-slate-200"
+              >
+                <span>
+                  Item #{it.index + 1} ({it.classification}) —{" "}
+                  <strong>{it.action}</strong>
+                  {it.reason ? `: ${it.reason}` : ""}
+                  {it.errors?.length ? `: ${it.errors.join(", ")}` : ""}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
