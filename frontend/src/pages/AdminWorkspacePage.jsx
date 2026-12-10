@@ -10,6 +10,8 @@ export default function AdminWorkspacePage() {
 
   const [deptData, setDeptData] = useState({ count: 0, results: [], next: null, previous: null });
   const [deptPage, setDeptPage] = useState(1);
+  const [allDepartments, setAllDepartments] = useState([]);
+  const [loadingAllDepts, setLoadingAllDepts] = useState(false);
   const [facultyData, setFacultyData] = useState({ count: 0, results: [], next: null, previous: null });
   const [facultyPage, setFacultyPage] = useState(1);
   const [loading, setLoading] = useState(true);
@@ -54,9 +56,34 @@ export default function AdminWorkspacePage() {
     }
   }, [deptPage, facultyPage]);
 
+  const loadAllDepartments = useCallback(async () => {
+    if (!isSuperAdmin) return;
+    setLoadingAllDepts(true);
+    try {
+      const collected = [];
+      let page = 1;
+      while (true) {
+        const res = await departmentsApi.listAdmin({ page });
+        const items = res?.results || [];
+        collected.push(...items);
+        if (!res?.next) break;
+        page += 1;
+      }
+      setAllDepartments(collected);
+    } catch (err) {
+      setError(err.message || "Failed to load departments for selection.");
+    } finally {
+      setLoadingAllDepts(false);
+    }
+  }, [isSuperAdmin]);
+
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    loadAllDepartments();
+  }, [loadAllDepartments]);
 
   const handleCreateDept = async (e) => {
     e.preventDefault();
@@ -69,7 +96,7 @@ export default function AdminWorkspacePage() {
       });
       setNewDept({ code: "", name: "" });
       setSuccess("Department created.");
-      await loadData();
+      await Promise.all([loadData(), loadAllDepartments()]);
     } catch (err) {
       setError(err.message || "Failed to create department.");
     }
@@ -86,7 +113,7 @@ export default function AdminWorkspacePage() {
       });
       setEditingDeptId(null);
       setSuccess("Department updated.");
-      await loadData();
+      await Promise.all([loadData(), loadAllDepartments()]);
     } catch (err) {
       setError(err.message || "Failed to update department.");
     }
@@ -103,7 +130,7 @@ export default function AdminWorkspacePage() {
         await departmentsApi.activate(dept.id);
         setSuccess(`Department ${dept.code} activated.`);
       }
-      await loadData();
+      await Promise.all([loadData(), loadAllDepartments()]);
     } catch (err) {
       setError(err.message || "Failed to update department status.");
     }
@@ -376,14 +403,19 @@ export default function AdminWorkspacePage() {
               <label className="block text-xs font-medium text-slate-600 mb-1">Department *</label>
               <select
                 required
+                disabled={loadingAllDepts && allDepartments.length === 0}
                 value={onboardForm.department_id}
                 onChange={(e) =>
                   setOnboardForm((f) => ({ ...f, department_id: e.target.value }))
                 }
-                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 bg-white"
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 bg-white disabled:opacity-50"
               >
-                <option value="">Select department</option>
-                {(deptData.results || [])
+                <option value="">
+                  {loadingAllDepts && allDepartments.length === 0
+                    ? "Loading departments..."
+                    : "Select department"}
+                </option>
+                {allDepartments
                   .filter((d) => d.is_active)
                   .map((d) => (
                     <option key={d.id} value={d.id}>
@@ -537,6 +569,7 @@ export default function AdminWorkspacePage() {
                           Department
                         </label>
                         <select
+                          disabled={loadingAllDepts && allDepartments.length === 0}
                           value={editFacultyForm.department}
                           onChange={(e) =>
                             setEditFacultyForm((f) => ({
@@ -544,9 +577,9 @@ export default function AdminWorkspacePage() {
                               department: e.target.value,
                             }))
                           }
-                          className="w-full rounded border border-slate-300 px-2.5 py-1.5 bg-white"
+                          className="w-full rounded border border-slate-300 px-2.5 py-1.5 bg-white disabled:opacity-50"
                         >
-                          {(deptData.results || [])
+                          {allDepartments
                             .filter((d) => d.is_active || d.id === editFacultyForm.department)
                             .map((d) => (
                               <option key={d.id} value={d.id}>
