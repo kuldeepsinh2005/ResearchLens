@@ -112,10 +112,10 @@ class DepartmentAPITests(TestCase):
             self.assertEqual(res.status_code, 400)
             self.assertIn("code", res.data)
 
-        # Unrelated IntegrityError is NOT masked as 400
+        # Unrelated IntegrityError mentioning "code" column is NOT misclassified as duplicate code
         with patch(
             "departments.serializers.DepartmentSerializer.save",
-            side_effect=IntegrityError("null value in column name violates not-null constraint"),
+            side_effect=IntegrityError('null value in column "code" violates not-null constraint'),
         ):
             with self.assertRaises(IntegrityError):
                 self.client.post("/api/v1/departments/", {"code": "NEWD2", "name": "New Dept 2"}, format="json")

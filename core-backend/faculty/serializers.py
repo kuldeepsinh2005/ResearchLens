@@ -129,8 +129,15 @@ class AdminFacultyOnboardSerializer(serializers.Serializer):
                     },
                 )
         except IntegrityError as exc:
+            constraint_name = (
+                getattr(getattr(getattr(exc, "__cause__", None), "diag", None), "constraint_name", "") or ""
+            )
             msg = str(exc).lower()
-            if "uq_user_email_lower" in msg or "users_email_key" in msg or "email" in msg:
+            if (
+                constraint_name in {"uq_user_email_lower", "users_email_key"}
+                or "uq_user_email_lower" in msg
+                or "users_email_key" in msg
+            ):
                 raise ValidationError({"email": ["A user with this email already exists."]}) from exc
             raise
         return profile

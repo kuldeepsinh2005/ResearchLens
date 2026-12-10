@@ -186,10 +186,10 @@ class FacultyAdminAPITests(TestCase):
             self.assertEqual(res.status_code, 400)
             self.assertIn("email", res.data)
 
-        # Unrelated IntegrityError is not masked as 400
+        # Unrelated IntegrityError mentioning "email" column is NOT misclassified as duplicate email
         with patch(
             "faculty.serializers.User.objects.create_user",
-            side_effect=IntegrityError("unexpected foreign key violation"),
+            side_effect=IntegrityError('null value in column "email" violates not-null constraint'),
         ):
             with self.assertRaises(IntegrityError):
                 self.client.post(

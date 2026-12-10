@@ -31,14 +31,20 @@ class DepartmentViewSet(viewsets.ModelViewSet):
             return qs.filter(id=user.department_id)
         return qs
 
+    def _handle_integrity_error(self, exc: IntegrityError) -> None:
+        constraint_name = (
+            getattr(getattr(getattr(exc, "__cause__", None), "diag", None), "constraint_name", "") or ""
+        )
+        msg = str(exc).lower()
+        if constraint_name == "departments_code_key" or "departments_code_key" in msg:
+            raise ValidationError({"code": ["A department with this code already exists."]}) from exc
+
     def perform_create(self, serializer):
         try:
             with transaction.atomic():
                 serializer.save()
         except IntegrityError as exc:
-            msg = str(exc).lower()
-            if "code" in msg or "departments_code_key" in msg:
-                raise ValidationError({"code": ["A department with this code already exists."]}) from exc
+            self._handle_integrity_error(exc)
             raise
 
     def perform_update(self, serializer):
@@ -46,9 +52,7 @@ class DepartmentViewSet(viewsets.ModelViewSet):
             with transaction.atomic():
                 serializer.save()
         except IntegrityError as exc:
-            msg = str(exc).lower()
-            if "code" in msg or "departments_code_key" in msg:
-                raise ValidationError({"code": ["A department with this code already exists."]}) from exc
+            self._handle_integrity_error(exc)
             raise
 
     @action(detail=True, methods=["post"])
