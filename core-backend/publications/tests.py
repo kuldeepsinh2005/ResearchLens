@@ -1,7 +1,9 @@
 """Tests for Module 1 alignment: normalization, backfill, GOOGLE_SCHOLAR, and visibility."""
 
 from importlib import import_module
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+import httpx
 
 from django.apps import apps
 from django.db import IntegrityError, connection, transaction
@@ -458,4 +460,448 @@ class Module4PublicationAndAssociationAPITests(TestCase):
                     {"title": "Unrelated DB Error"},
                     format="json",
                 )
+
+
+class MetadataEnrichmentApiTests(TestCase):
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.faculty_user = User.objects.create_user(
+            email="enrich.fac@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.faculty_profile = FacultyProfile.objects.create(
+            user=self.faculty_user,
+            department=self.dept,
+            full_name="Dr. Enrich Faculty",
+            designation="Professor",
+        )
+        self.admin_user = User.objects.create_user(
+            email="enrich.admin@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.DEPT_ADMIN,
+            department=self.dept,
+        )
+        self.client = APIClient()
+
+    def test_enrichment_permissions_and_blank_validation(self):
+        # Unauthenticated -> 401
+        res = self.client.post("/api/v1/publications/enrichment/search/", {"doi": "10.1000/1"}, format="json")
+        self.assertEqual(res.status_code, 401)
+
+        # DEPT_ADMIN -> 403
+        self.client.force_authenticate(user=self.admin_user)
+        res = self.client.post("/api/v1/publications/enrichment/search/", {"doi": "10.1000/1"}, format="json")
+        self.assertEqual(res.status_code, 403)
+
+        # FACULTY with blank inputs -> 400
+        self.client.force_authenticate(user=self.faculty_user)
+        for bad_payload in ({}, {"doi": "   ", "query": ""}, {"doi": None, "query": "   "}):
+            res = self.client.post("/api/v1/publications/enrichment/search/", bad_payload, format="json")
+            self.assertEqual(res.status_code, 400)
+
+    def test_enrichment_doi_success_no_db_writes(self):
+        crossref_payload = {
+            "message": {
+                "title": ["Deep Learning for Code"],
+                "DOI": "10.1145/123456",
+                "abstract": "<jats:p>A novel approach.</jats:p>",
+                "published-print": {"date-parts": [[2024, 5, 10]]},
+                "container-title": ["IEEE TSE"],
+                "type": "journal-article",
+                "publisher": "IEEE",
+                "subject": ["Software Engineering"],
+                "URL": "https://ieeexplore.ieee.org/document/123456",
+                "author": [
+                    {"given": "Enrich", "family": "Faculty"},
+                    {"given": "Jane", "family": "Doe"},
+                ],
+            }
+        }
+        openalex_payload = {
+            "id": "https://openalex.org/W99999",
+            "title": "Deep Learning for Code",
+            "doi": "https://doi.org/10.1145/123456",
+            "abstract_inverted_index": {"A": [0], "novel": [1], "approach.": [2]},
+            "publication_year": 2024,
+            "publication_date": "2024-05-10",
+            "type": "article",
+            "primary_location": {
+                "landing_page_url": "https://dl.acm.org/doi/10.1145/123456",
+                "source": {"display_name": "IEEE TSE", "host_organization_name": "IEEE"},
+            },
+            "topics": [{"display_name": "Machine Learning"}],
+            "authorships": [
+                {"author": {"display_name": "Enrich Faculty"}},
+                {"author": {"display_name": "Jane Doe"}},
+            ],
+        }
+
+        def fake_get(url, params=None):
+            resp = MagicMock()
+            if "crossref.org" in url:
+                resp.status_code = 200
+                resp.json.return_value = crossref_payload
+            else:
+                resp.status_code = 200
+                resp.json.return_value = openalex_payload
+            return resp
+
+        fake_client = MagicMock()
+        fake_client.get.side_effect = fake_get
+        fake_cm = MagicMock()
+        fake_cm.__enter__.return_value = fake_client
+        fake_cm.__exit__.return_value = False
+
+        self.client.force_authenticate(user=self.faculty_user)
+        with patch("publications.providers.httpx.Client", return_value=fake_cm):
+            res = self.client.post(
+                "/api/v1/publications/enrichment/search/",
+                {"doi": "https://doi.org/10.1145/123456", "query": "fallback query"},
+                format="json",
+            )
+
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["search_mode"], "doi")
+        self.assertEqual(res.data["warnings"], [])
+        self.assertEqual(len(res.data["candidates"]), 2)
+
+        cr = res.data["candidates"][0]
+        self.assertEqual(cr["metadata_source"], MetadataSource.CROSSREF)
+        self.assertEqual(cr["abstract"], "A novel approach.")
+        self.assertEqual(cr["paper_url"], "https://ieeexplore.ieee.org/document/123456")
+        self.assertIn("api.crossref.org/works/", cr["source_url"])
+        self.assertEqual(len(cr["authors"]), 2)
+
+        oa = res.data["candidates"][1]
+        self.assertEqual(oa["metadata_source"], MetadataSource.OPENALEX)
+        self.assertEqual(oa["abstract"], "A novel approach.")
+        self.assertEqual(oa["paper_url"], "https://dl.acm.org/doi/10.1145/123456")
+        self.assertEqual(oa["source_url"], "https://openalex.org/W99999")
+        self.assertEqual(Publication.objects.count(), 0)
+
+    def test_enrichment_partial_provider_failure_graceful(self):
+        openalex_payload = {
+            "results": [
+                {
+                    "id": "https://openalex.org/W111",
+                    "title": "Query Match Paper",
+                    "publication_year": 2023,
+                    "authorships": [{"author": {"display_name": "Author One"}}],
+                }
+            ]
+        }
+
+        def fake_get(url, params=None):
+            if "crossref.org" in url:
+                raise httpx.TimeoutException("timed out")
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = openalex_payload
+            return resp
+
+        fake_client = MagicMock()
+        fake_client.get.side_effect = fake_get
+        fake_cm = MagicMock()
+        fake_cm.__enter__.return_value = fake_client
+        fake_cm.__exit__.return_value = False
+
+        self.client.force_authenticate(user=self.faculty_user)
+        with patch("publications.providers.httpx.Client", return_value=fake_cm):
+            res = self.client.post(
+                "/api/v1/publications/enrichment/search/",
+                {"query": "Query Match Paper"},
+                format="json",
+            )
+
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["search_mode"], "query")
+        self.assertEqual(len(res.data["candidates"]), 1)
+        self.assertEqual(res.data["candidates"][0]["metadata_source"], MetadataSource.OPENALEX)
+        self.assertEqual(len(res.data["warnings"]), 1)
+        self.assertEqual(res.data["warnings"][0]["provider"], MetadataSource.CROSSREF)
+
+
+class ManualPublicationSubmissionTests(TestCase):
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.user_a = User.objects.create_user(
+            email="sub.a@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_a = FacultyProfile.objects.create(
+            user=self.user_a,
+            department=self.dept,
+            full_name="Dr. Submitter A",
+            designation="Professor",
+        )
+        self.user_b = User.objects.create_user(
+            email="sub.b@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_b = FacultyProfile.objects.create(
+            user=self.user_b,
+            department=self.dept,
+            full_name="Dr. CoAuthor B",
+            designation="Associate Professor",
+        )
+        self.user_no_profile = User.objects.create_user(
+            email="noprof@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.admin_user = User.objects.create_user(
+            email="sub.admin@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.DEPT_ADMIN,
+            department=self.dept,
+        )
+        self.client = APIClient()
+
+    def test_manual_submit_permissions_and_missing_profile(self):
+        res = self.client.post("/api/v1/publications/manual-submit/", {}, format="json")
+        self.assertEqual(res.status_code, 401)
+
+        self.client.force_authenticate(user=self.admin_user)
+        res = self.client.post("/api/v1/publications/manual-submit/", {}, format="json")
+        self.assertEqual(res.status_code, 403)
+
+        self.client.force_authenticate(user=self.user_no_profile)
+        res = self.client.post("/api/v1/publications/manual-submit/", {}, format="json")
+        self.assertEqual(res.status_code, 404)
+
+    def test_workflow_b_create_and_duplicate_detection(self):
+        self.client.force_authenticate(user=self.user_a)
+        payload = {
+            "title": "Manual Paper Alpha",
+            "doi": "https://doi.org/10.5555/ALPHA.1",
+            "publication_year": 2025,
+            "venue_name": "ICSE",
+            "venue_type": "CONFERENCE",
+            "authors": [
+                {
+                    "author_name": "Dr. Submitter A",
+                    "author_position": 1,
+                    "faculty_profile_id": str(self.fac_a.id),
+                },
+                {
+                    "author_name": "Dr. CoAuthor B",
+                    "author_position": 2,
+                    "faculty_profile_id": str(self.fac_b.id),
+                },
+                {
+                    "author_name": "External Collaborator",
+                    "author_position": 3,
+                },
+            ],
+        }
+        res = self.client.post("/api/v1/publications/manual-submit/", payload, format="json")
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(res.data["approval_status"], ApprovalStatus.APPROVED)
+        self.assertFalse(res.data["is_removed"])
+        self.assertTrue(res.data["is_publicly_visible"])
+
+        pub_id = res.data["publication"]["id"]
+        pub = Publication.objects.get(pk=pub_id)
+        self.assertEqual(pub.last_updated_by_id, self.user_a.id)
+        self.assertEqual(pub.normalized_doi, "10.5555/alpha.1")
+
+        # Co-author B must be PENDING, external author must have faculty=None & approval_status=None
+        assoc_b = PublicationAuthor.objects.get(publication=pub, faculty=self.fac_b)
+        self.assertEqual(assoc_b.approval_status, ApprovalStatus.PENDING)
+        ext = PublicationAuthor.objects.get(publication=pub, author_position=3)
+        self.assertIsNone(ext.faculty)
+        self.assertIsNone(ext.approval_status)
+
+        # Duplicate DOI rejected with 400 + existing_publication_id
+        dup_doi_res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "title": "Different Title Same DOI",
+                "doi": "doi:10.5555/alpha.1",
+                "publication_year": 2025,
+                "authors": [
+                    {
+                        "author_name": "Dr. Submitter A",
+                        "author_position": 1,
+                        "faculty_profile_id": str(self.fac_a.id),
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(dup_doi_res.status_code, 400)
+        self.assertEqual(str(dup_doi_res.data["existing_publication_id"]), str(pub.id))
+
+        # Duplicate normalized title + year (no DOI) rejected with 400 + existing_publication_id
+        dup_title_res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "title": "  manual   paper alpha! ",
+                "publication_year": 2025,
+                "authors": [
+                    {
+                        "author_name": "Dr. Submitter A",
+                        "author_position": 1,
+                        "faculty_profile_id": str(self.fac_a.id),
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(dup_title_res.status_code, 400)
+        self.assertEqual(str(dup_title_res.data["existing_publication_id"]), str(pub.id))
+
+    def test_workflow_b_author_validation_and_integrity_error(self):
+        self.client.force_authenticate(user=self.user_a)
+
+        # Submitter missing from authors -> 400
+        res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "title": "No Submitter",
+                "publication_year": 2024,
+                "authors": [
+                    {
+                        "author_name": "Dr. CoAuthor B",
+                        "author_position": 1,
+                        "faculty_profile_id": str(self.fac_b.id),
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400)
+
+        # Gap in positions -> 400
+        res_gap = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "title": "Gap Positions",
+                "publication_year": 2024,
+                "authors": [
+                    {
+                        "author_name": "Dr. Submitter A",
+                        "author_position": 1,
+                        "faculty_profile_id": str(self.fac_a.id),
+                    },
+                    {"author_name": "Ext", "author_position": 3},
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(res_gap.status_code, 400)
+
+        # Concurrent uq_publication_normalized_doi collision -> 400
+        with patch(
+            "publications.models.Publication.objects.create",
+            side_effect=IntegrityError('duplicate key value violates unique constraint "uq_publication_normalized_doi"'),
+        ):
+            res_col = self.client.post(
+                "/api/v1/publications/manual-submit/",
+                {
+                    "title": "Race Paper",
+                    "doi": "10.9999/race-doi",
+                    "publication_year": 2024,
+                    "authors": [
+                        {
+                            "author_name": "Dr. Submitter A",
+                            "author_position": 1,
+                            "faculty_profile_id": str(self.fac_a.id),
+                        }
+                    ],
+                },
+                format="json",
+            )
+            self.assertEqual(res_col.status_code, 400)
+            self.assertIn("doi", res_col.data)
+
+    def test_workflow_a_reuse_existing_publication(self):
+        pub = Publication.objects.create(
+            title="Shared Existing Paper",
+            publication_year=2024,
+            metadata_source=MetadataSource.OPENALEX,
+        )
+        PublicationAuthor.objects.create(
+            publication=pub,
+            faculty=self.fac_a,
+            author_name="Dr. Submitter A",
+            author_position=1,
+            approval_status=ApprovalStatus.REJECTED,
+            is_removed=True,
+        )
+        PublicationAuthor.objects.create(
+            publication=pub,
+            faculty=None,
+            author_name="External Slot",
+            author_position=2,
+            approval_status=None,
+        )
+
+        # Caller A already has REJECTED + is_removed=True -> must preserve state
+        self.client.force_authenticate(user=self.user_a)
+        res_existing = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(pub.id)},
+            format="json",
+        )
+        self.assertEqual(res_existing.status_code, 200)
+        self.assertEqual(res_existing.data["approval_status"], ApprovalStatus.REJECTED)
+        self.assertTrue(res_existing.data["is_removed"])
+
+        # Caller B tries to claim position 1 (owned by A) -> 400
+        self.client.force_authenticate(user=self.user_b)
+        res_conflict = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(pub.id), "author_position": 1},
+            format="json",
+        )
+        self.assertEqual(res_conflict.status_code, 400)
+
+        # Caller B links external slot at position 2 -> APPROVED, is_removed=False
+        res_link_ext = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(pub.id), "author_position": 2},
+            format="json",
+        )
+        self.assertEqual(res_link_ext.status_code, 200)
+        self.assertEqual(res_link_ext.data["approval_status"], ApprovalStatus.APPROVED)
+        self.assertFalse(res_link_ext.data["is_removed"])
+        self.assertEqual(
+            PublicationAuthor.objects.get(publication=pub, author_position=2).faculty_id,
+            self.fac_b.id,
+        )
+
+        # New publication where B appends at position 2 (max + 1)
+        pub2 = Publication.objects.create(
+            title="Appendable Paper",
+            publication_year=2024,
+        )
+        PublicationAuthor.objects.create(
+            publication=pub2,
+            faculty=self.fac_a,
+            author_name="Dr. Submitter A",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+        )
+        # Gap position 3 -> 400
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/publications/manual-submit/",
+                {
+                    "existing_publication_id": str(pub2.id),
+                    "author_position": 3,
+                    "author_name": "Dr. CoAuthor B",
+                },
+                format="json",
+            ).status_code,
+            400,
+        )
+        # Sequential position 2 -> 200
+        res_append = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "existing_publication_id": str(pub2.id),
+                "author_position": 2,
+                "author_name": "Dr. CoAuthor B",
+            },
+            format="json",
+        )
+        self.assertEqual(res_append.status_code, 200)
+        self.assertEqual(res_append.data["author_position"], 2)
+        self.assertEqual(res_append.data["approval_status"], ApprovalStatus.APPROVED)
 

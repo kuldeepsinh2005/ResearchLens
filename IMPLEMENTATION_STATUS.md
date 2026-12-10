@@ -2,7 +2,7 @@
 
 ## Current phase
 
-**Modules 1–4 + Pre-Module 5 Audit Remediation complete — Ready for Module 5.**
+**Modules 1–5 complete — Ready for Module 6.**
 
 This status reflects the current repository progress reported on 2026-12-10. Update this file whenever implementation work is completed.
 
@@ -31,10 +31,12 @@ This status reflects the current repository progress reported on 2026-12-10. Upd
   - Normalized all 7 nullable `FacultyProfile` text fields (`""`/whitespace → `None`, lowercase `institutional_email`) in `FacultyProfile.clean()`.
   - Added `transaction.atomic()` + constraint-specific `IntegrityError` → `400 ValidationError` handling for department `code`, onboarding `email`, and publication `normalized_doi` collisions.
   - Added `publication_year >= 1` validation, global DRF `PageNumberPagination` (`PAGE_SIZE = 20`), direct `normalized_title`/`normalized_doi` write protection + `0004_alter_publication_normalized_title`, and omitted `metadata_source` from `PublicPublicationSerializer`.
-- [x] **Validation:** `manage.py check`, `makemigrations --check --dry-run`, `manage.py migrate`, and `26/26` tests passed across `accounts`, `departments`, `faculty`, and `publications`.
+- [x] **Module 5 — Manual publication submission & metadata enrichment:**
+  - Metadata enrichment (`POST /api/v1/publications/enrichment/search/`): `IsFaculty`-protected Crossref and OpenAlex clients (`publications/providers.py`, `timeout=8.0`, polite `mailto` settings) normalizing candidates into the `Publication` vocabulary without DB writes and isolating provider failures/timeouts.
+  - Manual submission (`POST /api/v1/publications/manual-submit/`): `IsFaculty`-protected `request.user`-resolved submission supporting Workflow A (transactional `select_for_update()` reuse of existing canonical publications, external-slot linking, sequential append, and preservation of existing `approval_status`/`is_removed`) and Workflow B (new canonical publication creation with `normalized_doi` and `normalized_title + publication_year` duplicate checks, ordered sequential `1..N` author validation, `APPROVED` for submitter / `PENDING` for DDU co-authors / `NULL` for external authors, and constraint-specific `IntegrityError` handling).
+- [x] **Validation:** `manage.py check`, `makemigrations --check --dry-run`, `manage.py migrate`, and `33/33` tests passed across `accounts`, `departments`, `faculty`, and `publications`.
 
 ## Upcoming modules
-- [ ] **Module 5 — Manual publication submission:** repository lookup, manual metadata entry, and Crossref/OpenAlex enrichment.
 - [ ] **Module 6 — Publication discovery:** permitted Google Scholar imports/exports as primary discovery source, secondary metadata enrichment, and independent faculty confirmation.
 - [ ] **Module 7 — Search, filtering, and frontend integration:** React + JavaScript + Tailwind UI.
 

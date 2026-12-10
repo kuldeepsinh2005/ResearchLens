@@ -2,7 +2,7 @@
 
 from rest_framework import serializers
 
-from .models import Publication, PublicationAuthor
+from .models import MetadataSource, Publication, PublicationAuthor, VenueType
 from .services import normalize_doi
 
 
@@ -122,3 +122,196 @@ class FacultyAssociationSerializer(serializers.ModelSerializer):
             "publication",
         )
         read_only_fields = fields
+
+
+class EnrichmentSearchSerializer(serializers.Serializer):
+    """Validate DOI or bibliographic query input for external enrichment search."""
+
+    doi = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        max_length=255,
+    )
+    query = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        max_length=512,
+    )
+
+    def validate(self, attrs):
+        normalized_doi_val = normalize_doi(attrs.get("doi"))
+        cleaned_query = (attrs.get("query") or "").strip() or None
+        if not normalized_doi_val and not cleaned_query:
+            raise serializers.ValidationError(
+                "Provide at least one non-empty 'doi' or 'query'."
+            )
+        return {"doi": normalized_doi_val, "query": cleaned_query}
+
+
+class ManualAuthorInputSerializer(serializers.Serializer):
+    """Validate a single ordered author entry for manual publication submission."""
+
+    author_name = serializers.CharField(
+        required=True,
+        allow_blank=False,
+        max_length=255,
+    )
+    author_position = serializers.IntegerField(required=True, min_value=1)
+    faculty_profile_id = serializers.UUIDField(
+        required=False,
+        allow_null=True,
+        default=None,
+    )
+
+    def validate_author_name(self, value):
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("author_name cannot be blank.")
+        return cleaned
+
+
+class ManualSubmitReuseSerializer(serializers.Serializer):
+    """Workflow A: Reuse an existing canonical publication and link caller."""
+
+    existing_publication_id = serializers.UUIDField(required=True)
+    author_position = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+        default=None,
+    )
+    author_name = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        max_length=255,
+        default=None,
+    )
+
+
+class ManualSubmitCreateSerializer(serializers.Serializer):
+    """Workflow B: Create a new canonical publication and ordered author rows."""
+
+    title = serializers.CharField(required=True, allow_blank=False, max_length=512)
+    doi = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        max_length=255,
+        default=None,
+    )
+    abstract = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        default=None,
+    )
+    publication_year = serializers.IntegerField(required=True, min_value=1)
+    publication_date = serializers.DateField(
+        required=False,
+        allow_null=True,
+        default=None,
+    )
+    venue_name = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        max_length=255,
+        default=None,
+    )
+    venue_type = serializers.ChoiceField(
+        choices=VenueType.choices,
+        required=False,
+        allow_null=True,
+        default=None,
+    )
+    publisher = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        max_length=255,
+        default=None,
+    )
+    keywords = serializers.ListField(
+        child=serializers.CharField(allow_blank=False, max_length=128),
+        required=False,
+        default=list,
+    )
+    paper_url = serializers.URLField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        max_length=1000,
+        default=None,
+    )
+    source_url = serializers.URLField(
+        required=False,
+        allow_blank=True,
+        max_length=1000,
+        default="",
+    )
+    metadata_source = serializers.ChoiceField(
+        choices=MetadataSource.choices,
+        required=False,
+        default=MetadataSource.MANUAL,
+    )
+    authors = ManualAuthorInputSerializer(many=True, required=True)
+
+    def validate_title(self, value):
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("title cannot be blank.")
+        return cleaned
+
+    def validate_doi(self, value):
+        return (value or "").strip() or None
+
+    def validate_abstract(self, value):
+        return (value or "").strip() or None
+
+    def validate_venue_name(self, value):
+        return (value or "").strip() or None
+
+    def validate_publisher(self, value):
+        return (value or "").strip() or None
+
+    def validate_paper_url(self, value):
+        return (value or "").strip() or None
+
+    def validate_source_url(self, value):
+        return (value or "").strip()
+
+    def validate_authors(self, value):
+        if not value:
+            raise serializers.ValidationError("At least one author is required.")
+
+        positions = [entry["author_position"] for entry in value]
+        if len(set(positions)) != len(positions):
+            raise serializers.ValidationError(
+                "Author positions must not contain duplicates."
+            )
+        if sorted(positions) != list(range(1, len(value) + 1)):
+            raise serializers.ValidationError(
+                "Author positions must be sequential starting from 1."
+            )
+
+        faculty_ids = [
+            entry["faculty_profile_id"]
+            for entry in value
+            if entry.get("faculty_profile_id") is not None
+        ]
+        if len(set(faculty_ids)) != len(faculty_ids):
+            raise serializers.ValidationError(
+                "Duplicate faculty_profile_id values are not allowed in authors."
+            )
+
+        submitter = self.context["faculty_profile"]
+        submitter_matches = [fid for fid in faculty_ids if fid == submitter.id]
+        if len(submitter_matches) != 1:
+            raise serializers.ValidationError(
+                "Exactly one author entry must be linked to your own faculty profile."
+            )
+
+        return value

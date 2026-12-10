@@ -1102,12 +1102,12 @@ approval before implementation.
 
 According to `IMPLEMENTATION_STATUS.md`:
 
--   Modules 1, 2, 3, and 4 are complete (including the pre-Module 5 audit remediation).
--   Module 5 is the next module: Manual publication submission & metadata enrichment.
--   Modules 6 and 7 remain pending.
+-   Modules 1, 2, 3, 4, and 5 are complete.
+-   Module 6 is the next module: Google Scholar publication discovery & faculty confirmation.
+-   Module 7 remains pending.
 
-Therefore, the next implementation task should be **Module 5 only**. The
+Therefore, the next implementation task should be **Module 6 only**. The
 coding agent should inspect the current `publications/` and `faculty/`
-implementations, then implement Module 5 according to this guide without
-rebuilding Modules 1--4, starting Modules 6--7 prematurely, or changing
+implementations, then implement Module 6 according to this guide without
+rebuilding Modules 1--5, starting Module 7 prematurely, or changing
 the agreed five-table architecture.

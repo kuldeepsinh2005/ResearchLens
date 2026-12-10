@@ -4,8 +4,8 @@ import re
 import unicodedata
 
 from django.core.exceptions import ObjectDoesNotExist
-from django.db import transaction
-from django.db.models import Prefetch
+from django.db import IntegrityError, transaction
+from django.db.models import Max, Prefetch
 from rest_framework.exceptions import NotFound, ValidationError
 
 
@@ -129,8 +129,239 @@ def restore_faculty_association(publication, faculty_profile):
     return link
 
 
+def _get_constraint_name(exc: IntegrityError) -> str:
+    cause = getattr(exc, "__cause__", None)
+    diag = getattr(cause, "diag", None)
+    return getattr(diag, "constraint_name", "") or ""
+
+
+def reuse_existing_publication_for_faculty(
+    *,
+    publication_id,
+    faculty_profile,
+    author_position: int | None = None,
+    author_name: str | None = None,
+):
+    """Workflow A: Link caller to an existing canonical publication or return existing link."""
+    from .models import ApprovalStatus, Publication, PublicationAuthor
+
+    try:
+        with transaction.atomic():
+            publication = (
+                Publication.objects.select_for_update()
+                .filter(pk=publication_id)
+                .first()
+            )
+            if publication is None:
+                raise NotFound("Publication not found.")
+
+            existing_for_faculty = (
+                PublicationAuthor.objects.select_for_update()
+                .filter(publication=publication, faculty=faculty_profile)
+                .first()
+            )
+            if existing_for_faculty is not None:
+                return existing_for_faculty
+
+            if author_position is None:
+                raise ValidationError(
+                    {
+                        "author_position": (
+                            "author_position is required when linking to an existing publication."
+                        )
+                    }
+                )
+
+            pos_row = (
+                PublicationAuthor.objects.select_for_update()
+                .filter(publication=publication, author_position=author_position)
+                .first()
+            )
+            if pos_row is not None:
+                if pos_row.faculty_id is None:
+                    pos_row.faculty = faculty_profile
+                    pos_row.approval_status = ApprovalStatus.APPROVED
+                    pos_row.is_removed = False
+                    pos_row.save(
+                        update_fields=[
+                            "faculty",
+                            "approval_status",
+                            "is_removed",
+                            "updated_at",
+                        ]
+                    )
+                    return pos_row
+                if pos_row.faculty_id == faculty_profile.id:
+                    return pos_row
+                raise ValidationError(
+                    {
+                        "author_position": (
+                            "This author position is already linked to another faculty member."
+                        )
+                    }
+                )
+
+            max_pos = (
+                PublicationAuthor.objects.select_for_update()
+                .filter(publication=publication)
+                .aggregate(max_p=Max("author_position"))["max_p"]
+                or 0
+            )
+            if author_position != max_pos + 1:
+                raise ValidationError(
+                    {
+                        "author_position": (
+                            f"New author_position must equal the next sequential position ({max_pos + 1})."
+                        )
+                    }
+                )
+
+            cleaned_name = (author_name or "").strip()
+            if not cleaned_name:
+                raise ValidationError(
+                    {
+                        "author_name": (
+                            "author_name is required when appending a new author position."
+                        )
+                    }
+                )
+
+            return PublicationAuthor.objects.create(
+                publication=publication,
+                faculty=faculty_profile,
+                author_name=cleaned_name,
+                author_position=author_position,
+                approval_status=ApprovalStatus.APPROVED,
+                is_removed=False,
+            )
+    except IntegrityError as exc:
+        constraint = _get_constraint_name(exc)
+        msg = str(exc)
+        if constraint == "uq_pub_author_faculty" or "uq_pub_author_faculty" in msg:
+            existing = PublicationAuthor.objects.filter(
+                publication_id=publication_id,
+                faculty=faculty_profile,
+            ).first()
+            if existing is not None:
+                return existing
+            raise ValidationError(
+                {"detail": "Faculty association already exists for this publication."}
+            ) from exc
+        if constraint == "uq_pub_author_position" or "uq_pub_author_position" in msg:
+            raise ValidationError(
+                {"author_position": "This author position is already taken."}
+            ) from exc
+        raise
+
+
+def create_manual_publication(*, faculty_profile, user, validated_data: dict):
+    """Workflow B: Create a new canonical publication and ordered author associations."""
+    from faculty.models import FacultyProfile
+
+    from .models import ApprovalStatus, Publication, PublicationAuthor
+
+    data = dict(validated_data)
+    authors_data = data.pop("authors")
+
+    doi_val = normalize_doi(data.get("doi"))
+    title_val = normalize_title(data.get("title"))
+    pub_year = data["publication_year"]
+
+    if doi_val:
+        existing = Publication.objects.filter(normalized_doi=doi_val).first()
+        if existing is not None:
+            raise ValidationError(
+                {
+                    "doi": "A canonical publication with this DOI already exists.",
+                    "existing_publication_id": str(existing.id),
+                }
+            )
+    else:
+        existing = Publication.objects.filter(
+            normalized_title=title_val,
+            publication_year=pub_year,
+        ).first()
+        if existing is not None:
+            raise ValidationError(
+                {
+                    "title": (
+                        "A canonical publication with this normalized title and year already exists."
+                    ),
+                    "existing_publication_id": str(existing.id),
+                }
+            )
+
+    referenced_faculty_ids = {
+        entry["faculty_profile_id"]
+        for entry in authors_data
+        if entry.get("faculty_profile_id") is not None
+    }
+    faculty_map = {
+        fp.id: fp
+        for fp in FacultyProfile.objects.filter(id__in=referenced_faculty_ids)
+    }
+    if len(faculty_map) != len(referenced_faculty_ids):
+        raise ValidationError(
+            {"authors": "One or more referenced faculty_profile_id values do not exist."}
+        )
+
+    try:
+        with transaction.atomic():
+            publication = Publication.objects.create(
+                **data,
+                last_updated_by=user,
+            )
+            for entry in authors_data:
+                fac_id = entry.get("faculty_profile_id")
+                if fac_id is None:
+                    fac_obj = None
+                    status = None
+                elif fac_id == faculty_profile.id:
+                    fac_obj = faculty_profile
+                    status = ApprovalStatus.APPROVED
+                else:
+                    fac_obj = faculty_map[fac_id]
+                    status = ApprovalStatus.PENDING
+
+                PublicationAuthor.objects.create(
+                    publication=publication,
+                    faculty=fac_obj,
+                    author_name=entry["author_name"],
+                    author_position=entry["author_position"],
+                    approval_status=status,
+                    is_removed=False,
+                )
+            return publication
+    except IntegrityError as exc:
+        constraint = _get_constraint_name(exc)
+        msg = str(exc)
+        if (
+            constraint == "uq_publication_normalized_doi"
+            or "uq_publication_normalized_doi" in msg
+        ):
+            existing = (
+                Publication.objects.filter(normalized_doi=doi_val).first()
+                if doi_val
+                else None
+            )
+            detail = {"doi": "A canonical publication with this DOI already exists."}
+            if existing is not None:
+                detail["existing_publication_id"] = str(existing.id)
+            raise ValidationError(detail) from exc
+        if constraint == "uq_pub_author_faculty" or "uq_pub_author_faculty" in msg:
+            raise ValidationError(
+                {"authors": "Duplicate faculty member in author list."}
+            ) from exc
+        if constraint == "uq_pub_author_position" or "uq_pub_author_position" in msg:
+            raise ValidationError(
+                {"authors": "Duplicate author_position in author list."}
+            ) from exc
+        raise
+
+
 __all__ = [
     "approve_faculty_association",
+    "create_manual_publication",
     "get_faculty_associations_queryset",
     "get_public_publications_queryset",
     "get_visible_faculty_publications_queryset",
@@ -139,4 +370,5 @@ __all__ = [
     "reject_faculty_association",
     "remove_faculty_association",
     "restore_faculty_association",
+    "reuse_existing_publication_for_faculty",
 ]

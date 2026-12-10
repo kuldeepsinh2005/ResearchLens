@@ -2,7 +2,7 @@
 
 from django.db import IntegrityError, transaction
 from django.shortcuts import get_object_or_404
-from rest_framework import generics
+from rest_framework import generics, status
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -12,17 +12,24 @@ from accounts.permissions import IsAssociatedFaculty, IsFaculty
 from faculty.models import FacultyProfile
 
 from .models import Publication
+from .providers import search_enrichment_candidates
 from .serializers import (
+    EnrichmentSearchSerializer,
     FacultyAssociationSerializer,
+    ManualSubmitCreateSerializer,
+    ManualSubmitReuseSerializer,
     PublicationMetadataUpdateSerializer,
     PublicPublicationSerializer,
 )
 from .services import (
     approve_faculty_association,
+    create_manual_publication,
+    get_faculty_associations_queryset,
     get_public_publications_queryset,
     reject_faculty_association,
     remove_faculty_association,
     restore_faculty_association,
+    reuse_existing_publication_for_faculty,
 )
 
 
@@ -101,3 +108,68 @@ class PublicationAssociationRemoveView(_BaseFacultyAssociationActionView):
 
 class PublicationAssociationRestoreView(_BaseFacultyAssociationActionView):
     action_fn = staticmethod(restore_faculty_association)
+
+
+class EnrichmentSearchView(APIView):
+    """Search Crossref and OpenAlex for candidate metadata without DB writes."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request):
+        serializer = EnrichmentSearchSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result = search_enrichment_candidates(
+            doi=serializer.validated_data.get("doi"),
+            query=serializer.validated_data.get("query"),
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+
+class ManualPublicationSubmitView(APIView):
+    """Submit a publication manually via existing-publication reuse or new creation."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request):
+        try:
+            faculty_profile = request.user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+        if "existing_publication_id" in request.data:
+            serializer = ManualSubmitReuseSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            association = reuse_existing_publication_for_faculty(
+                publication_id=serializer.validated_data["existing_publication_id"],
+                faculty_profile=faculty_profile,
+                author_position=serializer.validated_data.get("author_position"),
+                author_name=serializer.validated_data.get("author_name"),
+            )
+            association = (
+                get_faculty_associations_queryset(faculty_profile)
+                .filter(pk=association.pk)
+                .first()
+                or association
+            )
+            return Response(
+                FacultyAssociationSerializer(association).data,
+                status=status.HTTP_200_OK,
+            )
+
+        serializer = ManualSubmitCreateSerializer(
+            data=request.data,
+            context={"faculty_profile": faculty_profile},
+        )
+        serializer.is_valid(raise_exception=True)
+        publication = create_manual_publication(
+            faculty_profile=faculty_profile,
+            user=request.user,
+            validated_data=serializer.validated_data,
+        )
+        association = get_faculty_associations_queryset(faculty_profile).get(
+            publication=publication
+        )
+        return Response(
+            FacultyAssociationSerializer(association).data,
+            status=status.HTTP_201_CREATED,
+        )
