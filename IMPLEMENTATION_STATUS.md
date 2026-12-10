@@ -1,0 +1,47 @@
+# ResearchLens — Implementation Status (v2.1)
+
+## Current phase
+
+**Module 4 complete — Central publication repository, independent faculty associations, and shared metadata editing implemented.**
+
+This status reflects the current repository progress reported on 2026-12-10. Update this file whenever implementation work is completed.
+
+## Completed
+
+- [x] **Architecture alignment:** Django + DRF is the sole backend and schema owner; PostgreSQL 16; React + JavaScript + Vite + Tailwind; Docker Compose services `db`, `backend`, `frontend`.
+- [x] **Module 1 — Five-table core schema, alignment, JWT auth & RBAC:**
+  - `Department`, `User`, `FacultyProfile`, `Publication` (including `normalized_doi` partial uniqueness, `normalized_title`, `(normalized_title, publication_year)` index, bulk-safe normalization, and `GOOGLE_SCHOLAR` choice), and `PublicationAuthor`.
+  - Applied incremental migration `publications.0003_publication_normalization_and_google_scholar` against PostgreSQL 16.
+  - Authentication endpoints: `POST /api/v1/auth/login/`, `POST /api/v1/auth/refresh/`, `GET /api/v1/auth/me/`.
+  - Server-side RBAC permission classes: `IsFaculty`, `IsDeptAdmin`, `IsSuperAdmin`, `IsDeptAdminOrSuperAdmin` (with `Publication` department resolution), `IsFacultyOwner`, `IsAssociatedFaculty`.
+- [x] **Module 2 — Department and faculty administration APIs:**
+  - Department management (`/api/v1/departments/`): `SUPER_ADMIN` CRUD/activate/deactivate; `DEPT_ADMIN` read-only for own department; `FACULTY` denied (`403`).
+  - Faculty onboarding & administration (`/api/v1/admin/faculty/`): atomic `User` + `FacultyProfile` creation, `DEPT_ADMIN` department derivation from `request.user.department_id`, admin-controlled updates, and synchronized `deactivate`/`reactivate` preserving historical publications and associations.
+- [x] **Module 3 — Faculty profile and directory APIs:**
+  - Self-service profile (`GET`/`PATCH /api/v1/faculty/me/`): `request.user`-resolved, strict `qualifications` and `research_interests` allowlist (`400` atomic rejection on protected fields), `401`/`403`/`404` authorization matrix.
+  - Public active directory (`GET /api/v1/faculty/`, `GET /api/v1/faculty/<uuid:pk>/`): `AllowAny`, strictly filtered by `FacultyProfile.is_active=True`, `User.is_active=True`, and `Department.is_active=True`, with `?department=` (code or UUID) filtering and public-safe department/profile fields only.
+- [x] **Module 4 — Publication repository and association APIs:**
+  - Public repository (`GET /api/v1/publications/`, `GET /api/v1/publications/<uuid:pk>/`): ordered by `-publication_year`, `-created_at` with ordered public-safe author names (`author_position` ascending, no private status/ID leakage; `DELETE` disallowed with `405`).
+  - Shared metadata editing (`PATCH /api/v1/publications/<uuid:pk>/`): `IsAssociatedFaculty` (any existing `PublicationAuthor` association regardless of status/removal), strict editable allowlist, recalculates `normalized_doi` and `normalized_title`, sets `last_updated_by = request.user`.
+  - Public faculty profile publications (`GET /api/v1/faculty/<uuid:pk>/` & `GET /api/v1/faculty/<uuid:pk>/publications/`): shared visibility helper filtering strictly to `approval_status == "APPROVED"` and `is_removed == False`.
+  - Independent faculty association management (`GET /api/v1/faculty/me/publications/` and `POST /api/v1/publications/<uuid:pk>/association/{approve,reject,remove,restore}/`): atomic `select_for_update()` transitions affecting only the caller's association.
+- [x] **Validation:** `manage.py check`, `makemigrations --check --dry-run`, `manage.py migrate`, and `22/22` tests passed across `accounts`, `departments`, `faculty`, and `publications`.
+
+## Upcoming modules
+- [ ] **Module 5 — Manual publication submission:** repository lookup, manual metadata entry, and Crossref/OpenAlex enrichment.
+- [ ] **Module 6 — Publication discovery:** permitted Google Scholar imports/exports as primary discovery source, secondary metadata enrichment, and independent faculty confirmation.
+- [ ] **Module 7 — Search, filtering, and frontend integration:** React + JavaScript + Tailwind UI.
+
+## Explicitly deferred
+
+- Full deduplication workflow (documented separately; implement when scheduled).
+- Orphaned-publication cleanup (leave orphaned central records untouched; retain publications with no active/visible faculty associations).
+- Any automatic restoration of a faculty-removed association (discovery must preserve `is_removed = TRUE`; only the faculty member can restore).
+- Fuzzy title matching and automatic merging.
+- FastAPI or a separate AI/NLP service.
+- Redis, Celery, background workers.
+- `pgvector`, `pg_trgm`, embeddings, semantic search, and LLM question answering.
+- Citation counts, H-index, analytics dashboards, and advanced research insights.
+- `PublicationChangeRequest`, `AuditLog`, `LEGACY_IMPORTED`, source-provenance/history tables, and other extra workflow tables.
+
+Do not mark deferred work as completed or add it to a module without explicit agreement.

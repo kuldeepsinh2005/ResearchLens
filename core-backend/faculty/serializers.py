@@ -1,0 +1,241 @@
+"""Serializers for faculty onboarding and administration (/api/v1/admin/faculty/)."""
+
+from django.db import transaction
+from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
+
+from accounts.models import User, UserRole
+from departments.models import Department
+from publications.serializers import PublicPublicationSerializer
+from publications.services import get_visible_faculty_publications_queryset
+
+from .models import FacultyProfile
+
+
+class AdminFacultyReadSerializer(serializers.ModelSerializer):
+    """Read-only faculty administration representation (never exposes password)."""
+
+    user_id = serializers.UUIDField(source="user.id", read_only=True)
+    email = serializers.EmailField(source="user.email", read_only=True)
+    user_is_active = serializers.BooleanField(source="user.is_active", read_only=True)
+    department_id = serializers.UUIDField(source="department.id", read_only=True)
+    department_code = serializers.CharField(source="department.code", read_only=True)
+    department_name = serializers.CharField(source="department.name", read_only=True)
+
+    class Meta:
+        model = FacultyProfile
+        fields = (
+            "id",
+            "user_id",
+            "email",
+            "user_is_active",
+            "department_id",
+            "department_code",
+            "department_name",
+            "full_name",
+            "designation",
+            "qualifications",
+            "research_interests",
+            "institutional_email",
+            "official_profile_url",
+            "scholar_profile_url",
+            "scholar_id",
+            "orcid",
+            "is_active",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = fields
+
+
+class AdminFacultyOnboardSerializer(serializers.Serializer):
+    """Atomic onboarding serializer creating User(FACULTY) and FacultyProfile."""
+
+    email = serializers.EmailField(max_length=254)
+    password = serializers.CharField(write_only=True, required=False, allow_blank=True, min_length=8)
+    department_id = serializers.UUIDField(required=False, allow_null=True)
+    full_name = serializers.CharField(max_length=200)
+    designation = serializers.CharField(max_length=120)
+    qualifications = serializers.CharField(max_length=250, required=False, allow_null=True, allow_blank=True)
+    research_interests = serializers.CharField(required=False, allow_null=True, allow_blank=True)
+    institutional_email = serializers.EmailField(max_length=254, required=False, allow_null=True, allow_blank=True)
+    official_profile_url = serializers.URLField(max_length=500, required=False, allow_null=True, allow_blank=True)
+    scholar_profile_url = serializers.URLField(max_length=500, required=False, allow_null=True, allow_blank=True)
+    scholar_id = serializers.CharField(max_length=100, required=False, allow_null=True, allow_blank=True)
+    orcid = serializers.CharField(max_length=100, required=False, allow_null=True, allow_blank=True)
+
+    def validate_email(self, value: str) -> str:
+        cleaned = value.strip().lower()
+        if User.objects.filter(email__iexact=cleaned).exists():
+            raise serializers.ValidationError("A user with this email already exists.")
+        return cleaned
+
+    def validate(self, attrs):
+        request = self.context["request"]
+        user = request.user
+
+        if user.role == UserRole.DEPT_ADMIN:
+            # Never trust client-supplied department_id for DEPT_ADMIN; derive from request.user.
+            department = user.department
+            if department is None:
+                raise serializers.ValidationError({"department_id": "Department admin has no assigned department."})
+        else:
+            dept_id = attrs.get("department_id")
+            if not dept_id:
+                raise serializers.ValidationError({"department_id": "department_id is required for SUPER_ADMIN."})
+            try:
+                department = Department.objects.get(pk=dept_id)
+            except Department.DoesNotExist as exc:
+                raise serializers.ValidationError({"department_id": "Department not found."}) from exc
+
+        if not department.is_active:
+            raise serializers.ValidationError({"department_id": "Target department is inactive."})
+
+        attrs["resolved_department"] = department
+        return attrs
+
+    def create(self, validated_data):
+        department = validated_data.pop("resolved_department")
+        validated_data.pop("department_id", None)
+        email = validated_data.pop("email")
+        password = validated_data.pop("password", None) or None
+
+        with transaction.atomic():
+            user = User.objects.create_user(
+                email=email,
+                password=password,
+                role=UserRole.FACULTY,
+                department=None,
+                is_active=True,
+            )
+            profile = FacultyProfile.objects.create(
+                user=user,
+                department=department,
+                **{k: (v if v != "" else None) if k in {
+                    "qualifications",
+                    "research_interests",
+                    "institutional_email",
+                    "official_profile_url",
+                    "scholar_profile_url",
+                    "scholar_id",
+                    "orcid",
+                } else v for k, v in validated_data.items()},
+            )
+        return profile
+
+
+class AdminFacultyUpdateSerializer(serializers.ModelSerializer):
+    """Admin-controlled updates to FacultyProfile."""
+
+    class Meta:
+        model = FacultyProfile
+        fields = (
+            "designation",
+            "department",
+            "institutional_email",
+            "official_profile_url",
+            "scholar_profile_url",
+            "scholar_id",
+            "orcid",
+        )
+
+    def validate_department(self, department: Department) -> Department:
+        request = self.context["request"]
+        if request.user.role == UserRole.DEPT_ADMIN and department.id != request.user.department_id:
+            raise PermissionDenied("DEPT_ADMIN cannot assign faculty to another department.")
+        if not department.is_active:
+            raise serializers.ValidationError("Cannot assign faculty to an inactive department.")
+        return department
+
+
+class PublicDepartmentSerializer(serializers.ModelSerializer):
+    """Minimal public department representation (id, code, name only)."""
+
+    class Meta:
+        model = Department
+        fields = ("id", "code", "name")
+        read_only_fields = fields
+
+
+class PublicFacultySerializer(serializers.ModelSerializer):
+    """Public active directory & profile serializer (excludes account/private fields)."""
+
+    department = PublicDepartmentSerializer(read_only=True)
+
+    class Meta:
+        model = FacultyProfile
+        fields = (
+            "id",
+            "full_name",
+            "designation",
+            "qualifications",
+            "research_interests",
+            "department",
+            "official_profile_url",
+            "scholar_profile_url",
+            "scholar_id",
+            "orcid",
+        )
+        read_only_fields = fields
+
+
+class PublicFacultyDetailSerializer(PublicFacultySerializer):
+    """Public faculty detail including strictly APPROVED & non-removed publications."""
+
+    publications = serializers.SerializerMethodField()
+
+    class Meta(PublicFacultySerializer.Meta):
+        fields = PublicFacultySerializer.Meta.fields + ("publications",)
+        read_only_fields = fields
+
+    def get_publications(self, obj: FacultyProfile):
+        qs = get_visible_faculty_publications_queryset(obj)
+        return PublicPublicationSerializer(qs, many=True).data
+
+
+class FacultySelfServiceSerializer(serializers.ModelSerializer):
+    """Authenticated faculty member's own profile view."""
+
+    email = serializers.EmailField(source="user.email", read_only=True)
+    department = PublicDepartmentSerializer(read_only=True)
+
+    class Meta:
+        model = FacultyProfile
+        fields = (
+            "id",
+            "email",
+            "department",
+            "full_name",
+            "designation",
+            "qualifications",
+            "research_interests",
+            "institutional_email",
+            "official_profile_url",
+            "scholar_profile_url",
+            "scholar_id",
+            "orcid",
+            "is_active",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = fields
+
+
+class FacultySelfServiceUpdateSerializer(serializers.ModelSerializer):
+    """Strict allowlist for faculty self-service PATCH (qualifications & research_interests only)."""
+
+    ALLOWED_FIELDS = {"qualifications", "research_interests"}
+
+    class Meta:
+        model = FacultyProfile
+        fields = ("qualifications", "research_interests")
+
+    def validate(self, attrs):
+        if isinstance(self.initial_data, dict):
+            disallowed = sorted(set(self.initial_data.keys()) - self.ALLOWED_FIELDS)
+            if disallowed:
+                raise serializers.ValidationError(
+                    {field: "This field cannot be modified via faculty self-service." for field in disallowed}
+                )
+        return attrs
+

@@ -1,0 +1,173 @@
+"""Faculty onboarding, administration, self-service, and public directory views."""
+
+import uuid
+
+from django.db import transaction
+from django.shortcuts import get_object_or_404
+from rest_framework import generics, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.exceptions import NotFound
+from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from accounts.models import UserRole
+from accounts.permissions import IsDeptAdminOrSuperAdmin, IsFaculty
+from publications.serializers import FacultyAssociationSerializer, PublicPublicationSerializer
+from publications.services import (
+    get_faculty_associations_queryset,
+    get_visible_faculty_publications_queryset,
+)
+
+from .models import FacultyProfile
+from .serializers import (
+    AdminFacultyOnboardSerializer,
+    AdminFacultyReadSerializer,
+    AdminFacultyUpdateSerializer,
+    FacultySelfServiceSerializer,
+    FacultySelfServiceUpdateSerializer,
+    PublicFacultyDetailSerializer,
+    PublicFacultySerializer,
+)
+
+
+class AdminFacultyViewSet(viewsets.ModelViewSet):
+    """Department-scoped faculty onboarding, admin updates, and activation lifecycle."""
+
+    permission_classes = [IsDeptAdminOrSuperAdmin]
+    http_method_names = ["get", "post", "patch", "head", "options"]
+
+    def get_queryset(self):
+        qs = FacultyProfile.objects.select_related("user", "department").order_by("full_name")
+        user = self.request.user
+        if self.action == "list" and user.is_authenticated and user.role == UserRole.DEPT_ADMIN:
+            return qs.filter(department_id=user.department_id)
+        return qs
+
+    def get_serializer_class(self):
+        if self.action == "create":
+            return AdminFacultyOnboardSerializer
+        if self.action == "partial_update":
+            return AdminFacultyUpdateSerializer
+        return AdminFacultyReadSerializer
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        profile = serializer.save()
+        return Response(AdminFacultyReadSerializer(profile).data, status=status.HTTP_201_CREATED)
+
+    def partial_update(self, request, *args, **kwargs):
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        profile = serializer.save()
+        return Response(AdminFacultyReadSerializer(profile).data)
+
+    @action(detail=True, methods=["post"])
+    def deactivate(self, request, pk=None):
+        profile = self.get_object()
+        with transaction.atomic():
+            profile.is_active = False
+            profile.save(update_fields=["is_active", "updated_at"])
+            profile.user.is_active = False
+            profile.user.save(update_fields=["is_active", "updated_at"])
+        return Response(AdminFacultyReadSerializer(profile).data)
+
+    @action(detail=True, methods=["post"])
+    def reactivate(self, request, pk=None):
+        profile = self.get_object()
+        with transaction.atomic():
+            profile.is_active = True
+            profile.save(update_fields=["is_active", "updated_at"])
+            profile.user.is_active = True
+            profile.user.save(update_fields=["is_active", "updated_at"])
+        return Response(AdminFacultyReadSerializer(profile).data)
+
+
+class FacultySelfServiceView(APIView):
+    """Retrieve and update permitted fields on the authenticated faculty member's own profile."""
+
+    permission_classes = [IsFaculty]
+
+    def _get_own_profile(self, user) -> FacultyProfile:
+        try:
+            return FacultyProfile.objects.select_related("department", "user").get(user=user)
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+    def get(self, request):
+        profile = self._get_own_profile(request.user)
+        return Response(FacultySelfServiceSerializer(profile).data)
+
+    def patch(self, request):
+        profile = self._get_own_profile(request.user)
+        serializer = FacultySelfServiceUpdateSerializer(profile, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(FacultySelfServiceSerializer(profile).data)
+
+
+def _active_public_faculty_queryset():
+    return (
+        FacultyProfile.objects.select_related("department")
+        .filter(
+            is_active=True,
+            user__is_active=True,
+            department__is_active=True,
+        )
+        .order_by("full_name")
+    )
+
+
+class PublicFacultyListView(generics.ListAPIView):
+    """Unauthenticated active faculty directory with optional department filtering."""
+
+    permission_classes = [AllowAny]
+    serializer_class = PublicFacultySerializer
+
+    def get_queryset(self):
+        qs = _active_public_faculty_queryset()
+        dept_param = (self.request.query_params.get("department") or "").strip()
+        if dept_param:
+            try:
+                dept_uuid = uuid.UUID(dept_param)
+                qs = qs.filter(department_id=dept_uuid)
+            except ValueError:
+                qs = qs.filter(department__code__iexact=dept_param)
+        return qs
+
+
+class PublicFacultyDetailView(generics.RetrieveAPIView):
+    """Unauthenticated active faculty profile detail (with APPROVED, non-removed publications)."""
+
+    permission_classes = [AllowAny]
+    serializer_class = PublicFacultyDetailSerializer
+
+    def get_queryset(self):
+        return _active_public_faculty_queryset()
+
+
+class PublicFacultyPublicationsView(generics.ListAPIView):
+    """Public list of APPROVED, non-removed publications for an active faculty member."""
+
+    permission_classes = [AllowAny]
+    serializer_class = PublicPublicationSerializer
+
+    def get_queryset(self):
+        profile = get_object_or_404(_active_public_faculty_queryset(), pk=self.kwargs["pk"])
+        return get_visible_faculty_publications_queryset(profile)
+
+
+class FacultyOwnPublicationsListView(generics.ListAPIView):
+    """Authenticated faculty member's own associations across PENDING, APPROVED, and REJECTED."""
+
+    permission_classes = [IsFaculty]
+    serializer_class = FacultyAssociationSerializer
+
+    def get_queryset(self):
+        try:
+            profile = FacultyProfile.objects.select_related("department").get(user=self.request.user)
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+        return get_faculty_associations_queryset(profile)

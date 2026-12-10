@@ -25,8 +25,8 @@ repomix-output.xml
 *uploads
 
 
-.env
-.env.local
+*.env
+*.env.local
 node_modules/
 dist/
 *.archive

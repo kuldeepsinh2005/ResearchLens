@@ -1,0 +1,96 @@
+"""Publication repository, shared metadata update, and faculty association views."""
+
+from django.shortcuts import get_object_or_404
+from rest_framework import generics
+from rest_framework.exceptions import NotFound
+from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from accounts.permissions import IsAssociatedFaculty, IsFaculty
+from faculty.models import FacultyProfile
+
+from .models import Publication
+from .serializers import (
+    FacultyAssociationSerializer,
+    PublicationMetadataUpdateSerializer,
+    PublicPublicationSerializer,
+)
+from .services import (
+    approve_faculty_association,
+    get_public_publications_queryset,
+    reject_faculty_association,
+    remove_faculty_association,
+    restore_faculty_association,
+)
+
+
+class PublicationListView(generics.ListAPIView):
+    """Public read-only canonical publication repository listing."""
+
+    permission_classes = [AllowAny]
+    serializer_class = PublicPublicationSerializer
+
+    def get_queryset(self):
+        return get_public_publications_queryset()
+
+
+class PublicationDetailUpdateView(generics.RetrieveUpdateAPIView):
+    """Public read-only detail (GET) and associated-faculty shared metadata edit (PATCH)."""
+
+    http_method_names = ["get", "patch", "head", "options"]
+
+    def get_permissions(self):
+        if self.request.method == "PATCH":
+            return [IsAssociatedFaculty()]
+        return [AllowAny()]
+
+    def get_queryset(self):
+        return get_public_publications_queryset()
+
+    def get_serializer_class(self):
+        if self.request.method == "PATCH":
+            return PublicationMetadataUpdateSerializer
+        return PublicPublicationSerializer
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", True)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        publication = serializer.save(last_updated_by=request.user)
+        publication = get_public_publications_queryset().get(pk=publication.pk)
+        return Response(PublicPublicationSerializer(publication).data)
+
+
+class _BaseFacultyAssociationActionView(APIView):
+    """Resolve Publication + caller's FacultyProfile from request.user and apply one state action."""
+
+    permission_classes = [IsFaculty]
+    action_fn = None
+
+    def post(self, request, pk):
+        publication = get_object_or_404(Publication, pk=pk)
+        try:
+            faculty_profile = request.user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+        updated_link = self.__class__.action_fn(publication, faculty_profile)
+        return Response(FacultyAssociationSerializer(updated_link).data)
+
+
+class PublicationAssociationApproveView(_BaseFacultyAssociationActionView):
+    action_fn = staticmethod(approve_faculty_association)
+
+
+class PublicationAssociationRejectView(_BaseFacultyAssociationActionView):
+    action_fn = staticmethod(reject_faculty_association)
+
+
+class PublicationAssociationRemoveView(_BaseFacultyAssociationActionView):
+    action_fn = staticmethod(remove_faculty_association)
+
+
+class PublicationAssociationRestoreView(_BaseFacultyAssociationActionView):
+    action_fn = staticmethod(restore_faculty_association)
