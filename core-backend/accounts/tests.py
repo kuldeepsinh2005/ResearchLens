@@ -12,6 +12,7 @@ from accounts.permissions import (
     IsFaculty,
     IsFacultyOwner,
     IsSuperAdmin,
+    object_in_department,
 )
 from departments.models import Department
 from faculty.models import FacultyProfile
@@ -163,3 +164,40 @@ class AuthAndRBACTests(TestCase):
         self.assertTrue(assoc_perm.has_object_permission(req_fac_a, None, pub_ce_only))
         self.assertFalse(assoc_perm.has_object_permission(req_fac_a, None, pub_it_only))
         self.assertTrue(assoc_perm.has_object_permission(req_fac_b, None, pub_it_only))
+
+        link_a.is_removed = True
+        link_a.save()
+        self.assertTrue(assoc_perm.has_object_permission(req_fac_a, None, pub_ce_only))
+
+    def test_object_in_department_helper_coverage(self):
+        # Faculty User object resolves via faculty_profile.department_id
+        self.assertTrue(object_in_department(self.faculty_user_a, self.dept_ce.id))
+        self.assertFalse(object_in_department(self.faculty_user_a, self.dept_it.id))
+
+        # User without FacultyProfile returns False safely (no RelatedObjectDoesNotExist)
+        user_no_prof = User.objects.create_user(
+            email="noprof@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.assertFalse(object_in_department(user_no_prof, self.dept_ce.id))
+
+        # Direct department_id (FacultyProfile) and faculty relation (PublicationAuthor)
+        self.assertTrue(object_in_department(self.profile_a, self.dept_ce.id))
+        pub = Publication.objects.create(title="Dept Helper Pub", publication_year=2025)
+        link = PublicationAuthor.objects.create(
+            publication=pub,
+            faculty=self.profile_a,
+            author_name="Dr. Faculty A",
+            author_position=1,
+            approval_status=ApprovalStatus.PENDING,
+        )
+        ext_link = PublicationAuthor.objects.create(
+            publication=pub,
+            faculty=None,
+            author_name="External",
+            author_position=2,
+            approval_status=None,
+        )
+        self.assertTrue(object_in_department(link, self.dept_ce.id))
+        self.assertFalse(object_in_department(ext_link, self.dept_ce.id))
+        self.assertFalse(object_in_department(None, self.dept_ce.id))
+        self.assertFalse(object_in_department(object(), self.dept_ce.id))

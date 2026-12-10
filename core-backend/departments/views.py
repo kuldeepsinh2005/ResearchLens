@@ -1,7 +1,9 @@
 """Department management API views (/api/v1/departments/)."""
 
+from django.db import IntegrityError, transaction
 from rest_framework import viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
 from accounts.models import UserRole
@@ -25,9 +27,29 @@ class DepartmentViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         qs = Department.objects.all().order_by("code")
         user = self.request.user
-        if self.action == "list" and user.is_authenticated and user.role == UserRole.DEPT_ADMIN:
+        if user.is_authenticated and user.role == UserRole.DEPT_ADMIN:
             return qs.filter(id=user.department_id)
         return qs
+
+    def perform_create(self, serializer):
+        try:
+            with transaction.atomic():
+                serializer.save()
+        except IntegrityError as exc:
+            msg = str(exc).lower()
+            if "code" in msg or "departments_code_key" in msg:
+                raise ValidationError({"code": ["A department with this code already exists."]}) from exc
+            raise
+
+    def perform_update(self, serializer):
+        try:
+            with transaction.atomic():
+                serializer.save()
+        except IntegrityError as exc:
+            msg = str(exc).lower()
+            if "code" in msg or "departments_code_key" in msg:
+                raise ValidationError({"code": ["A department with this code already exists."]}) from exc
+            raise
 
     @action(detail=True, methods=["post"])
     def deactivate(self, request, pk=None):

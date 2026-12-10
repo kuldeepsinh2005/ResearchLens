@@ -40,7 +40,7 @@ class AdminFacultyViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         qs = FacultyProfile.objects.select_related("user", "department").order_by("full_name")
         user = self.request.user
-        if self.action == "list" and user.is_authenticated and user.role == UserRole.DEPT_ADMIN:
+        if user.is_authenticated and user.role == UserRole.DEPT_ADMIN:
             return qs.filter(department_id=user.department_id)
         return qs
 

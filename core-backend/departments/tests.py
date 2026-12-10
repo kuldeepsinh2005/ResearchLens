@@ -1,5 +1,8 @@
 """Tests for Module 2 Department management APIs (/api/v1/departments/)."""
 
+from unittest.mock import patch
+
+from django.db import IntegrityError
 from django.test import TestCase
 from rest_framework.test import APIClient
 
@@ -59,19 +62,25 @@ class DepartmentAPITests(TestCase):
         self.assertEqual(deact_res.status_code, 200)
         self.assertFalse(deact_res.data["is_active"])
 
-    def test_dept_admin_read_only_own_department_and_cross_dept_403(self):
+        # SUPER_ADMIN retains global access across departments
+        all_res = self.client.get("/api/v1/departments/")
+        self.assertEqual(all_res.status_code, 200)
+        self.assertEqual(all_res.data["count"], 3)
+
+    def test_dept_admin_read_only_own_department_and_cross_dept_404(self):
         self.client.force_authenticate(user=self.dept_admin_ce)
 
         list_res = self.client.get("/api/v1/departments/")
         self.assertEqual(list_res.status_code, 200)
-        self.assertEqual(len(list_res.data), 1)
-        self.assertEqual(list_res.data[0]["code"], "CE")
+        self.assertEqual(list_res.data["count"], 1)
+        self.assertEqual(list_res.data["results"][0]["code"], "CE")
 
         own_res = self.client.get(f"/api/v1/departments/{self.dept_ce.id}/")
         self.assertEqual(own_res.status_code, 200)
 
+        # Queryset scoping excludes other departments across detail actions -> 404
         cross_res = self.client.get(f"/api/v1/departments/{self.dept_it.id}/")
-        self.assertEqual(cross_res.status_code, 403)
+        self.assertEqual(cross_res.status_code, 404)
 
         # DEPT_ADMIN cannot create or update departments
         self.assertEqual(
@@ -90,3 +99,40 @@ class DepartmentAPITests(TestCase):
             self.client.post("/api/v1/departments/", {"code": "ME", "name": "Mech"}, format="json").status_code,
             403,
         )
+
+    def test_department_concurrency_integrity_error_and_pagination(self):
+        self.client.force_authenticate(user=self.super_admin)
+
+        # Known unique code collision at DB level -> 400
+        with patch(
+            "departments.serializers.DepartmentSerializer.save",
+            side_effect=IntegrityError('duplicate key value violates unique constraint "departments_code_key"'),
+        ):
+            res = self.client.post("/api/v1/departments/", {"code": "NEWD", "name": "New Dept"}, format="json")
+            self.assertEqual(res.status_code, 400)
+            self.assertIn("code", res.data)
+
+        # Unrelated IntegrityError is NOT masked as 400
+        with patch(
+            "departments.serializers.DepartmentSerializer.save",
+            side_effect=IntegrityError("null value in column name violates not-null constraint"),
+        ):
+            with self.assertRaises(IntegrityError):
+                self.client.post("/api/v1/departments/", {"code": "NEWD2", "name": "New Dept 2"}, format="json")
+
+        # Pagination: 2 existing + 21 created = 23 -> page 1 has 20, page 2 has 3
+        for idx in range(21):
+            Department.objects.create(code=f"D{idx:02d}", name=f"Dept {idx}")
+
+        page1 = self.client.get("/api/v1/departments/")
+        self.assertEqual(page1.status_code, 200)
+        self.assertEqual(page1.data["count"], 23)
+        self.assertEqual(len(page1.data["results"]), 20)
+        self.assertIsNotNone(page1.data["next"])
+        self.assertIsNone(page1.data["previous"])
+
+        page2 = self.client.get("/api/v1/departments/?page=2")
+        self.assertEqual(page2.status_code, 200)
+        self.assertEqual(len(page2.data["results"]), 3)
+        self.assertIsNone(page2.data["next"])
+        self.assertIsNotNone(page2.data["previous"])

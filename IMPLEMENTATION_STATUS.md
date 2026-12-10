@@ -2,7 +2,7 @@
 
 ## Current phase
 
-**Module 4 complete — Central publication repository, independent faculty associations, and shared metadata editing implemented.**
+**Modules 1–4 + Pre-Module 5 Audit Remediation complete — Ready for Module 5.**
 
 This status reflects the current repository progress reported on 2026-12-10. Update this file whenever implementation work is completed.
 
@@ -25,7 +25,13 @@ This status reflects the current repository progress reported on 2026-12-10. Upd
   - Shared metadata editing (`PATCH /api/v1/publications/<uuid:pk>/`): `IsAssociatedFaculty` (any existing `PublicationAuthor` association regardless of status/removal), strict editable allowlist, recalculates `normalized_doi` and `normalized_title`, sets `last_updated_by = request.user`.
   - Public faculty profile publications (`GET /api/v1/faculty/<uuid:pk>/` & `GET /api/v1/faculty/<uuid:pk>/publications/`): shared visibility helper filtering strictly to `approval_status == "APPROVED"` and `is_removed == False`.
   - Independent faculty association management (`GET /api/v1/faculty/me/publications/` and `POST /api/v1/publications/<uuid:pk>/association/{approve,reject,remove,restore}/`): atomic `select_for_update()` transitions affecting only the caller's association.
-- [x] **Validation:** `manage.py check`, `makemigrations --check --dry-run`, `manage.py migrate`, and `22/22` tests passed across `accounts`, `departments`, `faculty`, and `publications`.
+- [x] **Pre-Module 5 Audit Remediation (Modules 1–4):**
+  - Scoped `DepartmentViewSet.get_queryset()` and `AdminFacultyViewSet.get_queryset()` by `request.user.department_id` for `DEPT_ADMIN` across all actions.
+  - Updated `object_in_department()` in `accounts/permissions.py` to resolve `User.faculty_profile.department_id` safely and updated `IsAssociatedFaculty` docstring.
+  - Normalized all 7 nullable `FacultyProfile` text fields (`""`/whitespace → `None`, lowercase `institutional_email`) in `FacultyProfile.clean()`.
+  - Added `transaction.atomic()` + constraint-specific `IntegrityError` → `400 ValidationError` handling for department `code`, onboarding `email`, and publication `normalized_doi` collisions.
+  - Added `publication_year >= 1` validation, global DRF `PageNumberPagination` (`PAGE_SIZE = 20`), direct `normalized_title`/`normalized_doi` write protection + `0004_alter_publication_normalized_title`, and omitted `metadata_source` from `PublicPublicationSerializer`.
+- [x] **Validation:** `manage.py check`, `makemigrations --check --dry-run`, `manage.py migrate`, and `26/26` tests passed across `accounts`, `departments`, `faculty`, and `publications`.
 
 ## Upcoming modules
 - [ ] **Module 5 — Manual publication submission:** repository lookup, manual metadata entry, and Crossref/OpenAlex enrichment.

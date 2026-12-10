@@ -70,19 +70,19 @@ not silently change scope.
                     administration    faculty onboarding  
                                       and lifecycle       
 
-  3                 Faculty profile & Faculty             Pending
+  3                 Faculty profile & Faculty             Complete
                     directory         self-service        
                                       profile APIs and    
                                       public active       
                                       directory           
 
-  4                 Publication       Canonical           Pending
+  4                 Publication       Canonical           Complete
                     repository &      publication APIs    
                     associations      and independent     
                                       faculty association 
                                       management          
 
-  5                 Manual            Faculty-submitted   Pending
+  5                 Manual            Faculty-submitted   Next (Pending)
                     publication       publications and    
                     submission &      Crossref/OpenAlex   
                     enrichment        enrichment          
@@ -202,11 +202,11 @@ approved and not removed associations.
 
 ## Implementation and verification notes
 
-Module 1 is already reported complete, including normalized DOI/title
-support, the partial unique normalized DOI constraint, the title/year
-index, bulk-safe normalization, and `GOOGLE_SCHOLAR` metadata source
-choice. The latest status reports 15/15 tests passing across the
-foundation and Module 2 apps.
+Module 1 is complete, including normalized DOI/title support, the
+partial unique normalized DOI constraint, the title/year index,
+bulk-safe normalization, and `GOOGLE_SCHOLAR` metadata source choice.
+The latest verified backend suite reports 26/26 tests passing across
+Modules 1--4.
 
 If a later module exposes a genuine foundation defect:
 
@@ -320,15 +320,15 @@ Tests should cover:
 -   Deactivated faculty cannot authenticate.
 -   Existing publication history remains intact.
 
-The current implementation status reports Module 2 complete and 15/15
-tests passing. Re-run tests when modifying dependent behavior; do not
-assume this historical result proves new code is correct.
+The current implementation status reports Modules 1--4 complete and
+26/26 tests passing. Re-run tests when modifying dependent behavior; do
+not assume this historical result proves new code is correct.
 
 ------------------------------------------------------------------------
 
 # Module 3 --- Faculty profile & public directory APIs
 
-**Status: Pending**
+**Status: Complete.**
 
 ## Objective
 
@@ -449,7 +449,7 @@ plan explicitly combines it with Module 7.
 
 # Module 4 --- Publication repository & faculty associations
 
-**Status: Pending**
+**Status: Complete.**
 
 ## Objective
 
@@ -644,7 +644,7 @@ exist.
 
 # Module 5 --- Manual publication submission & metadata enrichment
 
-**Status: Pending**
+**Status: Next (Pending)**
 
 ## Objective
 
@@ -1100,15 +1100,14 @@ approval before implementation.
 
 ## 6. Current handoff point
 
-According to the supplied `IMPLEMENTATION_STATUS.md`:
+According to `IMPLEMENTATION_STATUS.md`:
 
--   Module 1 is complete.
--   Module 2 is complete.
--   Module 3 is the next module: Faculty profile and directory APIs.
--   Modules 4--7 remain pending.
+-   Modules 1, 2, 3, and 4 are complete (including the pre-Module 5 audit remediation).
+-   Module 5 is the next module: Manual publication submission & metadata enrichment.
+-   Modules 6 and 7 remain pending.
 
-Therefore, the next implementation task should be **Module 3 only**. The
-coding agent should inspect the current faculty app and existing Module
-2 implementation, then implement Module 3 according to this guide. It
-must not rebuild Modules 1 or 2, begin publication APIs prematurely, or
-change the agreed architecture.
+Therefore, the next implementation task should be **Module 5 only**. The
+coding agent should inspect the current `publications/` and `faculty/`
+implementations, then implement Module 5 according to this guide without
+rebuilding Modules 1--4, starting Modules 6--7 prematurely, or changing
+the agreed five-table architecture.

@@ -1,9 +1,11 @@
 """Tests for Module 1 alignment: normalization, backfill, GOOGLE_SCHOLAR, and visibility."""
 
 from importlib import import_module
+from unittest.mock import patch
 
 from django.apps import apps
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
+from django.db.migrations.loader import MigrationLoader
 from django.test import TestCase
 from rest_framework.test import APIClient
 
@@ -86,6 +88,12 @@ class PublicationV21AlignmentTests(TestCase):
         bulk_pub.refresh_from_db()
         self.assertEqual(bulk_pub.normalized_title, "bulk paper v2")
 
+        # Direct overwrite of normalized_title or normalized_doi without raw field is blocked
+        with self.assertRaises(ValueError):
+            Publication.objects.filter(pk=pub.pk).update(normalized_title="tampered")
+        with self.assertRaises(ValueError):
+            Publication.objects.filter(pk=pub.pk).update(normalized_doi="10.9999/tampered")
+
     def test_google_scholar_choice_and_backfill_helper(self):
         pub = Publication.objects.create(
             title="Scholar Discovered Work",
@@ -103,8 +111,11 @@ class PublicationV21AlignmentTests(TestCase):
                 )
 
         mig = import_module("publications.migrations.0003_publication_normalization_and_google_scholar")
-        # Backfill succeeds when no duplicate normalized DOIs exist
-        mig.backfill_and_check_duplicates(apps, None)
+        # Run backfill against historical migration StateApps (matching Django's RunPython runner)
+        historical_apps = MigrationLoader(connection).project_state(
+            ("publications", "0003_publication_normalization_and_google_scholar")
+        ).apps
+        mig.backfill_and_check_duplicates(historical_apps, None)
 
     def test_publication_author_visibility_and_removal_preservation(self):
         pub = Publication.objects.create(title="Central Shared Paper", publication_year=2025)
@@ -213,7 +224,10 @@ class Module4PublicationAndAssociationAPITests(TestCase):
     def test_public_repository_ordering_and_author_privacy(self):
         res = self.client.get("/api/v1/publications/")
         self.assertEqual(res.status_code, 200)
-        self.assertEqual([item["id"] for item in res.data], [str(self.pub.id), str(self.pub_older.id)])
+        self.assertEqual(
+            [item["id"] for item in res.data["results"]],
+            [str(self.pub.id), str(self.pub_older.id)],
+        )
 
         detail = self.client.get(f"/api/v1/publications/{self.pub.id}/")
         self.assertEqual(detail.status_code, 200)
@@ -222,6 +236,7 @@ class Module4PublicationAndAssociationAPITests(TestCase):
             detail.data["source_url"],
             "https://scholar.google.com/citations?view_op=view_citation",
         )
+        self.assertNotIn("metadata_source", detail.data)
         authors = detail.data["authors"]
         self.assertEqual([a["author_position"] for a in authors], [1, 2, 3, 4])
         self.assertEqual([a["author_name"] for a in authors], ["Dr. A", "External Collaborator", "Dr. B", "Dr. C"])
@@ -255,20 +270,20 @@ class Module4PublicationAndAssociationAPITests(TestCase):
             [str(self.pub.id)],
         )
         self.assertEqual(
-            [p["id"] for p in anon.get(f"/api/v1/faculty/{self.fac_a.id}/publications/").data],
+            [p["id"] for p in anon.get(f"/api/v1/faculty/{self.fac_a.id}/publications/").data["results"]],
             [str(self.pub.id)],
         )
         self.assertEqual(anon.get(f"/api/v1/faculty/{self.fac_b.id}/").data["publications"], [])
-        self.assertEqual(anon.get(f"/api/v1/faculty/{self.fac_b.id}/publications/").data, [])
+        self.assertEqual(anon.get(f"/api/v1/faculty/{self.fac_b.id}/publications/").data["results"], [])
         self.assertEqual(anon.get(f"/api/v1/faculty/{self.fac_c.id}/").data["publications"], [])
-        self.assertEqual(anon.get(f"/api/v1/faculty/{self.fac_c.id}/publications/").data, [])
+        self.assertEqual(anon.get(f"/api/v1/faculty/{self.fac_c.id}/publications/").data["results"], [])
 
         # B can later approve their REJECTED association -> becomes visible on B's profile
         self.client.force_authenticate(user=self.user_b)
         res_b_reapprove = self.client.post(f"/api/v1/publications/{self.pub.id}/association/approve/")
         self.assertEqual(res_b_reapprove.status_code, 200)
         self.assertEqual(
-            [p["id"] for p in anon.get(f"/api/v1/faculty/{self.fac_b.id}/publications/").data],
+            [p["id"] for p in anon.get(f"/api/v1/faculty/{self.fac_b.id}/publications/").data["results"]],
             [str(self.pub.id)],
         )
 
@@ -284,7 +299,7 @@ class Module4PublicationAndAssociationAPITests(TestCase):
         self.assertEqual(res_c_restore.status_code, 200)
         self.assertFalse(res_c_restore.data["is_removed"])
         self.assertEqual(
-            [p["id"] for p in anon.get(f"/api/v1/faculty/{self.fac_c.id}/publications/").data],
+            [p["id"] for p in anon.get(f"/api/v1/faculty/{self.fac_c.id}/publications/").data["results"]],
             [str(self.pub.id)],
         )
 
@@ -309,7 +324,7 @@ class Module4PublicationAndAssociationAPITests(TestCase):
 
         # Faculty D has no association with self.pub -> 404 on action, empty list on /me/publications/
         self.client.force_authenticate(user=self.user_d)
-        self.assertEqual(self.client.get("/api/v1/faculty/me/publications/").data, [])
+        self.assertEqual(self.client.get("/api/v1/faculty/me/publications/").data["results"], [])
         self.assertEqual(
             self.client.post(f"/api/v1/publications/{self.pub.id}/association/approve/").status_code,
             404,
@@ -321,9 +336,9 @@ class Module4PublicationAndAssociationAPITests(TestCase):
         self.link_b.save()
         me_pubs = self.client.get("/api/v1/faculty/me/publications/")
         self.assertEqual(me_pubs.status_code, 200)
-        self.assertEqual(len(me_pubs.data), 1)
-        self.assertEqual(me_pubs.data[0]["approval_status"], ApprovalStatus.REJECTED)
-        self.assertEqual(me_pubs.data[0]["publication"]["id"], str(self.pub.id))
+        self.assertEqual(me_pubs.data["count"], 1)
+        self.assertEqual(me_pubs.data["results"][0]["approval_status"], ApprovalStatus.REJECTED)
+        self.assertEqual(me_pubs.data["results"][0]["publication"]["id"], str(self.pub.id))
 
     def test_shared_metadata_editing_permissions_normalization_and_no_delete(self):
         # Unassociated Faculty D -> 403
@@ -374,10 +389,73 @@ class Module4PublicationAndAssociationAPITests(TestCase):
         # Reflects across co-author A's association & public profile
         self.link_a.approval_status = ApprovalStatus.APPROVED
         self.link_a.save()
-        a_pub = self.client.get(f"/api/v1/faculty/{self.fac_a.id}/publications/").data[0]
+        a_pub = self.client.get(f"/api/v1/faculty/{self.fac_a.id}/publications/").data["results"][0]
         self.assertEqual(a_pub["title"], "Multi-Author Systems Study — Revised!")
 
         # DELETE central publication disallowed -> 405 Method Not Allowed
         self.assertEqual(self.client.delete(f"/api/v1/publications/{self.pub.id}/").status_code, 405)
         self.assertTrue(Publication.objects.filter(pk=self.pub.id).exists())
+
+    def test_publication_year_validation_normalized_protection_and_db_collision(self):
+        self.client.force_authenticate(user=self.user_a)
+
+        # Invalid years rejected (0, negative, non-int); year 1 and modern year accepted
+        for bad_year in (0, -5, "abc"):
+            res = self.client.patch(
+                f"/api/v1/publications/{self.pub.id}/",
+                {"publication_year": bad_year},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 400)
+
+        self.assertEqual(
+            self.client.patch(
+                f"/api/v1/publications/{self.pub.id}/",
+                {"publication_year": 1},
+                format="json",
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/api/v1/publications/{self.pub.id}/",
+                {"publication_year": 2025},
+                format="json",
+            ).status_code,
+            200,
+        )
+
+        # API clients cannot write normalized_title or normalized_doi directly
+        for payload in (
+            {"normalized_title": "spoofed"},
+            {"normalized_doi": "10.9999/spoofed"},
+        ):
+            self.assertEqual(
+                self.client.patch(f"/api/v1/publications/{self.pub.id}/", payload, format="json").status_code,
+                400,
+            )
+
+        # Concurrent DB normalized_doi collision -> 400; unrelated IntegrityError -> re-raised
+        with patch(
+            "publications.serializers.PublicationMetadataUpdateSerializer.save",
+            side_effect=IntegrityError('duplicate key value violates unique constraint "uq_publication_normalized_doi"'),
+        ):
+            col_res = self.client.patch(
+                f"/api/v1/publications/{self.pub.id}/",
+                {"doi": "10.9999/RACE.1"},
+                format="json",
+            )
+            self.assertEqual(col_res.status_code, 400)
+            self.assertIn("doi", col_res.data)
+
+        with patch(
+            "publications.serializers.PublicationMetadataUpdateSerializer.save",
+            side_effect=IntegrityError("unrelated check constraint failure"),
+        ):
+            with self.assertRaises(IntegrityError):
+                self.client.patch(
+                    f"/api/v1/publications/{self.pub.id}/",
+                    {"title": "Unrelated DB Error"},
+                    format="json",
+                )
 

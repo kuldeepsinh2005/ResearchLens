@@ -35,7 +35,6 @@ class PublicPublicationSerializer(serializers.ModelSerializer):
             "keywords",
             "paper_url",
             "source_url",
-            "metadata_source",
             "authors",
             "created_at",
             "updated_at",
@@ -75,6 +74,11 @@ class PublicationMetadataUpdateSerializer(serializers.ModelSerializer):
             "paper_url",
             "source_url",
         )
+
+    def validate_publication_year(self, value: int) -> int:
+        if value < 1:
+            raise serializers.ValidationError("Publication year must be at least 1.")
+        return value
 
     def validate(self, attrs):
         if isinstance(self.initial_data, dict):

@@ -2,6 +2,7 @@
 
 from unittest.mock import patch
 
+from django.db import IntegrityError
 from django.test import TestCase
 from rest_framework.test import APIClient
 
@@ -126,23 +127,27 @@ class FacultyAdminAPITests(TestCase):
                 )
         self.assertFalse(User.objects.filter(email="rollback.test@ddu.ac.in").exists())
 
-    def test_dept_admin_scoping_updates_and_cross_department_403(self):
+    def test_dept_admin_scoping_updates_and_cross_department_404(self):
         self.client.force_authenticate(user=self.dept_admin_ce)
 
         list_res = self.client.get("/api/v1/admin/faculty/")
         self.assertEqual(list_res.status_code, 200)
-        self.assertEqual(len(list_res.data), 1)
-        self.assertEqual(list_res.data[0]["id"], str(self.profile_ce.id))
+        self.assertEqual(list_res.data["count"], 1)
+        self.assertEqual(list_res.data["results"][0]["id"], str(self.profile_ce.id))
 
-        # Cross-department retrieve & patch return 403
-        self.assertEqual(self.client.get(f"/api/v1/admin/faculty/{self.profile_it.id}/").status_code, 403)
+        # Queryset scoping excludes other departments across retrieve, patch, and deactivate -> 404
+        self.assertEqual(self.client.get(f"/api/v1/admin/faculty/{self.profile_it.id}/").status_code, 404)
         self.assertEqual(
             self.client.patch(
                 f"/api/v1/admin/faculty/{self.profile_it.id}/",
                 {"designation": "Dean"},
                 format="json",
             ).status_code,
-            403,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/v1/admin/faculty/{self.profile_it.id}/deactivate/").status_code,
+            404,
         )
 
         # Own department update succeeds
@@ -154,6 +159,84 @@ class FacultyAdminAPITests(TestCase):
         self.assertEqual(upd_res.status_code, 200)
         self.assertEqual(upd_res.data["designation"], "Senior Professor")
         self.assertEqual(upd_res.data["scholar_id"], "abc123XYZ")
+
+        # SUPER_ADMIN retains global access
+        self.client.force_authenticate(user=self.super_admin)
+        self.assertEqual(self.client.get("/api/v1/admin/faculty/").data["count"], 2)
+        self.assertEqual(self.client.get(f"/api/v1/admin/faculty/{self.profile_it.id}/").status_code, 200)
+
+    def test_onboarding_email_integrity_collision_and_nullable_field_normalization(self):
+        self.client.force_authenticate(user=self.super_admin)
+
+        # Known email collision at DB level -> 400
+        with patch(
+            "faculty.serializers.User.objects.create_user",
+            side_effect=IntegrityError('duplicate key value violates unique constraint "uq_user_email_lower"'),
+        ):
+            res = self.client.post(
+                "/api/v1/admin/faculty/",
+                {
+                    "email": "race@ddu.ac.in",
+                    "department_id": str(self.dept_ce.id),
+                    "full_name": "Dr. Race",
+                    "designation": "Professor",
+                },
+                format="json",
+            )
+            self.assertEqual(res.status_code, 400)
+            self.assertIn("email", res.data)
+
+        # Unrelated IntegrityError is not masked as 400
+        with patch(
+            "faculty.serializers.User.objects.create_user",
+            side_effect=IntegrityError("unexpected foreign key violation"),
+        ):
+            with self.assertRaises(IntegrityError):
+                self.client.post(
+                    "/api/v1/admin/faculty/",
+                    {
+                        "email": "other@ddu.ac.in",
+                        "department_id": str(self.dept_ce.id),
+                        "full_name": "Dr. Other",
+                        "designation": "Professor",
+                    },
+                    format="json",
+                )
+
+        # Issue 3: Normalization of all 7 nullable FacultyProfile text fields
+        nullable_fields = (
+            "institutional_email",
+            "scholar_id",
+            "orcid",
+            "qualifications",
+            "research_interests",
+            "official_profile_url",
+            "scholar_profile_url",
+        )
+        for empty_val in (None, "", "   "):
+            for fname in nullable_fields:
+                setattr(self.profile_ce, fname, empty_val)
+            self.profile_ce.save()
+            self.profile_ce.refresh_from_db()
+            for fname in nullable_fields:
+                self.assertIsNone(getattr(self.profile_ce, fname))
+
+        self.profile_ce.institutional_email = "  Prof.CE@DDU.AC.IN  "
+        self.profile_ce.scholar_id = "  sch123  "
+        self.profile_ce.orcid = "  0000-0001-2345-6789  "
+        self.profile_ce.qualifications = "  Ph.D.  "
+        self.profile_ce.research_interests = "  Systems  "
+        self.profile_ce.official_profile_url = "  https://ddu.ac.in/ce/prof  "
+        self.profile_ce.scholar_profile_url = "  https://scholar.google.com/citations?user=sch123  "
+        self.profile_ce.save()
+        self.profile_ce.refresh_from_db()
+        self.assertEqual(self.profile_ce.institutional_email, "prof.ce@ddu.ac.in")
+        self.assertEqual(self.profile_ce.scholar_id, "sch123")
+        self.assertEqual(self.profile_ce.orcid, "0000-0001-2345-6789")
+        self.assertEqual(self.profile_ce.qualifications, "Ph.D.")
+        self.assertEqual(self.profile_ce.research_interests, "Systems")
+        self.assertEqual(self.profile_ce.official_profile_url, "https://ddu.ac.in/ce/prof")
+        self.assertEqual(self.profile_ce.scholar_profile_url, "https://scholar.google.com/citations?user=sch123")
 
     def test_synchronized_deactivation_blocks_login_and_preserves_publications(self):
         pub = Publication.objects.create(title="Preserved Research Paper", publication_year=2024)
@@ -357,11 +440,11 @@ class FacultySelfServiceAndPublicDirectoryTests(TestCase):
         # Unauthenticated list returns only active profile + active user + active dept
         list_res = self.client.get("/api/v1/faculty/")
         self.assertEqual(list_res.status_code, 200)
-        returned_ids = {item["id"] for item in list_res.data}
+        returned_ids = {item["id"] for item in list_res.data["results"]}
         self.assertEqual(returned_ids, {str(self.profile_ce.id), str(self.profile_it.id)})
 
         # Verify public field shape and absence of private/internal fields
-        ce_item = next(item for item in list_res.data if item["id"] == str(self.profile_ce.id))
+        ce_item = next(item for item in list_res.data["results"] if item["id"] == str(self.profile_ce.id))
         for forbidden_key in ("institutional_email", "user", "user_id", "email", "password", "is_active"):
             self.assertNotIn(forbidden_key, ce_item)
         self.assertEqual(set(ce_item["department"].keys()), {"id", "code", "name"})
@@ -369,16 +452,16 @@ class FacultySelfServiceAndPublicDirectoryTests(TestCase):
         # Department filtering by code and UUID
         ce_filter = self.client.get("/api/v1/faculty/?department=ce")
         self.assertEqual(ce_filter.status_code, 200)
-        self.assertEqual([item["id"] for item in ce_filter.data], [str(self.profile_ce.id)])
+        self.assertEqual([item["id"] for item in ce_filter.data["results"]], [str(self.profile_ce.id)])
 
         it_filter = self.client.get(f"/api/v1/faculty/?department={self.dept_it.id}")
         self.assertEqual(it_filter.status_code, 200)
-        self.assertEqual([item["id"] for item in it_filter.data], [str(self.profile_it.id)])
+        self.assertEqual([item["id"] for item in it_filter.data["results"]], [str(self.profile_it.id)])
 
         # Filtering by inactive department returns empty list
         mech_filter = self.client.get("/api/v1/faculty/?department=MECH")
         self.assertEqual(mech_filter.status_code, 200)
-        self.assertEqual(mech_filter.data, [])
+        self.assertEqual(mech_filter.data["results"], [])
 
         # Active detail -> 200
         detail_res = self.client.get(f"/api/v1/faculty/{self.profile_ce.id}/")

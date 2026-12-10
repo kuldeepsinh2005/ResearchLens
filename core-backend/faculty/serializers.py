@@ -1,8 +1,8 @@
 """Serializers for faculty onboarding and administration (/api/v1/admin/faculty/)."""
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from rest_framework import serializers
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from accounts.models import User, UserRole
 from departments.models import Department
@@ -100,27 +100,39 @@ class AdminFacultyOnboardSerializer(serializers.Serializer):
         email = validated_data.pop("email")
         password = validated_data.pop("password", None) or None
 
-        with transaction.atomic():
-            user = User.objects.create_user(
-                email=email,
-                password=password,
-                role=UserRole.FACULTY,
-                department=None,
-                is_active=True,
-            )
-            profile = FacultyProfile.objects.create(
-                user=user,
-                department=department,
-                **{k: (v if v != "" else None) if k in {
-                    "qualifications",
-                    "research_interests",
-                    "institutional_email",
-                    "official_profile_url",
-                    "scholar_profile_url",
-                    "scholar_id",
-                    "orcid",
-                } else v for k, v in validated_data.items()},
-            )
+        try:
+            with transaction.atomic():
+                user = User.objects.create_user(
+                    email=email,
+                    password=password,
+                    role=UserRole.FACULTY,
+                    department=None,
+                    is_active=True,
+                )
+                profile = FacultyProfile.objects.create(
+                    user=user,
+                    department=department,
+                    **{
+                        k: (v if v != "" else None)
+                        if k
+                        in {
+                            "qualifications",
+                            "research_interests",
+                            "institutional_email",
+                            "official_profile_url",
+                            "scholar_profile_url",
+                            "scholar_id",
+                            "orcid",
+                        }
+                        else v
+                        for k, v in validated_data.items()
+                    },
+                )
+        except IntegrityError as exc:
+            msg = str(exc).lower()
+            if "uq_user_email_lower" in msg or "users_email_key" in msg or "email" in msg:
+                raise ValidationError({"email": ["A user with this email already exists."]}) from exc
+            raise
         return profile
 
 

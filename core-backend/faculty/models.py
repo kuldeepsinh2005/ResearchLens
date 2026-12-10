@@ -43,10 +43,17 @@ class FacultyProfile(models.Model):
     def clean(self):
         if self.institutional_email is not None:
             self.institutional_email = self.institutional_email.strip().lower() or None
-        if self.scholar_id is not None:
-            self.scholar_id = self.scholar_id.strip() or None
-        if self.orcid is not None:
-            self.orcid = self.orcid.strip() or None
+        for field_name in (
+            "scholar_id",
+            "orcid",
+            "qualifications",
+            "research_interests",
+            "official_profile_url",
+            "scholar_profile_url",
+        ):
+            value = getattr(self, field_name)
+            if value is not None:
+                setattr(self, field_name, value.strip() or None)
 
     def save(self, *args, **kwargs):
         self.clean()

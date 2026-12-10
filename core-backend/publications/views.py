@@ -1,8 +1,9 @@
 """Publication repository, shared metadata update, and faculty association views."""
 
+from django.db import IntegrityError, transaction
 from django.shortcuts import get_object_or_404
 from rest_framework import generics
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -58,7 +59,13 @@ class PublicationDetailUpdateView(generics.RetrieveUpdateAPIView):
         instance = self.get_object()
         serializer = self.get_serializer(instance, data=request.data, partial=partial)
         serializer.is_valid(raise_exception=True)
-        publication = serializer.save(last_updated_by=request.user)
+        try:
+            with transaction.atomic():
+                publication = serializer.save(last_updated_by=request.user)
+        except IntegrityError as exc:
+            if "uq_publication_normalized_doi" in str(exc):
+                raise ValidationError({"doi": ["A publication with this normalized DOI already exists."]}) from exc
+            raise
         publication = get_public_publications_queryset().get(pk=publication.pk)
         return Response(PublicPublicationSerializer(publication).data)
 

@@ -139,3 +139,4 @@ desktop.ini
 # ---------- AI agent / local tooling ----------
 .antigravity/
 .agent-cache/
+audit_bundle.txt

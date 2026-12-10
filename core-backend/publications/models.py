@@ -28,6 +28,11 @@ class PublicationQuerySet(models.QuerySet):
     """Ensure DOI and title normalization are applied on bulk and QuerySet updates."""
 
     def update(self, **kwargs):
+        if "normalized_doi" in kwargs and "doi" not in kwargs:
+            raise ValueError("normalized_doi is derived from doi and cannot be updated directly.")
+        if "normalized_title" in kwargs and "title" not in kwargs:
+            raise ValueError("normalized_title is derived from title and cannot be updated directly.")
+
         if "doi" in kwargs:
             raw_doi = kwargs["doi"]
             if raw_doi is None or isinstance(raw_doi, str):
@@ -68,7 +73,7 @@ class Publication(models.Model):
     title = models.TextField()
     doi = models.CharField(max_length=255, null=True, blank=True)
     normalized_doi = models.CharField(max_length=255, null=True, blank=True)
-    normalized_title = models.CharField(max_length=512, default="")
+    normalized_title = models.CharField(max_length=512)
     abstract = models.TextField(null=True, blank=True)
     publication_year = models.IntegerField(db_index=True)
     publication_date = models.DateField(null=True, blank=True)

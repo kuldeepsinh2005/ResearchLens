@@ -1,5 +1,6 @@
 """Server-side DRF RBAC and object-level ownership permission classes."""
 
+from django.core.exceptions import ObjectDoesNotExist
 from rest_framework.permissions import BasePermission
 
 from .models import UserRole
@@ -7,12 +8,18 @@ from .models import UserRole
 
 def object_in_department(obj, department_id) -> bool:
     """Verify whether `obj` belongs to `department_id` using authoritative server relations."""
-    if department_id is None:
+    if obj is None or department_id is None:
         return False
-    if hasattr(obj, "department_id") and obj.department_id is not None:
+    if getattr(obj, "department_id", None) is not None:
         return obj.department_id == department_id
-    if hasattr(obj, "faculty") and obj.faculty is not None:
+    if getattr(obj, "faculty", None) is not None:
         return obj.faculty.department_id == department_id
+    try:
+        profile = obj.faculty_profile
+    except (AttributeError, ObjectDoesNotExist):
+        profile = None
+    if profile is not None:
+        return profile.department_id == department_id
     if hasattr(obj, "authors"):
         return obj.authors.filter(faculty__department_id=department_id).exists()
     if hasattr(obj, "code") and hasattr(obj, "id"):
@@ -96,7 +103,11 @@ class IsFacultyOwner(BasePermission):
 
 
 class IsAssociatedFaculty(BasePermission):
-    """Allow FACULTY to edit shared metadata on publications they are actively associated with."""
+    """Allow FACULTY to edit shared metadata on any publication they are associated with.
+
+    Any existing PublicationAuthor row for the authenticated faculty profile grants
+    access regardless of approval_status (PENDING, APPROVED, REJECTED) or is_removed.
+    """
 
     def has_permission(self, request, view):
         user = request.user
