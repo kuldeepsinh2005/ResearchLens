@@ -6,23 +6,48 @@ export default function DiscoveryImportTab({ onImported }) {
   const [format, setFormat] = useState("bibtex"); // "bibtex" | "records"
   const [rawInput, setRawInput] = useState("");
   const [previewData, setPreviewData] = useState(null);
+  const [previewedSignature, setPreviewedSignature] = useState("");
   const [confirmedMatches, setConfirmedMatches] = useState({});
   const [authorPositions, setAuthorPositions] = useState({});
   const [importResult, setImportResult] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
+  const currentSignature = JSON.stringify({ format, rawInput });
+  const isPreviewCurrent = Boolean(previewData) && previewedSignature === currentSignature;
+
+  const clearPreviewState = () => {
+    setPreviewData(null);
+    setPreviewedSignature("");
+    setConfirmedMatches({});
+    setAuthorPositions({});
+    setImportResult(null);
+  };
+
+  const handleFormatChange = (nextFormat) => {
+    if (nextFormat === format) return;
+    setFormat(nextFormat);
+    clearPreviewState();
+  };
+
+  const handleInputChange = (nextValue) => {
+    setRawInput(nextValue);
+    clearPreviewState();
+  };
+
   const handleFileRead = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      setRawInput(String(reader.result || ""));
+      const nextText = String(reader.result || "");
+      setRawInput(nextText);
       if (file.name.toLowerCase().endsWith(".json")) {
         setFormat("records");
       } else if (file.name.toLowerCase().endsWith(".bib")) {
         setFormat("bibtex");
       }
+      clearPreviewState();
     };
     reader.readAsText(file);
   };
@@ -48,6 +73,7 @@ export default function DiscoveryImportTab({ onImported }) {
       const payload = buildPayload();
       const res = await discoveryApi.preview(payload);
       setPreviewData(res);
+      setPreviewedSignature(currentSignature);
       setConfirmedMatches({});
       setAuthorPositions({});
     } catch (err) {
@@ -102,7 +128,7 @@ export default function DiscoveryImportTab({ onImported }) {
           <div className="inline-flex rounded-lg border border-slate-200 p-0.5 bg-slate-50 text-xs">
             <button
               type="button"
-              onClick={() => setFormat("bibtex")}
+              onClick={() => handleFormatChange("bibtex")}
               className={`px-3 py-1.5 rounded-md font-medium ${
                 format === "bibtex" ? "bg-white shadow-sm text-indigo-700" : "text-slate-600"
               }`}
@@ -111,7 +137,7 @@ export default function DiscoveryImportTab({ onImported }) {
             </button>
             <button
               type="button"
-              onClick={() => setFormat("records")}
+              onClick={() => handleFormatChange("records")}
               className={`px-3 py-1.5 rounded-md font-medium ${
                 format === "records" ? "bg-white shadow-sm text-indigo-700" : "text-slate-600"
               }`}
@@ -131,7 +157,7 @@ export default function DiscoveryImportTab({ onImported }) {
             rows={8}
             required
             value={rawInput}
-            onChange={(e) => setRawInput(e.target.value)}
+            onChange={(e) => handleInputChange(e.target.value)}
             placeholder={
               format === "bibtex"
                 ? "@article{key, title={Paper Title}, author={Author One and Author Two}, year={2024}, journal={IEEE TSE}}"
@@ -148,7 +174,7 @@ export default function DiscoveryImportTab({ onImported }) {
             >
               {loading ? "Processing..." : "Preview Matches"}
             </button>
-            {previewData && (
+            {isPreviewCurrent && (
               <button
                 type="button"
                 disabled={loading}

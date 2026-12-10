@@ -8,7 +8,8 @@ export default function AdminWorkspacePage() {
   const { user } = useAuth();
   const isSuperAdmin = user?.role === "SUPER_ADMIN";
 
-  const [departments, setDepartments] = useState([]);
+  const [deptData, setDeptData] = useState({ count: 0, results: [], next: null, previous: null });
+  const [deptPage, setDeptPage] = useState(1);
   const [facultyData, setFacultyData] = useState({ count: 0, results: [], next: null, previous: null });
   const [facultyPage, setFacultyPage] = useState(1);
   const [loading, setLoading] = useState(true);
@@ -41,17 +42,17 @@ export default function AdminWorkspacePage() {
     setError("");
     try {
       const [deptRes, facRes] = await Promise.all([
-        departmentsApi.listAdmin({ page: 1 }),
+        departmentsApi.listAdmin({ page: deptPage }),
         adminFacultyApi.list({ page: facultyPage }),
       ]);
-      setDepartments(deptRes?.results || []);
+      setDeptData(deptRes || { count: 0, results: [] });
       setFacultyData(facRes || { count: 0, results: [] });
     } catch (err) {
       setError(err.message || "Failed to load admin workspace data.");
     } finally {
       setLoading(false);
     }
-  }, [facultyPage]);
+  }, [deptPage, facultyPage]);
 
   useEffect(() => {
     loadData();
@@ -149,7 +150,7 @@ export default function AdminWorkspacePage() {
     setEditingFacultyId(fac.id);
     setEditFacultyForm({
       designation: fac.designation || "",
-      department_id: fac.department_id || "",
+      department: fac.department_id || "",
       institutional_email: fac.institutional_email || "",
       official_profile_url: fac.official_profile_url || "",
       scholar_profile_url: fac.scholar_profile_url || "",
@@ -171,8 +172,8 @@ export default function AdminWorkspacePage() {
         scholar_id: editFacultyForm.scholar_id.trim() || null,
         orcid: editFacultyForm.orcid.trim() || null,
       };
-      if (isSuperAdmin && editFacultyForm.department_id) {
-        payload.department_id = editFacultyForm.department_id;
+      if (isSuperAdmin && editFacultyForm.department) {
+        payload.department = editFacultyForm.department;
       }
       await adminFacultyApi.update(facId, payload);
       setEditingFacultyId(null);
@@ -257,7 +258,7 @@ export default function AdminWorkspacePage() {
         )}
 
         <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg">
-          {departments.map((dept) => (
+          {(deptData.results || []).map((dept) => (
             <div key={dept.id} className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm">
               {editingDeptId === dept.id ? (
                 <form
@@ -333,6 +334,14 @@ export default function AdminWorkspacePage() {
             </div>
           ))}
         </div>
+
+        <PaginationControls
+          count={deptData.count}
+          page={deptPage}
+          hasNext={Boolean(deptData.next)}
+          hasPrevious={Boolean(deptData.previous)}
+          onPageChange={setDeptPage}
+        />
       </section>
 
       <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
@@ -374,7 +383,7 @@ export default function AdminWorkspacePage() {
                 className="w-full rounded-lg border border-slate-300 px-3 py-1.5 bg-white"
               >
                 <option value="">Select department</option>
-                {departments
+                {(deptData.results || [])
                   .filter((d) => d.is_active)
                   .map((d) => (
                     <option key={d.id} value={d.id}>
@@ -528,17 +537,17 @@ export default function AdminWorkspacePage() {
                           Department
                         </label>
                         <select
-                          value={editFacultyForm.department_id}
+                          value={editFacultyForm.department}
                           onChange={(e) =>
                             setEditFacultyForm((f) => ({
                               ...f,
-                              department_id: e.target.value,
+                              department: e.target.value,
                             }))
                           }
                           className="w-full rounded border border-slate-300 px-2.5 py-1.5 bg-white"
                         >
-                          {departments
-                            .filter((d) => d.is_active || d.id === editFacultyForm.department_id)
+                          {(deptData.results || [])
+                            .filter((d) => d.is_active || d.id === editFacultyForm.department)
                             .map((d) => (
                               <option key={d.id} value={d.id}>
                                 {d.code} — {d.name}

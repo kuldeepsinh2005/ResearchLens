@@ -127,6 +127,45 @@ class FacultyAdminAPITests(TestCase):
                 )
         self.assertFalse(User.objects.filter(email="rollback.test@ddu.ac.in").exists())
 
+    def test_super_admin_can_reassign_faculty_department_and_dept_admin_cannot(self):
+        self.client.force_authenticate(user=self.super_admin)
+
+        # Create faculty in dept_ce
+        create_res = self.client.post(
+            "/api/v1/admin/faculty/",
+            {
+                "email": "move.target@ddu.ac.in",
+                "department_id": str(self.dept_ce.id),
+                "full_name": "Dr. Move Target",
+                "designation": "Assistant Professor",
+            },
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, 201)
+        fac_id = create_res.data["id"]
+
+        # SUPER_ADMIN PATCH using `department` field moves faculty to dept_it
+        patch_res = self.client.patch(
+            f"/api/v1/admin/faculty/{fac_id}/",
+            {"department": str(self.dept_it.id)},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        self.assertEqual(patch_res.data["department_id"], str(self.dept_it.id))
+        self.assertEqual(patch_res.data["department_code"], "IT")
+        self.assertEqual(FacultyProfile.objects.get(pk=fac_id).department_id, self.dept_it.id)
+
+        # DEPT_ADMIN cannot move own faculty outside their department -> 403
+        self.client.force_authenticate(user=self.dept_admin_ce)
+        forbidden_res = self.client.patch(
+            f"/api/v1/admin/faculty/{self.profile_ce.id}/",
+            {"department": str(self.dept_it.id)},
+            format="json",
+        )
+        self.assertEqual(forbidden_res.status_code, 403)
+        self.profile_ce.refresh_from_db()
+        self.assertEqual(self.profile_ce.department_id, self.dept_ce.id)
+
     def test_dept_admin_scoping_updates_and_cross_department_404(self):
         self.client.force_authenticate(user=self.dept_admin_ce)
 

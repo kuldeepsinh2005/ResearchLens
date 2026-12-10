@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { facultyApi, publicationsApi } from "../../api/client.js";
 import { useAuth } from "../../context/AuthContext.jsx";
 import AlertBanner from "../AlertBanner.jsx";
@@ -8,8 +8,14 @@ const METADATA_SOURCES = ["MANUAL", "CROSSREF", "OPENALEX", "GOOGLE_SCHOLAR"];
 
 export default function ManualSubmitTab({ onSubmitted }) {
   const { user } = useAuth();
-  const [directoryFaculty, setDirectoryFaculty] = useState([]);
   const [mode, setMode] = useState("create"); // "create" | "reuse"
+
+  // Searchable DDU faculty lookup (supports results beyond page 1)
+  const [facultyQuery, setFacultyQuery] = useState("");
+  const [facultyResults, setFacultyResults] = useState({ count: 0, results: [], next: null, previous: null });
+  const [facultyPage, setFacultyPage] = useState(1);
+  const [searchingFaculty, setSearchingFaculty] = useState(false);
+  const [knownFacultyById, setKnownFacultyById] = useState({});
 
   // Enrichment search state
   const [enrichDoi, setEnrichDoi] = useState("");
@@ -40,7 +46,12 @@ export default function ManualSubmitTab({ onSubmitted }) {
     },
   ]);
 
-  // Workflow A (reuse) state
+  // Workflow A (reuse) repository search + selection state
+  const [repoQuery, setRepoQuery] = useState("");
+  const [repoResults, setRepoResults] = useState({ count: 0, results: [], next: null, previous: null });
+  const [repoPage, setRepoPage] = useState(1);
+  const [searchingRepo, setSearchingRepo] = useState(false);
+  const [selectedExistingPub, setSelectedExistingPub] = useState(null);
   const [reuseForm, setReuseForm] = useState({
     existing_publication_id: "",
     author_position: "",
@@ -51,12 +62,72 @@ export default function ManualSubmitTab({ onSubmitted }) {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
 
-  useEffect(() => {
-    facultyApi
-      .listPublic({ page: 1 })
-      .then((res) => setDirectoryFaculty(res?.results || []))
-      .catch(() => setDirectoryFaculty([]));
+  const fetchFacultyDirectory = useCallback(async (qVal, pageNum) => {
+    setSearchingFaculty(true);
+    try {
+      const res = await facultyApi.listPublic({ q: qVal, page: pageNum });
+      setFacultyResults(res || { count: 0, results: [] });
+      setKnownFacultyById((prev) => {
+        const next = { ...prev };
+        for (const f of res?.results || []) {
+          next[f.id] = f;
+        }
+        return next;
+      });
+    } catch {
+      setFacultyResults({ count: 0, results: [], next: null, previous: null });
+    } finally {
+      setSearchingFaculty(false);
+    }
   }, []);
+
+  useEffect(() => {
+    fetchFacultyDirectory("", 1);
+  }, [fetchFacultyDirectory]);
+
+  const handleFacultySearch = (e) => {
+    e.preventDefault();
+    setFacultyPage(1);
+    fetchFacultyDirectory(facultyQuery.trim(), 1);
+  };
+
+  const handleFacultyPage = (nextPage) => {
+    setFacultyPage(nextPage);
+    fetchFacultyDirectory(facultyQuery.trim(), nextPage);
+  };
+
+  const fetchRepoPublications = useCallback(async (qVal, pageNum) => {
+    setSearchingRepo(true);
+    try {
+      const res = await publicationsApi.listPublic({ q: qVal, page: pageNum });
+      setRepoResults(res || { count: 0, results: [] });
+    } catch (err) {
+      setError(err.message || "Failed to search canonical repository.");
+    } finally {
+      setSearchingRepo(false);
+    }
+  }, []);
+
+  const handleRepoSearch = (e) => {
+    e.preventDefault();
+    setRepoPage(1);
+    fetchRepoPublications(repoQuery.trim(), 1);
+  };
+
+  const handleRepoPage = (nextPage) => {
+    setRepoPage(nextPage);
+    fetchRepoPublications(repoQuery.trim(), nextPage);
+  };
+
+  const selectExistingPublication = (pub) => {
+    setSelectedExistingPub(pub);
+    setReuseForm((r) => ({
+      ...r,
+      existing_publication_id: pub.id,
+    }));
+    setError("");
+    setSuccess(`Selected "${pub.title}". Review its authors and enter your position if needed.`);
+  };
 
   const handleEnrichmentSearch = async (e) => {
     e.preventDefault();
@@ -137,9 +208,10 @@ export default function ManualSubmitTab({ onSubmitted }) {
       if (onSubmitted) onSubmitted();
     } catch (err) {
       if (err.data?.existing_publication_id) {
+        const dupId = err.data.existing_publication_id;
         setReuseForm((r) => ({
           ...r,
-          existing_publication_id: err.data.existing_publication_id,
+          existing_publication_id: dupId,
         }));
       }
       setError(err.message || "Manual submission failed.");
@@ -162,7 +234,9 @@ export default function ManualSubmitTab({ onSubmitted }) {
         author_name: reuseForm.author_name.trim() || null,
       };
       const res = await publicationsApi.manualSubmit(payload);
-      setSuccess(`Linked to existing publication (${res.publication?.title || res.publication?.id}).`);
+      setSuccess(
+        `Association processed for "${res.publication?.title || res.publication?.id}" (status: ${res.approval_status}, removed: ${res.is_removed}).`
+      );
       if (onSubmitted) onSubmitted();
     } catch (err) {
       setError(err.message || "Failed to link existing publication.");
@@ -170,6 +244,10 @@ export default function ManualSubmitTab({ onSubmitted }) {
       setSubmitting(false);
     }
   };
+
+  const knownFacultyList = Object.values(knownFacultyById).filter(
+    (f) => f.id !== user?.faculty_profile_id
+  );
 
   return (
     <div className="space-y-6">
@@ -286,61 +364,161 @@ export default function ManualSubmitTab({ onSubmitted }) {
         </div>
 
         {mode === "reuse" ? (
-          <form onSubmit={handleReuseSubmit} className="space-y-4 text-sm">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Existing Publication UUID *
-                </label>
+          <div className="space-y-5 text-sm">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3">
+              <div className="text-xs font-semibold uppercase tracking-wider text-slate-600">
+                Search Existing Canonical Publications
+              </div>
+              <form onSubmit={handleRepoSearch} className="flex flex-col sm:flex-row gap-2">
                 <input
                   type="text"
-                  required
-                  value={reuseForm.existing_publication_id}
-                  onChange={(e) =>
-                    setReuseForm((r) => ({ ...r, existing_publication_id: e.target.value }))
-                  }
-                  placeholder="UUID of canonical publication"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2"
+                  value={repoQuery}
+                  onChange={(e) => setRepoQuery(e.target.value)}
+                  placeholder="Search by title, DOI, or author name..."
+                  className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
                 />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Author Position (1-based)
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  value={reuseForm.author_position}
-                  onChange={(e) =>
-                    setReuseForm((r) => ({ ...r, author_position: e.target.value }))
-                  }
-                  placeholder="Optional if already linked"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Author Name (if appending)
-                </label>
-                <input
-                  type="text"
-                  maxLength={200}
-                  value={reuseForm.author_name}
-                  onChange={(e) =>
-                    setReuseForm((r) => ({ ...r, author_name: e.target.value }))
-                  }
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
+                <button
+                  type="submit"
+                  disabled={searchingRepo}
+                  className="rounded-lg bg-slate-900 text-white px-4 py-2 text-sm font-medium hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {searchingRepo ? "Searching..." : "Search Repository"}
+                </button>
+              </form>
+
+              {repoResults.results.length > 0 && (
+                <div className="space-y-2">
+                  {repoResults.results.map((pub) => (
+                    <div
+                      key={pub.id}
+                      className={`rounded-lg border p-3 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                        reuseForm.existing_publication_id === pub.id
+                          ? "border-indigo-500 ring-1 ring-indigo-500"
+                          : "border-slate-200"
+                      }`}
+                    >
+                      <div className="space-y-0.5">
+                        <div className="font-medium text-slate-900">{pub.title}</div>
+                        <div className="text-xs text-slate-500">
+                          {pub.publication_year}
+                          {pub.venue_name ? ` • ${pub.venue_name}` : ""}
+                          {pub.doi ? ` • DOI: ${pub.doi}` : ""}
+                        </div>
+                        <div className="text-xs text-slate-600">
+                          Authors:{" "}
+                          {(pub.authors || [])
+                            .map((a) => `#${a.author_position} ${a.author_name}`)
+                            .join(", ") || "None"}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => selectExistingPublication(pub)}
+                        className="px-3 py-1.5 rounded-md bg-indigo-50 text-indigo-700 text-xs font-semibold hover:bg-indigo-100 shrink-0"
+                      >
+                        Select
+                      </button>
+                    </div>
+                  ))}
+                  {(repoResults.previous || repoResults.next) && (
+                    <div className="flex justify-between items-center text-xs pt-1">
+                      <span className="text-slate-500">
+                        Page {repoPage} ({repoResults.count} matches)
+                      </span>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          disabled={!repoResults.previous}
+                          onClick={() => handleRepoPage(repoPage - 1)}
+                          className="px-2.5 py-1 rounded border border-slate-300 bg-white disabled:opacity-50"
+                        >
+                          Prev
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!repoResults.next}
+                          onClick={() => handleRepoPage(repoPage + 1)}
+                          className="px-2.5 py-1 rounded border border-slate-300 bg-white disabled:opacity-50"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="rounded-lg bg-indigo-600 text-white px-5 py-2 font-medium hover:bg-indigo-700 disabled:opacity-50"
-            >
-              {submitting ? "Linking..." : "Link to Existing Publication"}
-            </button>
-          </form>
+
+            {selectedExistingPub && (
+              <div className="rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs text-indigo-900 space-y-1">
+                <div className="font-semibold">
+                  Selected: {selectedExistingPub.title} ({selectedExistingPub.publication_year})
+                </div>
+                <div>
+                  Existing author slots:{" "}
+                  {(selectedExistingPub.authors || [])
+                    .map((a) => `#${a.author_position} ${a.author_name}`)
+                    .join(", ")}
+                </div>
+              </div>
+            )}
+
+            <form onSubmit={handleReuseSubmit} className="space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Existing Publication UUID *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={reuseForm.existing_publication_id}
+                    onChange={(e) =>
+                      setReuseForm((r) => ({ ...r, existing_publication_id: e.target.value }))
+                    }
+                    placeholder="Select above or paste UUID"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Author Position (1-based)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={reuseForm.author_position}
+                    onChange={(e) =>
+                      setReuseForm((r) => ({ ...r, author_position: e.target.value }))
+                    }
+                    placeholder="Optional if already linked"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Author Name (required if appending)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={200}
+                    value={reuseForm.author_name}
+                    onChange={(e) =>
+                      setReuseForm((r) => ({ ...r, author_name: e.target.value }))
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="rounded-lg bg-indigo-600 text-white px-5 py-2 font-medium hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {submitting ? "Linking..." : "Link to Existing Publication"}
+              </button>
+            </form>
+          </div>
         ) : (
           <form onSubmit={handleCreateSubmit} className="space-y-4 text-sm">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -485,7 +663,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
             </div>
 
             <div className="border-t border-slate-200 pt-4 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-semibold text-slate-900">
                     Ordered Authors *
@@ -506,6 +684,60 @@ export default function ManualSubmitTab({ onSubmitted }) {
                 >
                   + Add Author
                 </button>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+                <div className="text-xs font-medium text-slate-700">
+                  Search DDU Co-Authors (loads matching faculty into author dropdowns)
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={facultyQuery}
+                    onChange={(e) => setFacultyQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleFacultySearch(e);
+                      }
+                    }}
+                    placeholder="Search faculty by name, designation, or interest..."
+                    className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={searchingFaculty}
+                    onClick={handleFacultySearch}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 text-white text-xs font-medium hover:bg-slate-700 disabled:opacity-50"
+                  >
+                    {searchingFaculty ? "Searching..." : "Search Faculty"}
+                  </button>
+                </div>
+                {(facultyResults.previous || facultyResults.next) && (
+                  <div className="flex items-center justify-between text-xs text-slate-600">
+                    <span>
+                      Page {facultyPage} ({facultyResults.count} matching DDU faculty)
+                    </span>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={!facultyResults.previous}
+                        onClick={() => handleFacultyPage(facultyPage - 1)}
+                        className="px-2 py-0.5 rounded border border-slate-300 bg-white disabled:opacity-50"
+                      >
+                        Prev
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!facultyResults.next}
+                        onClick={() => handleFacultyPage(facultyPage + 1)}
+                        className="px-2 py-0.5 rounded border border-slate-300 bg-white disabled:opacity-50"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {authors.map((author, idx) => (
@@ -548,13 +780,11 @@ export default function ManualSubmitTab({ onSubmitted }) {
                           Me ({user.email})
                         </option>
                       )}
-                      {directoryFaculty
-                        .filter((f) => f.id !== user?.faculty_profile_id)
-                        .map((f) => (
-                          <option key={f.id} value={f.id}>
-                            {f.full_name} ({f.department?.code})
-                          </option>
-                        ))}
+                      {knownFacultyList.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.full_name} ({f.department?.code})
+                        </option>
+                      ))}
                     </select>
                   </div>
                   <div className="md:col-span-2 flex justify-end">

@@ -141,3 +141,4 @@ desktop.ini
 .agent-cache/
 audit_bundle.txt
 *_bundle.txt
+bundle.ps1
