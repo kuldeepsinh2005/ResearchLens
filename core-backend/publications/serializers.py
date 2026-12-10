@@ -315,3 +315,58 @@ class ManualSubmitCreateSerializer(serializers.Serializer):
             )
 
         return value
+
+
+class DiscoveryPreviewSerializer(serializers.Serializer):
+    """Validate BibTeX or structured JSON discovery payload (mutually exclusive)."""
+
+    bibtex = serializers.CharField(required=False, allow_blank=False)
+    records = serializers.ListField(required=False, allow_empty=False)
+
+    def validate(self, attrs):
+        has_bibtex = "bibtex" in attrs
+        has_records = "records" in attrs
+        if has_bibtex and has_records:
+            raise serializers.ValidationError(
+                "Provide either 'bibtex' or 'records', not both."
+            )
+        if not has_bibtex and not has_records:
+            raise serializers.ValidationError(
+                "Provide either 'bibtex' or 'records'."
+            )
+        return attrs
+
+
+class DiscoveryImportSerializer(DiscoveryPreviewSerializer):
+    """Validate discovery import payload with candidate and author-position confirmations."""
+
+    confirmed_matches = serializers.DictField(
+        child=serializers.UUIDField(),
+        required=False,
+        default=dict,
+    )
+    author_positions = serializers.DictField(
+        child=serializers.IntegerField(min_value=1),
+        required=False,
+        default=dict,
+    )
+
+    def _normalize_index_map(self, mapping: dict, field_name: str) -> dict:
+        normalized = {}
+        for raw_key, val in mapping.items():
+            key_str = str(raw_key).strip()
+            if not key_str.isdigit():
+                raise serializers.ValidationError(
+                    {field_name: f"Keys must be non-negative integer item indices (got '{raw_key}')."}
+                )
+            normalized[key_str] = val
+        return normalized
+
+    def validate_confirmed_matches(self, value):
+        return {
+            k: str(v)
+            for k, v in self._normalize_index_map(value, "confirmed_matches").items()
+        }
+
+    def validate_author_positions(self, value):
+        return self._normalize_index_map(value, "author_positions")

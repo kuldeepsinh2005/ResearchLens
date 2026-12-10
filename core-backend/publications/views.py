@@ -11,9 +11,17 @@ from rest_framework.views import APIView
 from accounts.permissions import IsAssociatedFaculty, IsFaculty
 from faculty.models import FacultyProfile
 
+from .discovery import (
+    import_discovered_records,
+    parse_bibtex_entries,
+    parse_structured_records,
+    preview_discovery_records,
+)
 from .models import Publication
 from .providers import search_enrichment_candidates
 from .serializers import (
+    DiscoveryImportSerializer,
+    DiscoveryPreviewSerializer,
     EnrichmentSearchSerializer,
     FacultyAssociationSerializer,
     ManualSubmitCreateSerializer,
@@ -173,3 +181,53 @@ class ManualPublicationSubmitView(APIView):
             FacultyAssociationSerializer(association).data,
             status=status.HTTP_201_CREATED,
         )
+
+
+def _parse_discovery_payload(validated_data: dict):
+    if "bibtex" in validated_data:
+        return parse_bibtex_entries(validated_data["bibtex"])
+    return parse_structured_records(validated_data["records"])
+
+
+class DiscoveryPreviewView(APIView):
+    """Preview and classify permitted Google Scholar BibTeX or JSON records without DB writes."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request):
+        try:
+            _ = request.user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+        serializer = DiscoveryPreviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        parsed_items = _parse_discovery_payload(serializer.validated_data)
+        return Response(
+            preview_discovery_records(parsed_items),
+            status=status.HTTP_200_OK,
+        )
+
+
+class DiscoveryImportView(APIView):
+    """Import permitted discovery records with per-record transactions and state preservation."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request):
+        try:
+            faculty_profile = request.user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+        serializer = DiscoveryImportSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        parsed_items = _parse_discovery_payload(serializer.validated_data)
+        result = import_discovered_records(
+            parsed_items=parsed_items,
+            faculty_profile=faculty_profile,
+            user=request.user,
+            confirmed_matches=serializer.validated_data.get("confirmed_matches"),
+            author_positions=serializer.validated_data.get("author_positions"),
+        )
+        return Response(result, status=status.HTTP_200_OK)

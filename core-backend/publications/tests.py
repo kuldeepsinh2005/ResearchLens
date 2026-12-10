@@ -1295,3 +1295,474 @@ class OpenAlexPaperUrlAndProviderEdgeCaseTests(TestCase):
         self.assertEqual(len(res.data["warnings"]), 2)
         self.assertEqual(Publication.objects.count(), 0)
 
+
+class DiscoveryPreviewTests(TestCase):
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.user_a = User.objects.create_user(
+            email="disc.a@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_a = FacultyProfile.objects.create(
+            user=self.user_a,
+            department=self.dept,
+            full_name="Dr. Discovery A",
+            designation="Professor",
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user_a)
+
+    def test_bibtex_preview_parsing_and_zero_db_writes(self):
+        bibtex_payload = """
+@article{p1,
+  title = {{Brace Protected} Research Paper},
+  author = {Dr. Discovery A and {van der Berg}, Alice and Bob Smith},
+  year = {2024},
+  journal = {IEEE Transactions on Software},
+  publisher = {IEEE},
+  doi = {https://doi.org/10.1109/TSE.2024.1},
+  url = {https://ieeexplore.ieee.org/document/1},
+  abstract = {Sample abstract.},
+  keywords = {AI, Software Engineering; Testing}
+}
+@inproceedings{p2,
+  title = {Conference Work},
+  author = {Bob Smith and Dr. Discovery A},
+  year = {2023},
+  booktitle = {ICSE 2023}
+}
+@incollection{p3,
+  title = {Chapter Work},
+  author = {Dr. Discovery A},
+  year = {2022},
+  booktitle = {Handbook of CS}
+}
+@book{p4,
+  title = {Book Work},
+  author = {Dr. Discovery A},
+  year = {2021}
+}
+@misc{p5,
+  title = {},
+  author = {Dr. Discovery A},
+  year = {not-a-year}
+}
+"""
+        res = self.client.post(
+            "/api/v1/discovery/preview/",
+            {"bibtex": bibtex_payload},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["summary"]["total"], 5)
+        self.assertEqual(res.data["summary"]["NEW"], 4)
+        self.assertEqual(res.data["summary"]["INVALID"], 1)
+
+        items = res.data["items"]
+        self.assertEqual(items[0]["record"]["venue_type"], "JOURNAL")
+        self.assertEqual(
+            [a["author_name"] for a in items[0]["record"]["authors"]],
+            ["Dr. Discovery A", "van der Berg, Alice", "Bob Smith"],
+        )
+        self.assertEqual(items[0]["record"]["keywords"], ["AI", "Software Engineering", "Testing"])
+        self.assertEqual(items[1]["record"]["venue_type"], "CONFERENCE")
+        self.assertEqual(items[2]["record"]["venue_type"], "BOOK_CHAPTER")
+        self.assertEqual(items[3]["record"]["venue_type"], "OTHER")
+        self.assertEqual(items[4]["classification"], "INVALID")
+        self.assertEqual(Publication.objects.count(), 0)
+        self.assertEqual(PublicationAuthor.objects.count(), 0)
+
+    def test_preview_malformed_bibtex_and_ambiguous_input(self):
+        # Both bibtex and records -> 400
+        res_both = self.client.post(
+            "/api/v1/discovery/preview/",
+            {"bibtex": "@misc{a, title={X}, year={2024}}", "records": [{"title": "X", "publication_year": 2024}]},
+            format="json",
+        )
+        self.assertEqual(res_both.status_code, 400)
+
+        # Malformed BibTeX with no valid entries -> INVALID item, no crash
+        res_malformed = self.client.post(
+            "/api/v1/discovery/preview/",
+            {"bibtex": "not a valid bibtex entry"},
+            format="json",
+        )
+        self.assertEqual(res_malformed.status_code, 200)
+        self.assertEqual(res_malformed.data["summary"]["INVALID"], 1)
+
+    def test_json_preview_classification_and_multiple_title_year_candidates(self):
+        pub_doi = Publication.objects.create(
+            title="Existing DOI Paper",
+            doi="10.1000/EXISTING.DOI",
+            publication_year=2024,
+        )
+        pub_ty_1 = Publication.objects.create(
+            title="Ambiguous Title",
+            publication_year=2023,
+            venue_name="Workshop A",
+        )
+        pub_ty_2 = Publication.objects.create(
+            title="Ambiguous Title!",
+            publication_year=2023,
+            venue_name="Journal B",
+        )
+
+        records = [
+            {"title": "Different Title", "doi": "doi:10.1000/existing.doi", "publication_year": 2024},
+            {"title": "  ambiguous title ", "publication_year": 2023},
+            {"title": "Brand New Paper", "publication_year": 2025, "authors": ["Dr. Discovery A"]},
+            {"title": "", "publication_year": 0},
+        ]
+        res = self.client.post("/api/v1/discovery/preview/", {"records": records}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["summary"]["EXACT_DOI_MATCH"], 1)
+        self.assertEqual(res.data["summary"]["TITLE_YEAR_CANDIDATE"], 1)
+        self.assertEqual(res.data["summary"]["NEW"], 1)
+        self.assertEqual(res.data["summary"]["INVALID"], 1)
+        self.assertEqual(res.data["items"][0]["candidate_publication_ids"], [str(pub_doi.id)])
+        self.assertEqual(
+            set(res.data["items"][1]["candidate_publication_ids"]),
+            {str(pub_ty_1.id), str(pub_ty_2.id)},
+        )
+        self.assertEqual(Publication.objects.count(), 3)
+
+
+class DiscoveryImportTests(TestCase):
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.user_a = User.objects.create_user(
+            email="imp.a@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_a = FacultyProfile.objects.create(
+            user=self.user_a,
+            department=self.dept,
+            full_name="Dr. Importer A",
+            designation="Professor",
+        )
+        self.user_b = User.objects.create_user(
+            email="imp.b@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_b = FacultyProfile.objects.create(
+            user=self.user_b,
+            department=self.dept,
+            full_name="Dr. CoAuthor B",
+            designation="Associate Professor",
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user_a)
+
+    def test_import_new_publication_pending_and_no_name_inference(self):
+        # 1. Without explicit author_positions confirmation, item is SKIPPED (no name inference)
+        res_skip = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Discovered Paper",
+                        "publication_year": 2025,
+                        "authors": ["Dr. Importer A", "External Author"],
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res_skip.status_code, 200)
+        self.assertEqual(res_skip.data["skipped_unconfirmed_candidates"], 1)
+        self.assertEqual(Publication.objects.count(), 0)
+
+        # 2. With explicit author_positions + explicit coauthor faculty_profile_id
+        res = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Discovered Paper",
+                        "doi": "10.7777/DISC.1",
+                        "publication_year": 2025,
+                        "paper_url": "https://publisher.example/disc1",
+                        "authors": [
+                            {"author_name": "Dr. Importer A", "author_position": 1},
+                            {
+                                "author_name": "Dr. CoAuthor B",
+                                "author_position": 2,
+                                "faculty_profile_id": str(self.fac_b.id),
+                            },
+                            {"author_name": "External Author", "author_position": 3},
+                        ],
+                    }
+                ],
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["created_publications"], 1)
+        self.assertEqual(res.data["created_pending_associations"], 2)
+
+        pub = Publication.objects.get()
+        self.assertEqual(pub.metadata_source, MetadataSource.GOOGLE_SCHOLAR)
+        self.assertEqual(pub.source_url, "")
+        self.assertEqual(pub.paper_url, "https://publisher.example/disc1")
+
+        assoc_a = PublicationAuthor.objects.get(publication=pub, faculty=self.fac_a)
+        assoc_b = PublicationAuthor.objects.get(publication=pub, faculty=self.fac_b)
+        ext = PublicationAuthor.objects.get(publication=pub, author_position=3)
+        self.assertEqual(assoc_a.approval_status, ApprovalStatus.PENDING)
+        self.assertEqual(assoc_b.approval_status, ApprovalStatus.PENDING)
+        self.assertIsNone(ext.faculty)
+        self.assertIsNone(ext.approval_status)
+
+        # New PENDING association must NOT be publicly visible on fac_a's profile
+        pub_res = self.client.get(f"/api/v1/faculty/{self.fac_a.id}/publications/")
+        self.assertEqual(pub_res.status_code, 200)
+        self.assertEqual(pub_res.data["count"], 0)
+
+    def test_import_exact_doi_and_title_year_confirmation(self):
+        pub_doi = Publication.objects.create(
+            title="Original Canonical Title",
+            doi="10.8888/CANON.1",
+            publication_year=2024,
+            venue_name="Original Venue",
+        )
+        PublicationAuthor.objects.create(
+            publication=pub_doi,
+            faculty=None,
+            author_name="Slot One",
+            author_position=1,
+            approval_status=None,
+        )
+
+        pub_ty = Publication.objects.create(
+            title="Candidate Match Paper",
+            publication_year=2023,
+        )
+        PublicationAuthor.objects.create(
+            publication=pub_ty,
+            faculty=None,
+            author_name="Candidate Slot One",
+            author_position=1,
+            approval_status=None,
+        )
+
+        # Unconfirmed title/year candidate is skipped; exact DOI is reused without overwriting metadata
+        res = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Attempted Overwrite Title",
+                        "doi": "https://doi.org/10.8888/canon.1",
+                        "publication_year": 2020,
+                        "venue_name": "Wrong Venue",
+                    },
+                    {"title": "Candidate Match Paper", "publication_year": 2023},
+                ],
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["reused_publications"], 1)
+        self.assertEqual(res.data["skipped_unconfirmed_candidates"], 1)
+        pub_doi.refresh_from_db()
+        self.assertEqual(pub_doi.title, "Original Canonical Title")
+        self.assertEqual(pub_doi.venue_name, "Original Venue")
+        self.assertEqual(
+            PublicationAuthor.objects.get(publication=pub_doi, faculty=self.fac_a).approval_status,
+            ApprovalStatus.PENDING,
+        )
+
+        # Invalid confirmed_matches candidate ID -> 400
+        unrelated_pub = Publication.objects.create(title="Unrelated", publication_year=2021)
+        res_bad_match = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [{"title": "Candidate Match Paper", "publication_year": 2023}],
+                "confirmed_matches": {"0": str(unrelated_pub.id)},
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_bad_match.status_code, 400)
+
+        # Valid confirmed_matches candidate ID -> REUSED_CONFIRMED_TITLE_YEAR
+        res_good_match = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [{"title": "Candidate Match Paper", "publication_year": 2023}],
+                "confirmed_matches": {"0": str(pub_ty.id)},
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_good_match.status_code, 200)
+        self.assertEqual(res_good_match.data["items"][0]["action"], "REUSED_CONFIRMED_TITLE_YEAR")
+
+
+class DiscoveryStatePreservationAndSecurityTests(TestCase):
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.user_a = User.objects.create_user(
+            email="pres.a@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_a = FacultyProfile.objects.create(
+            user=self.user_a,
+            department=self.dept,
+            full_name="Dr. Preserve A",
+            designation="Professor",
+        )
+        self.dept_admin = User.objects.create_user(
+            email="pres.dadmin@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.DEPT_ADMIN,
+            department=self.dept,
+        )
+        self.super_admin = User.objects.create_user(
+            email="pres.sadmin@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.SUPER_ADMIN,
+        )
+        self.no_profile_fac = User.objects.create_user(
+            email="pres.noprof@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.FACULTY,
+        )
+        self.client = APIClient()
+
+    def test_security_matrix_and_invalid_author_position(self):
+        payload = {"records": [{"title": "Sec Paper", "publication_year": 2025, "authors": ["A"]}]}
+        for endpoint in ("/api/v1/discovery/preview/", "/api/v1/discovery/import/"):
+            self.client.force_authenticate(user=None)
+            self.assertEqual(self.client.post(endpoint, payload, format="json").status_code, 401)
+
+            self.client.force_authenticate(user=self.dept_admin)
+            self.assertEqual(self.client.post(endpoint, payload, format="json").status_code, 403)
+
+            self.client.force_authenticate(user=self.super_admin)
+            self.assertEqual(self.client.post(endpoint, payload, format="json").status_code, 403)
+
+            self.client.force_authenticate(user=self.no_profile_fac)
+            self.assertEqual(self.client.post(endpoint, payload, format="json").status_code, 404)
+
+        self.client.force_authenticate(user=self.user_a)
+        res_oob = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [{"title": "Sec Paper", "publication_year": 2025, "authors": ["Dr. Preserve A"]}],
+                "author_positions": {"0": 5},
+            },
+            format="json",
+        )
+        self.assertEqual(res_oob.status_code, 400)
+
+    def test_state_preservation_and_idempotency_across_all_states(self):
+        self.client.force_authenticate(user=self.user_a)
+        states = [
+            ("10.9001/approved", ApprovalStatus.APPROVED, False),
+            ("10.9001/rejected", ApprovalStatus.REJECTED, False),
+            ("10.9001/pending", ApprovalStatus.PENDING, False),
+            ("10.9001/removed", ApprovalStatus.APPROVED, True),
+        ]
+        for idx, (doi, status_val, removed_val) in enumerate(states):
+            pub = Publication.objects.create(title=f"State Pub {idx}", doi=doi, publication_year=2024)
+            PublicationAuthor.objects.create(
+                publication=pub,
+                faculty=self.fac_a,
+                author_name=f"Preserved Name {idx}",
+                author_position=1,
+                approval_status=status_val,
+                is_removed=removed_val,
+            )
+
+        records = [
+            {"title": f"Overwrite {idx}", "doi": doi, "publication_year": 2024}
+            for idx, (doi, _, _) in enumerate(states)
+        ]
+        for _ in range(2):
+            res = self.client.post(
+                "/api/v1/discovery/import/",
+                {"records": records, "author_positions": {"0": 1, "1": 1, "2": 1, "3": 1}},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.data["preserved_existing_associations"], 4)
+            self.assertEqual(res.data["created_pending_associations"], 0)
+
+        for idx, (doi, status_val, removed_val) in enumerate(states):
+            assoc = PublicationAuthor.objects.get(
+                publication__normalized_doi=doi,
+                faculty=self.fac_a,
+            )
+            self.assertEqual(assoc.approval_status, status_val)
+            self.assertEqual(assoc.is_removed, removed_val)
+            self.assertEqual(assoc.author_name, f"Preserved Name {idx}")
+            self.assertEqual(assoc.author_position, 1)
+
+    def test_per_item_transaction_isolation_and_constraint_handling(self):
+        self.client.force_authenticate(user=self.user_a)
+
+        # Valid item 0 + invalid item 1 -> item 0 persists, item 1 reports error
+        res_batch = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {"title": "Valid Batch Item", "publication_year": 2025, "authors": ["Dr. Preserve A"]},
+                    {"title": "", "publication_year": 0},
+                ],
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_batch.status_code, 200)
+        self.assertEqual(res_batch.data["created_publications"], 1)
+        self.assertEqual(res_batch.data["errors"], 1)
+        self.assertEqual(Publication.objects.filter(title="Valid Batch Item").count(), 1)
+
+        # Exact constraint_name handling vs unrecognized IntegrityError re-raise
+        class _FakePgError(Exception):
+            pass
+
+        doi_cause = _FakePgError("doi race")
+        doi_cause.diag = MagicMock(constraint_name="uq_publication_normalized_doi")
+        doi_exc = IntegrityError("doi race")
+        doi_exc.__cause__ = doi_cause
+
+        with patch("publications.discovery.Publication.objects.create", side_effect=doi_exc):
+            res_race = self.client.post(
+                "/api/v1/discovery/import/",
+                {
+                    "records": [
+                        {
+                            "title": "Race Import",
+                            "doi": "10.9999/not-yet-in-db",
+                            "publication_year": 2025,
+                            "authors": ["Dr. Preserve A"],
+                        }
+                    ],
+                    "author_positions": {"0": 1},
+                },
+                format="json",
+            )
+            self.assertEqual(res_race.status_code, 200)
+            self.assertEqual(res_race.data["errors"], 1)
+
+        unknown_cause = _FakePgError("unknown")
+        unknown_cause.diag = MagicMock(constraint_name="unexpected_constraint")
+        unknown_exc = IntegrityError("unknown")
+        unknown_exc.__cause__ = unknown_cause
+        with patch("publications.discovery.Publication.objects.create", side_effect=unknown_exc):
+            with self.assertRaises(IntegrityError):
+                self.client.post(
+                    "/api/v1/discovery/import/",
+                    {
+                        "records": [
+                            {
+                                "title": "Unknown Error Import",
+                                "publication_year": 2025,
+                                "authors": ["Dr. Preserve A"],
+                            }
+                        ],
+                        "author_positions": {"0": 1},
+                    },
+                    format="json",
+                )
+

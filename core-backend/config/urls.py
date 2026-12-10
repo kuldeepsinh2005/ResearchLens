@@ -35,4 +35,5 @@ urlpatterns = [
     path("api/v1/admin/faculty/", include("faculty.admin_urls")),
     path("api/v1/faculty/", include("faculty.urls")),
     path("api/v1/publications/", include("publications.urls")),
+    path("api/v1/discovery/", include("publications.discovery_urls")),
 ]

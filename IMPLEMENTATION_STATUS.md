@@ -2,7 +2,7 @@
 
 ## Current phase
 
-**Modules 1–5 complete — Ready for Module 6.**
+**Modules 1–6 complete — Ready for Module 7.**
 
 This status reflects the current repository progress reported on 2026-12-10. Update this file whenever implementation work is completed.
 
@@ -34,10 +34,13 @@ This status reflects the current repository progress reported on 2026-12-10. Upd
 - [x] **Module 5 — Manual publication submission & metadata enrichment:**
   - Metadata enrichment (`POST /api/v1/publications/enrichment/search/`): `IsFaculty`-protected Crossref and OpenAlex clients (`publications/providers.py`, `timeout=8.0`, polite `mailto` settings) normalizing candidates into the `Publication` vocabulary (`paper_url` preferring landing URL with `https://doi.org/<normalized_doi>` fallback for OpenAlex) without DB writes and isolating provider failures/timeouts.
   - Manual submission (`POST /api/v1/publications/manual-submit/`): `IsFaculty`-protected `request.user`-resolved submission routing non-null `existing_publication_id` to Workflow A (transactional `select_for_update()` reuse of existing canonical publications, external-slot linking, sequential append, and preservation of existing `approval_status`/`is_removed`) and null/omitted `existing_publication_id` to Workflow B (new canonical publication creation with `normalized_doi` and `normalized_title + publication_year` duplicate checks, ordered sequential `1..N` author validation, `APPROVED` for submitter / `PENDING` for DDU co-authors / `NULL` for external authors, and exact PostgreSQL `diag.constraint_name` `IntegrityError` handling).
-- [x] **Validation:** `manage.py check`, `makemigrations --check --dry-run`, `manage.py migrate`, and `37/37` tests passed across `accounts`, `departments`, `faculty`, and `publications`.
+- [x] **Module 6 — Publication discovery & faculty confirmation:**
+  - Discovery preview (`POST /api/v1/discovery/preview/`) and import (`POST /api/v1/discovery/import/`): `IsFaculty`-protected, `request.user.faculty_profile`-resolved endpoints supporting mutually exclusive `bibtex` (via `bibtexparser` + brace-aware author splitting) and structured `records` JSON inputs.
+  - Matching & classification (`publications/discovery.py`): reuses `normalize_doi()` and `normalize_title()` for `EXACT_DOI_MATCH`, `TITLE_YEAR_CANDIDATE` (requiring explicit `confirmed_matches`), `NEW`, and `INVALID` per-item validation without fuzzy matching, auto-merging, or DB writes during preview.
+  - State preservation & per-record transactions: per-item `transaction.atomic()` + `select_for_update()` + exact `diag.constraint_name` `IntegrityError` handling. Creates new canonical records with `metadata_source = GOOGLE_SCHOLAR`, creates `PENDING` associations only when author position / faculty ID is explicitly confirmed (external authors `faculty=None, approval_status=None`), never infers faculty from names, and preserves existing `APPROVED`, `REJECTED`, `PENDING`, `is_removed`, author order, and canonical metadata on repeated imports.
+- [x] **Validation:** `manage.py check`, `makemigrations --check --dry-run`, `manage.py migrate`, and `45/45` tests passed across `accounts`, `departments`, `faculty`, and `publications`.
 
 ## Upcoming modules
-- [ ] **Module 6 — Publication discovery:** permitted Google Scholar imports/exports as primary discovery source, secondary metadata enrichment, and independent faculty confirmation.
 - [ ] **Module 7 — Search, filtering, and frontend integration:** React + JavaScript + Tailwind UI.
 
 ## Explicitly deferred

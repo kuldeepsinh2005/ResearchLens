@@ -781,7 +781,7 @@ submission.
 
 # Module 6 --- Publication discovery & faculty confirmation
 
-**Status: Pending**
+**Status: Completed**
 
 ## Objective
 
@@ -1102,12 +1102,10 @@ approval before implementation.
 
 According to `IMPLEMENTATION_STATUS.md`:
 
--   Modules 1, 2, 3, 4, and 5 are complete.
--   Module 6 is the next module: Google Scholar publication discovery & faculty confirmation.
--   Module 7 remains pending.
+-   Modules 1, 2, 3, 4, 5, and 6 are complete.
+-   Module 7 is the next module: Search, filtering & frontend integration.
 
-Therefore, the next implementation task should be **Module 6 only**. The
-coding agent should inspect the current `publications/` and `faculty/`
-implementations, then implement Module 6 according to this guide without
-rebuilding Modules 1--5, starting Module 7 prematurely, or changing
-the agreed five-table architecture.
+Therefore, the next implementation task should be **Module 7 only**. The
+coding agent should inspect the current backend and `frontend/`
+implementations, then implement Module 7 according to this guide without
+rebuilding Modules 1--6 or changing the agreed five-table architecture.
