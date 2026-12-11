@@ -114,9 +114,18 @@ def match_authors_to_faculty(
     authors: list[dict[str, Any]],
     *,
     faculty_profiles: list[FacultyProfile] | None = None,
+    verified_orcids: set[str] | None = None,
+    verified_openalex_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Match publication authors against active DDU faculty profiles using the 5-level hierarchy."""
+    """Match publication authors against active DDU faculty profiles using the 5-level hierarchy.
+
+    Stored `FacultyProfile.orcid` and `FacultyProfile.openalex_id` are not treated as verified
+    unless their normalized uppercase value is included in `verified_orcids` or
+    `verified_openalex_ids`.
+    """
     profiles = faculty_profiles if faculty_profiles is not None else get_active_faculty_profiles()
+    verified_orcid_set = {v.strip().upper() for v in (verified_orcids or set()) if v and v.strip()}
+    verified_oa_set = {v.strip().upper() for v in (verified_openalex_ids or set()) if v and v.strip()}
 
     by_orcid: dict[str, list[FacultyProfile]] = {}
     by_openalex: dict[str, list[FacultyProfile]] = {}
@@ -180,9 +189,44 @@ def match_authors_to_faculty(
                 )
                 continue
 
-        # Level 1: Exact ORCID
+        exact_name_matches = by_norm_name.get(norm_name, []) if norm_name else []
+
+        # Level 1: Exact verified ORCID
         if len(orcid_matches) == 1:
             matched = orcid_matches[0]
+            if norm_orcid_val and norm_orcid_val.upper() in verified_orcid_set:
+                results.append(
+                    {
+                        "author_name": raw_name,
+                        "normalized_name": norm_name,
+                        "author_position": pos,
+                        "author_orcid": norm_orcid_val,
+                        "author_openalex_id": norm_oa_val,
+                        "outcome": "CONFIDENT_MATCH",
+                        "matched_faculty_profile_id": str(matched.id),
+                        "candidates": [_serialize_faculty_candidate(matched)],
+                        "evidence_type": "ORCID",
+                        "reason": f"Exact verified ORCID match ({norm_orcid_val}).",
+                    }
+                )
+                continue
+            if len(exact_name_matches) == 1 and exact_name_matches[0].id == matched.id:
+                results.append(
+                    {
+                        "author_name": raw_name,
+                        "normalized_name": norm_name,
+                        "author_position": pos,
+                        "author_orcid": norm_orcid_val,
+                        "author_openalex_id": norm_oa_val,
+                        "outcome": "CONFIDENT_MATCH",
+                        "matched_faculty_profile_id": str(matched.id),
+                        "candidates": [_serialize_faculty_candidate(matched)],
+                        "evidence_type": "EXACT_NAME",
+                        "reason": f"Unique exact normalized name match for '{matched.full_name}'.",
+                    }
+                )
+                continue
+            combined = list({p.id: p for p in ([matched] + exact_name_matches)}.values())
             results.append(
                 {
                     "author_name": raw_name,
@@ -190,11 +234,14 @@ def match_authors_to_faculty(
                     "author_position": pos,
                     "author_orcid": norm_orcid_val,
                     "author_openalex_id": norm_oa_val,
-                    "outcome": "CONFIDENT_MATCH",
-                    "matched_faculty_profile_id": str(matched.id),
-                    "candidates": [_serialize_faculty_candidate(matched)],
-                    "evidence_type": "ORCID",
-                    "reason": f"Exact ORCID match ({norm_orcid_val}).",
+                    "outcome": "AMBIGUOUS_MATCH",
+                    "matched_faculty_profile_id": None,
+                    "candidates": [_serialize_faculty_candidate(p) for p in combined],
+                    "evidence_type": "UNVERIFIED_ORCID",
+                    "reason": (
+                        "Stored ORCID matches profile, but identifier verification is not "
+                        "established; human review required."
+                    ),
                 }
             )
             continue
@@ -215,9 +262,42 @@ def match_authors_to_faculty(
             )
             continue
 
-        # Level 2: Exact OpenAlex ID
+        # Level 2: Exact verified OpenAlex ID
         if len(oa_matches) == 1:
             matched = oa_matches[0]
+            if norm_oa_val and norm_oa_val.upper() in verified_oa_set:
+                results.append(
+                    {
+                        "author_name": raw_name,
+                        "normalized_name": norm_name,
+                        "author_position": pos,
+                        "author_orcid": norm_orcid_val,
+                        "author_openalex_id": norm_oa_val,
+                        "outcome": "CONFIDENT_MATCH",
+                        "matched_faculty_profile_id": str(matched.id),
+                        "candidates": [_serialize_faculty_candidate(matched)],
+                        "evidence_type": "OPENALEX_ID",
+                        "reason": f"Exact verified OpenAlex Author ID match ({norm_oa_val}).",
+                    }
+                )
+                continue
+            if len(exact_name_matches) == 1 and exact_name_matches[0].id == matched.id:
+                results.append(
+                    {
+                        "author_name": raw_name,
+                        "normalized_name": norm_name,
+                        "author_position": pos,
+                        "author_orcid": norm_orcid_val,
+                        "author_openalex_id": norm_oa_val,
+                        "outcome": "CONFIDENT_MATCH",
+                        "matched_faculty_profile_id": str(matched.id),
+                        "candidates": [_serialize_faculty_candidate(matched)],
+                        "evidence_type": "EXACT_NAME",
+                        "reason": f"Unique exact normalized name match for '{matched.full_name}'.",
+                    }
+                )
+                continue
+            combined = list({p.id: p for p in ([matched] + exact_name_matches)}.values())
             results.append(
                 {
                     "author_name": raw_name,
@@ -225,11 +305,14 @@ def match_authors_to_faculty(
                     "author_position": pos,
                     "author_orcid": norm_orcid_val,
                     "author_openalex_id": norm_oa_val,
-                    "outcome": "CONFIDENT_MATCH",
-                    "matched_faculty_profile_id": str(matched.id),
-                    "candidates": [_serialize_faculty_candidate(matched)],
-                    "evidence_type": "OPENALEX_ID",
-                    "reason": f"Exact OpenAlex Author ID match ({norm_oa_val}).",
+                    "outcome": "AMBIGUOUS_MATCH",
+                    "matched_faculty_profile_id": None,
+                    "candidates": [_serialize_faculty_candidate(p) for p in combined],
+                    "evidence_type": "UNVERIFIED_OPENALEX_ID",
+                    "reason": (
+                        "Stored OpenAlex Author ID matches profile, but identifier verification is not "
+                        "established; human review required."
+                    ),
                 }
             )
             continue
@@ -251,7 +334,6 @@ def match_authors_to_faculty(
             continue
 
         # Level 3: Exact normalized full name
-        exact_name_matches = by_norm_name.get(norm_name, []) if norm_name else []
         if len(exact_name_matches) == 1:
             matched = exact_name_matches[0]
             results.append(

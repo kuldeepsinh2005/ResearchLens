@@ -21,6 +21,7 @@ This log records decisions agreed for the initial ResearchLens implementation. N
 | 2026-12-10 | Discovery must preserve `is_removed = TRUE`; only the faculty member can restore their association. | Rediscovery must not override a faculty member's explicit profile-removal decision. |
 | 2026-12-10 | Orphaned publication cleanup is deferred; retain publications with no active/visible faculty associations. | Preserve central publication records and avoid premature cleanup rules. No extra tables are needed. |
 | 2026-12-10 | Defer Redis/Celery, vector search, embeddings, citation metrics, audit/change-request/ingestion tables. | Avoids premature infrastructure and scope expansion. |
+| 2026-12-11 | Implement Batch 2 4-tier deduplication classifier (read-only) and `SUPER_ADMIN`-confirmed `POST /api/v1/publications/merge/` within the 5-table schema (supersedes the 2026-12-10 deferral of deduplication). | Enables duplicate detection and state-preserving merges without adding tables or permitting automatic merging of uncertain/fuzzy matches. |
 
 ## Superseded decisions
 

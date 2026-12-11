@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -13,13 +14,16 @@ from .models import Publication, PublicationAuthor
 from .services import normalize_doi, normalize_title
 
 
-def _extract_surnames(author_names: list[str]) -> set[str]:
-    surnames: set[str] = set()
+def _extract_surname_counts(author_names: list[str]) -> tuple[Counter[str], int]:
+    """Return a multiset of normalized surnames and total valid author count."""
+    surnames: Counter[str] = Counter()
+    total = 0
     for name in author_names:
         norm = normalize_person_name(name)
         if norm:
-            surnames.add(norm.split()[-1])
-    return surnames
+            surnames[norm.split()[-1]] += 1
+            total += 1
+    return surnames, total
 
 
 def _serialize_dedup_candidate(pub: Publication) -> dict[str, Any]:
@@ -61,7 +65,7 @@ def classify_publication_candidate(
         for a in (candidate.get("authors") or [])
         if isinstance(a, dict)
     ]
-    cand_surnames = _extract_surnames([n for n in cand_author_names if n])
+    cand_surnames, cand_total = _extract_surname_counts([n for n in cand_author_names if n])
 
     pubs = (
         existing_publications
@@ -87,19 +91,20 @@ def classify_publication_candidate(
 
     # Tier 2: Unambiguous strong bibliographic match
     strong_matches: list[Publication] = []
-    if norm_title and pub_year is not None and cand_surnames:
+    if norm_title and pub_year is not None and cand_total > 0:
         for pub in pubs:
             # Two different non-null DOIs are a hard conflict
             if norm_doi and pub.normalized_doi and norm_doi != pub.normalized_doi:
                 continue
             if pub.normalized_title != norm_title or pub.publication_year != pub_year:
                 continue
-            pub_surnames = _extract_surnames([a.author_name for a in pub.authors.all()])
-            if not pub_surnames:
-                continue
-            overlap = len(cand_surnames & pub_surnames) / max(
-                len(cand_surnames), len(pub_surnames)
+            pub_surnames, pub_total = _extract_surname_counts(
+                [a.author_name for a in pub.authors.all()]
             )
+            if pub_total == 0:
+                continue
+            matched_count = sum((cand_surnames & pub_surnames).values())
+            overlap = matched_count / max(cand_total, pub_total)
             if overlap >= 0.5:
                 strong_matches.append(pub)
 
@@ -275,13 +280,41 @@ def merge_publications(
                 preserved_faculty_count += 1
                 removed_duplicate_author_count += 1
             else:
-                # Case B: Transfer source-only faculty association preserving exact state
-                new_pos = _next_available_position(src_author.author_position, used_positions)
-                used_positions.add(new_pos)
+                # Case B: Transfer source-only faculty association preserving exact state.
+                # If target already has a unique unlinked external slot with the same
+                # normalized full name, replace that slot instead of creating a duplicate.
+                src_norm_name = normalize_person_name(src_author.author_name)
+                matching_ext_slots = (
+                    [
+                        a
+                        for a in target_authors
+                        if a.faculty_id is None
+                        and normalize_person_name(a.author_name) == src_norm_name
+                    ]
+                    if src_norm_name
+                    else []
+                )
+                if len(matching_ext_slots) > 1:
+                    raise ValidationError(
+                        {
+                            "authors": (
+                                f"Multiple unlinked external author slots on target match "
+                                f"'{src_author.author_name}'; resolve ambiguity before merging."
+                            )
+                        }
+                    )
+                if len(matching_ext_slots) == 1:
+                    ext_slot = matching_ext_slots[0]
+                    new_pos = ext_slot.author_position
+                    target_authors.remove(ext_slot)
+                    ext_slot.delete()
+                    removed_duplicate_author_count += 1
+                else:
+                    new_pos = _next_available_position(src_author.author_position, used_positions)
+                    used_positions.add(new_pos)
                 target_faculty_ids.add(src_author.faculty_id)
-                norm_name = normalize_person_name(src_author.author_name)
-                if norm_name:
-                    target_norm_names.add(norm_name)
+                if src_norm_name:
+                    target_norm_names.add(src_norm_name)
                 src_author.publication = target_pub
                 src_author.author_position = new_pos
                 src_author.save(update_fields=["publication", "author_position", "updated_at"])

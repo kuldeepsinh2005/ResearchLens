@@ -772,11 +772,16 @@ def preview_faculty_works_discovery(
         Publication.objects.prefetch_related("authors").order_by("created_at", "id")
     )
 
+    verified_orcid_set = {verified_orcid.upper()} if verified_orcid else set()
+    verified_oa_set = {verified_oa_id.upper()} if verified_oa_id else set()
+
     review_candidates: list[dict[str, Any]] = []
     for candidate in candidates:
         author_matches = match_authors_to_faculty(
             candidate.get("authors") or [],
             faculty_profiles=active_profiles,
+            verified_orcids=verified_orcid_set,
+            verified_openalex_ids=verified_oa_set,
         )
         dedup = classify_publication_candidate(
             candidate,

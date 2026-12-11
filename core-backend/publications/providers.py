@@ -480,10 +480,23 @@ class OpenAlexClient:
         pages_fetched = 0
         had_failure = False
 
-        for filter_expr in filters:
+        # Hard cap of 4 total HTTP page requests per invocation across all filters.
+        total_budget = min(4, max(1, max_pages))
+        requests_made = 0
+
+        for idx_filter, filter_expr in enumerate(filters):
+            if requests_made >= total_budget:
+                break
+            remaining_filters = len(filters) - idx_filter
+            remaining_budget = total_budget - requests_made
+            filter_cap = (
+                remaining_budget
+                if remaining_filters == 1
+                else max(1, remaining_budget // remaining_filters)
+            )
             cursor: str | None = "*"
-            for _page in range(max(1, max_pages)):
-                if not cursor:
+            for _page in range(filter_cap):
+                if not cursor or requests_made >= total_budget:
                     break
                 params: dict[str, Any] = {
                     "filter": filter_expr,
@@ -493,6 +506,7 @@ class OpenAlexClient:
                 if mailto:
                     params["mailto"] = mailto
 
+                requests_made += 1
                 try:
                     with httpx.Client(timeout=self.timeout, headers=self._headers()) as client:
                         response = client.get(self.BASE_URL, params=params)

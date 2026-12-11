@@ -285,7 +285,9 @@ class AuthorMatchingPhase5Tests(TestCase):
                 {"name": "brijesh.login@ddu.ac.in", "author_position": 6},
                 {"name": "Retired Prof", "author_position": 7},
                 {"name": "External Researcher", "author_position": 8},
-            ]
+            ],
+            verified_orcids={"0000-0002-1825-0097"},
+            verified_openalex_ids={"A5023888391"},
         )
         self.assertEqual(matches[0]["outcome"], "CONFIDENT_MATCH")
         self.assertEqual(matches[0]["evidence_type"], "ORCID")
@@ -638,3 +640,232 @@ class FacultyWorksDiscoveryPreviewEndpointTests(TestCase):
         # Strictly read-only
         self.assertEqual(Publication.objects.count(), before_pubs)
         self.assertEqual(PublicationAuthor.objects.count(), before_authors)
+
+
+class Batch2RemediationRegressionTests(TestCase):
+    def setUp(self):
+        self.dept_ce = Department.objects.create(code="CE", name="Computer Engineering")
+        self.super_admin = User.objects.create_user(
+            email="super.rem@ddu.ac.in", password="Password123!", role=UserRole.SUPER_ADMIN
+        )
+        self.u1 = User.objects.create_user(
+            email="rem.f1@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.f1 = FacultyProfile.objects.create(
+            user=self.u1,
+            department=self.dept_ce,
+            full_name="Dr. Brijesh S. Bhatt",
+            designation="Professor",
+            orcid="0000-0002-1825-0097",
+            openalex_id="A5023888391",
+        )
+        self.u2 = User.objects.create_user(
+            email="rem.f2@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.f2 = FacultyProfile.objects.create(
+            user=self.u2,
+            department=self.dept_ce,
+            full_name="Dr. Bob Mehta",
+            designation="Associate Professor",
+        )
+        self.client = APIClient()
+
+    def test_no_duplicate_view_definitions_and_url_resolution(self):
+        import ast
+        from pathlib import Path
+        from django.urls import resolve
+        from publications.views import FacultyWorksDiscoveryPreviewView, PublicationMergeView
+
+        views_path = Path(__file__).resolve().parent / "views.py"
+        tree = ast.parse(views_path.read_text(encoding="utf-8"))
+        class_names = [node.name for node in tree.body if isinstance(node, ast.ClassDef)]
+        self.assertEqual(len(class_names), len(set(class_names)))
+        self.assertIs(resolve("/api/v1/discovery/faculty-works/").func.view_class, FacultyWorksDiscoveryPreviewView)
+        self.assertIs(resolve("/api/v1/publications/merge/").func.view_class, PublicationMergeView)
+
+    def test_unverified_stored_identifiers_cannot_independently_confirm(self):
+        matches = match_authors_to_faculty(
+            [
+                {"name": "B. Bhatt", "author_orcid": "0000-0002-1825-0097", "author_position": 1},
+                {"name": "B. S. Bhatt", "author_openalex_id": "A5023888391", "author_position": 2},
+                # Exact full name still confirms independently
+                {"name": "Brijesh S. Bhatt", "author_orcid": "0000-0002-1825-0097", "author_position": 3},
+            ]
+        )
+        self.assertEqual(matches[0]["outcome"], "AMBIGUOUS_MATCH")
+        self.assertEqual(matches[0]["evidence_type"], "UNVERIFIED_ORCID")
+        self.assertIsNone(matches[0]["matched_faculty_profile_id"])
+
+        self.assertEqual(matches[1]["outcome"], "AMBIGUOUS_MATCH")
+        self.assertEqual(matches[1]["evidence_type"], "UNVERIFIED_OPENALEX_ID")
+        self.assertIsNone(matches[1]["matched_faculty_profile_id"])
+
+        self.assertEqual(matches[2]["outcome"], "CONFIDENT_MATCH")
+        self.assertEqual(matches[2]["evidence_type"], "EXACT_NAME")
+
+    def test_multiset_surname_overlap_prevents_repeated_surname_inflation(self):
+        pub = Publication.objects.create(
+            title="Repeated Surname Test Paper",
+            publication_year=2024,
+            metadata_source=MetadataSource.MANUAL,
+        )
+        PublicationAuthor.objects.create(
+            publication=pub, faculty=self.f1, author_name="Alice Smith", author_position=1, approval_status=ApprovalStatus.APPROVED
+        )
+
+        # 3 candidate authors (two Smiths + Carol Jones) vs 1 existing author -> 1/3 = 33.3% < 50%
+        res_inflated = classify_publication_candidate(
+            {
+                "title": "Repeated Surname Test Paper",
+                "doi": None,
+                "publication_year": 2024,
+                "authors": [{"name": "Alice Smith"}, {"name": "Bob Smith"}, {"name": "Carol Jones"}],
+            }
+        )
+        self.assertEqual(res_inflated["classification"], "FUZZY_DUPLICATE_CANDIDATE")
+        self.assertFalse(res_inflated["safe_to_reuse"])
+
+        # Missing / empty authors -> not strong match
+        res_empty = classify_publication_candidate(
+            {
+                "title": "Repeated Surname Test Paper",
+                "doi": None,
+                "publication_year": 2024,
+                "authors": [],
+            }
+        )
+        self.assertEqual(res_empty["classification"], "FUZZY_DUPLICATE_CANDIDATE")
+
+    def test_openalex_total_request_budget_hard_capped_at_four(self):
+        request_count = 0
+
+        def fake_get(url, params=None):
+            nonlocal request_count
+            request_count += 1
+            resp = MagicMock(status_code=200)
+            resp.json.return_value = {
+                "results": [_oa_work(oa_id=f"https://openalex.org/W{request_count}", doi=f"10.1000/b.{request_count}")],
+                "meta": {"next_cursor": f"cursor-{request_count}"},
+            }
+            return resp
+
+        _, cm = _mock_httpx_client(fake_get)
+        with patch("publications.providers.httpx.Client", return_value=cm):
+            res = OpenAlexClient().fetch_author_works(
+                openalex_id="A5023888391",
+                orcid="0000-0002-1825-0097",
+                max_pages=100,
+            )
+        self.assertEqual(request_count, 4)
+        self.assertEqual(len(res["candidates"]), 4)
+
+    def test_discovery_verification_warnings_and_not_found_distinction(self):
+        self.client.force_authenticate(user=self.u1)
+
+        def fake_get_provider_errors(url, params=None):
+            if "api.openalex.org/authors/" in url:
+                raise httpx.TimeoutException("oa timeout")
+            if "pub.orcid.org" in url:
+                return MagicMock(status_code=500)
+            return MagicMock(status_code=404)
+
+        _, cm_err = _mock_httpx_client(fake_get_provider_errors)
+        with patch("faculty.identifiers.httpx.Client", return_value=cm_err):
+            res_both_fail = self.client.post("/api/v1/discovery/faculty-works/", {}, format="json")
+        self.assertEqual(res_both_fail.status_code, 200)
+        self.assertEqual(res_both_fail.data["status"], "UNVERIFIED_IDENTIFIERS")
+        self.assertEqual(len(res_both_fail.data["warnings"]), 2)
+        self.assertTrue(any("timed out" in w["message"].lower() for w in res_both_fail.data["warnings"]))
+        self.assertTrue(any("500" in w["message"] for w in res_both_fail.data["warnings"]))
+
+        # One fails (ORCID 500), one verifies (OpenAlex), discovery proceeds with warning retained
+        def fake_get_partial(url, params=None):
+            if "api.openalex.org/authors/" in url:
+                r = MagicMock(status_code=200)
+                r.json.return_value = {
+                    "id": "https://openalex.org/A5023888391",
+                    "display_name": "Brijesh S. Bhatt",
+                    "last_known_institutions": [{"display_name": "Dharmsinh Desai University"}],
+                }
+                return r
+            if "pub.orcid.org" in url:
+                return MagicMock(status_code=500)
+            r_works = MagicMock(status_code=200)
+            r_works.json.return_value = {"results": [], "meta": {"next_cursor": None}}
+            return r_works
+
+        _, cm_partial = _mock_httpx_client(fake_get_partial)
+        with patch("faculty.identifiers.httpx.Client", return_value=cm_partial):
+            with patch("publications.providers.httpx.Client", return_value=cm_partial):
+                res_partial = self.client.post("/api/v1/discovery/faculty-works/", {}, format="json")
+        self.assertEqual(res_partial.status_code, 200)
+        self.assertEqual(res_partial.data["verified_identifiers"]["openalex_id"], "A5023888391")
+        self.assertIsNone(res_partial.data["verified_identifiers"]["orcid"])
+        self.assertTrue(any("500" in w["message"] for w in res_partial.data["warnings"]))
+
+        # Genuine 404 NOT_FOUND without provider error
+        _, cm_404 = _mock_httpx_client(MagicMock(status_code=404))
+        with patch("faculty.identifiers.httpx.Client", return_value=cm_404):
+            res_404 = self.client.post("/api/v1/discovery/faculty-works/", {}, format="json")
+        self.assertEqual(res_404.status_code, 200)
+        self.assertTrue(any("NOT_FOUND" in w["message"] for w in res_404.data["warnings"]))
+
+    def test_merge_replaces_matching_external_slot_and_rejects_ambiguous_slots(self):
+        target = Publication.objects.create(
+            title="External Slot Target", publication_year=2024, metadata_source=MetadataSource.MANUAL
+        )
+        PublicationAuthor.objects.create(
+            publication=target, faculty=self.f1, author_name="Brijesh S. Bhatt", author_position=1, approval_status=ApprovalStatus.APPROVED
+        )
+        # Unlinked external slot on target for Bob Mehta at position 2, plus Carol Smith at position 3
+        PublicationAuthor.objects.create(
+            publication=target, faculty=None, author_name="Dr. Bob Mehta", author_position=2, approval_status=None
+        )
+        PublicationAuthor.objects.create(
+            publication=target, faculty=None, author_name="Carol Smith", author_position=3, approval_status=None
+        )
+
+        source = Publication.objects.create(
+            title="External Slot Source", publication_year=2024, metadata_source=MetadataSource.OPENALEX
+        )
+        PublicationAuthor.objects.create(
+            publication=source, faculty=self.f2, author_name="Bob Mehta", author_position=1, approval_status=ApprovalStatus.REJECTED, is_removed=True
+        )
+
+        res = merge_publications(
+            source_publication_id=source.id,
+            target_publication_id=target.id,
+            user=self.super_admin,
+        )
+        self.assertEqual(res["transferred_faculty_count"], 1)
+        bob_link = PublicationAuthor.objects.get(publication=target, faculty=self.f2)
+        self.assertEqual(bob_link.author_position, 2)
+        self.assertEqual(bob_link.approval_status, ApprovalStatus.REJECTED)
+        self.assertTrue(bob_link.is_removed)
+        # No duplicate external slot for Bob Mehta remains; Carol Smith remains intact
+        ext_names = list(
+            PublicationAuthor.objects.filter(publication=target, faculty__isnull=True).values_list("author_name", flat=True)
+        )
+        self.assertEqual(ext_names, ["Carol Smith"])
+
+        # Ambiguous multiple external slots with same normalized name -> aborts and rolls back
+        target_ambig = Publication.objects.create(
+            title="Ambig Target", publication_year=2024, metadata_source=MetadataSource.MANUAL
+        )
+        PublicationAuthor.objects.create(publication=target_ambig, faculty=None, author_name="Bob Mehta", author_position=1)
+        PublicationAuthor.objects.create(publication=target_ambig, faculty=None, author_name="Dr. Bob Mehta", author_position=2)
+        source_ambig = Publication.objects.create(
+            title="Ambig Source", publication_year=2024, metadata_source=MetadataSource.OPENALEX
+        )
+        PublicationAuthor.objects.create(
+            publication=source_ambig, faculty=self.f2, author_name="Bob Mehta", author_position=1, approval_status=ApprovalStatus.PENDING
+        )
+        self.client.force_authenticate(user=self.super_admin)
+        err_res = self.client.post(
+            "/api/v1/publications/merge/",
+            {"source_publication_id": str(source_ambig.id), "target_publication_id": str(target_ambig.id)},
+            format="json",
+        )
+        self.assertEqual(err_res.status_code, 400)
+        self.assertTrue(Publication.objects.filter(id=source_ambig.id).exists())
+        self.assertEqual(PublicationAuthor.objects.filter(publication=target_ambig).count(), 2)
