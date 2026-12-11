@@ -13,6 +13,62 @@ export default function DiscoveryImportTab({ onImported }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
+  // Phase 9 automatic OpenAlex + Crossref historical works discovery
+  const [autoData, setAutoData] = useState(null);
+  const [autoSelected, setAutoSelected] = useState({});
+  const [autoPositions, setAutoPositions] = useState({});
+  const [autoImportRes, setAutoImportRes] = useState(null);
+  const [autoLoading, setAutoLoading] = useState(false);
+  const [autoError, setAutoError] = useState("");
+
+  const handleAutoDiscover = async () => {
+    setAutoError("");
+    setAutoImportRes(null);
+    setAutoLoading(true);
+    try {
+      const res = await discoveryApi.facultyWorksPreview({});
+      setAutoData(res);
+      setAutoSelected({});
+      setAutoPositions({});
+    } catch (err) {
+      setAutoError(err.message || "Automatic works discovery failed.");
+    } finally {
+      setAutoLoading(false);
+    }
+  };
+
+  const handleAutoImportSelected = async () => {
+    if (!autoData?.candidates?.length) return;
+    const selectedIndices = Object.entries(autoSelected)
+      .filter(([, checked]) => checked)
+      .map(([idx]) => Number(idx));
+    if (selectedIndices.length === 0) {
+      setAutoError("Select at least one discovered publication to import.");
+      return;
+    }
+    setAutoError("");
+    setAutoLoading(true);
+    try {
+      const selectedCandidates = selectedIndices.map((i) => autoData.candidates[i].candidate);
+      const posMap = {};
+      selectedIndices.forEach((origIdx, newIdx) => {
+        if (autoPositions[origIdx]) {
+          posMap[String(newIdx)] = Number(autoPositions[origIdx]);
+        }
+      });
+      const res = await discoveryApi.facultyWorksImport({
+        candidates: selectedCandidates,
+        author_positions: posMap,
+      });
+      setAutoImportRes(res);
+      if (onImported) onImported();
+    } catch (err) {
+      setAutoError(err.message || "Failed to import selected works.");
+    } finally {
+      setAutoLoading(false);
+    }
+  };
+
   const currentSignature = JSON.stringify({ format, rawInput });
   const isPreviewCurrent = Boolean(previewData) && previewedSignature === currentSignature;
 
@@ -114,6 +170,120 @@ export default function DiscoveryImportTab({ onImported }) {
   return (
     <div className="space-y-6">
       <AlertBanner message={error} onDismiss={() => setError("")} />
+
+      <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              Automatic Historical Works Discovery (OpenAlex & Crossref)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Discover publications using your verified OpenAlex ID or ORCID, review matches, and select works to import.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={autoLoading}
+            onClick={handleAutoDiscover}
+            className="rounded-lg bg-indigo-600 text-white px-4 py-2 text-xs font-medium hover:bg-indigo-700 disabled:opacity-50"
+          >
+            {autoLoading ? "Discovering..." : autoData ? "Retry Discovery" : "Discover My Works"}
+          </button>
+        </div>
+
+        <AlertBanner message={autoError} onDismiss={() => setAutoError("")} />
+
+        {autoData && (
+          <div className="space-y-3 text-xs">
+            {autoData.message && (
+              <div className="p-3 rounded-lg border border-amber-200 bg-amber-50 text-amber-800">
+                {autoData.message}
+              </div>
+            )}
+            {(autoData.warnings || []).map((w, i) => (
+              <div key={i} className="p-2.5 rounded border border-amber-200 bg-amber-50 text-amber-800">
+                <strong>{w.provider}:</strong> {w.message}
+              </div>
+            ))}
+            {(autoData.candidates || []).length > 0 && (
+              <>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-600">
+                    Found <strong>{autoData.candidates.length}</strong> candidate(s). Select the works you authored:
+                  </span>
+                  <button
+                    type="button"
+                    disabled={autoLoading}
+                    onClick={handleAutoImportSelected}
+                    className="rounded-lg bg-emerald-600 text-white px-3 py-1.5 font-medium hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    Import Selected
+                  </button>
+                </div>
+                <div className="space-y-2">
+                  {autoData.candidates.map((item, idx) => {
+                    const c = item.candidate;
+                    const dedup = item.deduplication;
+                    return (
+                      <div key={idx} className="rounded-lg border border-slate-200 p-3 space-y-1.5">
+                        <label className="flex items-start gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(autoSelected[idx])}
+                            onChange={(e) =>
+                              setAutoSelected((s) => ({ ...s, [idx]: e.target.checked }))
+                            }
+                          />
+                          <div className="flex-1">
+                            <div className="font-semibold text-slate-900">
+                              {c.title} ({c.publication_year || "Year missing"})
+                            </div>
+                            <div className="text-slate-600">
+                              {c.venue_name || "No venue"}
+                              {c.doi ? ` • DOI: ${c.doi}` : ""}
+                            </div>
+                            <div className="text-slate-500">
+                              Classification: <strong>{dedup?.classification}</strong>
+                              {item.requires_confirmation ? " (Review required)" : ""}
+                            </div>
+                          </div>
+                        </label>
+                        {Array.isArray(c.authors) && c.authors.length > 0 && (
+                          <div className="pl-6 flex flex-wrap items-center gap-2">
+                            <span className="text-slate-500">Your position:</span>
+                            <select
+                              value={autoPositions[idx] || ""}
+                              onChange={(e) =>
+                                setAutoPositions((p) => ({ ...p, [idx]: e.target.value }))
+                              }
+                              className="rounded border border-slate-300 px-2 py-1 bg-white"
+                            >
+                              <option value="">-- Auto / Unspecified --</option>
+                              {c.authors.map((a) => (
+                                <option key={a.author_position} value={a.author_position}>
+                                  #{a.author_position}: {a.author_name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+            {autoImportRes && (
+              <div className="p-3 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800">
+                Imported: Created {autoImportRes.summary?.created_publications ?? 0}, Reused{" "}
+                {autoImportRes.summary?.reused_publications ?? 0}, Associations Created{" "}
+                {autoImportRes.summary?.created_associations ?? 0}, Preserved{" "}
+                {autoImportRes.summary?.preserved_existing_associations ?? 0}.
+              </div>
+            )}
+          </div>
+        )}
+      </section>
 
       <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">

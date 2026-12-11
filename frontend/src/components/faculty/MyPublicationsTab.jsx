@@ -32,6 +32,7 @@ function StatusBadge({ status, isRemoved }) {
 
 export default function MyPublicationsTab() {
   const [data, setData] = useState({ count: 0, results: [], next: null, previous: null });
+  const [statusFilter, setStatusFilter] = useState("");
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -45,14 +46,16 @@ export default function MyPublicationsTab() {
     setLoading(true);
     setError("");
     try {
-      const res = await facultyApi.getMyPublications({ page });
+      const params = { page };
+      if (statusFilter) params.status = statusFilter;
+      const res = await facultyApi.getMyPublications(params);
       setData(res);
     } catch (err) {
       setError(err.message || "Failed to load your publication associations.");
     } finally {
       setLoading(false);
     }
-  }, [page]);
+  }, [page, statusFilter]);
 
   useEffect(() => {
     loadAssociations();
@@ -128,13 +131,45 @@ export default function MyPublicationsTab() {
       <AlertBanner message={error} onDismiss={() => setError("")} />
       <AlertBanner type="success" message={success} onDismiss={() => setSuccess("")} />
 
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-white rounded-xl border border-slate-200 px-4 py-3">
+        <div className="text-xs font-semibold text-slate-700">
+          Filter Associations:
+        </div>
+        <div className="flex flex-wrap gap-2 text-xs">
+          {[
+            { value: "", label: "All" },
+            { value: "PENDING", label: "Pending Co-author Requests" },
+            { value: "APPROVED", label: "Approved" },
+            { value: "REJECTED", label: "Rejected" },
+          ].map((opt) => (
+            <button
+              key={opt.value || "ALL"}
+              type="button"
+              onClick={() => {
+                setStatusFilter(opt.value);
+                setPage(1);
+              }}
+              className={`px-3 py-1.5 rounded-md font-medium border ${
+                statusFilter === opt.value
+                  ? "bg-indigo-600 text-white border-indigo-600"
+                  : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
       {loading ? (
         <div className="py-10 text-center text-sm text-slate-500">
           Loading your publications...
         </div>
       ) : data.results.length === 0 ? (
         <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
-          You have no publication associations yet. Use Manual Submit or Discovery Import to add publications.
+          {statusFilter === "PENDING"
+            ? "No pending co-author requests right now."
+            : "You have no publication associations yet. Use Manual Submit or Discovery Import to add publications."}
         </div>
       ) : (
         <div className="space-y-3">
@@ -175,6 +210,14 @@ export default function MyPublicationsTab() {
                       {pub.venue_name ? ` • ${pub.venue_name}` : ""}
                       {pub.doi ? ` • DOI: ${pub.doi}` : ""}
                     </div>
+                    {Array.isArray(pub.authors) && pub.authors.length > 0 && (
+                      <div className="text-xs text-slate-600">
+                        Authors:{" "}
+                        {pub.authors
+                          .map((a) => `${a.author_position}. ${a.author_name}`)
+                          .join(", ")}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap gap-2 shrink-0">

@@ -409,6 +409,56 @@ class FacultyWorksDiscoverySerializer(serializers.Serializer):
     enrich_incomplete = serializers.BooleanField(required=False, default=True)
 
 
+class FacultyWorksDiscoveryImportSerializer(serializers.Serializer):
+    """Input serializer for importing confirmed Phase 4/9 discovered works via Phase 7."""
+
+    candidates = serializers.ListField(
+        child=serializers.DictField(),
+        allow_empty=False,
+    )
+    confirmed_matches = serializers.DictField(
+        child=serializers.UUIDField(),
+        required=False,
+        default=dict,
+    )
+    author_positions = serializers.DictField(
+        child=serializers.IntegerField(min_value=1),
+        required=False,
+        default=dict,
+    )
+
+    def _normalize_index_map(self, mapping: dict, field_name: str) -> dict:
+        normalized = {}
+        total = len(self.initial_data.get("candidates") or []) if isinstance(self.initial_data, dict) else 0
+        for raw_key, val in mapping.items():
+            key_str = str(raw_key).strip()
+            if not key_str.isdigit():
+                raise serializers.ValidationError(
+                    {field_name: f"Keys must be non-negative integer indices (got '{raw_key}')."}
+                )
+            idx_int = int(key_str)
+            if idx_int < 0 or idx_int >= total:
+                raise serializers.ValidationError(
+                    {field_name: f"Index '{idx_int}' is out of range for candidates."}
+                )
+            canonical_key = str(idx_int)
+            if canonical_key in normalized:
+                raise serializers.ValidationError(
+                    {field_name: f"Duplicate index '{canonical_key}' in {field_name}."}
+                )
+            normalized[canonical_key] = val
+        return normalized
+
+    def validate_confirmed_matches(self, value):
+        return {
+            k: str(v)
+            for k, v in self._normalize_index_map(value, "confirmed_matches").items()
+        }
+
+    def validate_author_positions(self, value):
+        return self._normalize_index_map(value, "author_positions")
+
+
 class PublicationMergeSerializer(serializers.Serializer):
     """Input serializer for confirmed duplicate publication merging."""
 

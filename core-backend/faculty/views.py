@@ -55,10 +55,51 @@ class AdminFacultyViewSet(viewsets.ModelViewSet):
         return AdminFacultyReadSerializer
 
     def create(self, request, *args, **kwargs):
+        from publications.discovery import preview_faculty_works_discovery
+
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        profile = serializer.save()
-        return Response(AdminFacultyReadSerializer(profile).data, status=status.HTTP_201_CREATED)
+        discovery_holder: dict = {
+            "discovery": {
+                "status": "PENDING_COMMIT",
+                "message": "Discovery initiation scheduled after account commit.",
+                "summary": None,
+                "warnings": [],
+            }
+        }
+        with transaction.atomic():
+            profile = serializer.save()
+
+            def _initiate_post_commit_discovery():
+                try:
+                    preview = preview_faculty_works_discovery(
+                        profile,
+                        enrich_incomplete=False,
+                    )
+                    discovery_holder["discovery"] = {
+                        "status": preview.get("status"),
+                        "message": preview.get("message"),
+                        "summary": preview.get("summary"),
+                        "warnings": preview.get("warnings") or [],
+                    }
+                except Exception:
+                    discovery_holder["discovery"] = {
+                        "status": "FAILED",
+                        "message": "Discovery initiation failed after account creation; retry later.",
+                        "summary": None,
+                        "warnings": [
+                            {
+                                "provider": "OPENALEX",
+                                "message": "Unexpected error during discovery initiation.",
+                            }
+                        ],
+                    }
+
+            transaction.on_commit(_initiate_post_commit_discovery)
+
+        data = AdminFacultyReadSerializer(profile).data
+        data["discovery_initiation"] = discovery_holder["discovery"]
+        return Response(data, status=status.HTTP_201_CREATED)
 
     def partial_update(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -98,6 +139,15 @@ class AdminFacultyViewSet(viewsets.ModelViewSet):
             provider=serializer.validated_data["provider"],
             identifier=serializer.validated_data["identifier"],
         )
+        return Response(result, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="discover-works")
+    def discover_works(self, request, pk=None):
+        """Initiate or retry read-only publication discovery for an authorized faculty profile."""
+        from publications.discovery import preview_faculty_works_discovery
+
+        profile = self.get_object()
+        result = preview_faculty_works_discovery(profile)
         return Response(result, status=status.HTTP_200_OK)
 
 
@@ -142,6 +192,15 @@ class FacultyIdentifierVerifyView(APIView):
             provider=serializer.validated_data["provider"],
             identifier=serializer.validated_data["identifier"],
         )
+        return Response(result, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="discover-works")
+    def discover_works(self, request, pk=None):
+        """Initiate or retry read-only publication discovery for an authorized faculty profile."""
+        from publications.discovery import preview_faculty_works_discovery
+
+        profile = self.get_object()
+        result = preview_faculty_works_discovery(profile)
         return Response(result, status=status.HTTP_200_OK)
 
 
@@ -214,4 +273,5 @@ class FacultyOwnPublicationsListView(generics.ListAPIView):
             profile = FacultyProfile.objects.select_related("department").get(user=self.request.user)
         except FacultyProfile.DoesNotExist as exc:
             raise NotFound("Faculty profile not found for this user.") from exc
-        return get_faculty_associations_queryset(profile)
+        status_param = self.request.query_params.get("status")
+        return get_faculty_associations_queryset(profile, status=status_param)

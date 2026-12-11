@@ -5,6 +5,7 @@ from django.urls import path
 from .views import (
     DiscoveryImportView,
     DiscoveryPreviewView,
+    FacultyWorksDiscoveryImportView,
     FacultyWorksDiscoveryPreviewView,
 )
 
@@ -17,5 +18,10 @@ urlpatterns = [
         "faculty-works/",
         FacultyWorksDiscoveryPreviewView.as_view(),
         name="discovery-faculty-works",
+    ),
+    path(
+        "faculty-works/import/",
+        FacultyWorksDiscoveryImportView.as_view(),
+        name="discovery-faculty-works-import",
     ),
 ]

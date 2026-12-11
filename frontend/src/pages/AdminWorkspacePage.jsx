@@ -160,7 +160,7 @@ export default function AdminWorkspacePage() {
       if (isSuperAdmin) {
         payload.department_id = onboardForm.department_id;
       }
-      await adminFacultyApi.onboard(payload);
+      const onboarded = await adminFacultyApi.onboard(payload);
       setOnboardForm({
         email: "",
         password: "",
@@ -172,7 +172,21 @@ export default function AdminWorkspacePage() {
         orcid: "",
         openalex_id: "",
       });
-      setSuccess("Faculty account and profile onboarded.");
+      const disc = onboarded?.discovery_initiation;
+      let discNote = "";
+      if (disc) {
+        if (disc.status === "SUCCESS" || disc.status === "EMPTY") {
+          const total = disc.summary?.total ?? 0;
+          discNote = ` Discovery check completed (${total} candidate${total === 1 ? "" : "s"} found for review).`;
+        } else if (disc.status === "IDENTIFIER_REQUIRED" || disc.status === "UNVERIFIED_IDENTIFIERS") {
+          discNote = ` Discovery requires verified identifiers (${disc.message || disc.status}).`;
+        } else if (disc.status === "FAILED" || disc.status === "PARTIAL") {
+          discNote = ` Discovery initiation reported a warning (${disc.status}); account remains active and discovery can be retried.`;
+        } else if (disc.status === "PENDING_COMMIT") {
+          discNote = " Discovery initiation was scheduled post-commit.";
+        }
+      }
+      setSuccess(`Faculty account and profile onboarded.${discNote}`);
       await loadData();
     } catch (err) {
       setError(err.message || "Failed to onboard faculty.");

@@ -980,6 +980,8 @@ def _reuse_publication_preserving_state(
     reused_action: str,
 ) -> dict[str, Any]:
     """Reuse an existing canonical publication without altering metadata or existing state."""
+    from .ingestion import _link_or_preserve_faculty_on_reused_pub
+
     existing_assoc = (
         PublicationAuthor.objects.select_for_update()
         .filter(publication=pub, faculty=faculty_profile)
@@ -1003,49 +1005,35 @@ def _reuse_publication_preserving_state(
             "errors": [],
         }
 
-    pos_row = (
-        PublicationAuthor.objects.select_for_update()
-        .filter(publication=pub, author_position=confirmed_pos)
-        .first()
-    )
-    if pos_row is None:
-        raise ValidationError(
-            {
-                "author_positions": (
-                    f"Selected author_position {confirmed_pos} does not exist on publication {pub.id}."
-                )
-            }
+    try:
+        linked, created = _link_or_preserve_faculty_on_reused_pub(
+            publication=pub,
+            faculty_profile=faculty_profile,
+            author_position=confirmed_pos,
+            new_approval_status=ApprovalStatus.PENDING,
         )
-    if pos_row.faculty_id == faculty_profile.id:
+    except ValidationError as exc:
+        detail = exc.detail
+        if isinstance(detail, dict) and "author_position" in detail:
+            raise ValidationError({"author_positions": detail["author_position"]}) from exc
+        raise
+
+    if not created:
         return {
             "action": "PRESERVED_EXISTING_ASSOCIATION",
             "publication_id": str(pub.id),
-            "association_id": str(pos_row.id),
-            "approval_status": pos_row.approval_status,
-            "is_removed": pos_row.is_removed,
+            "association_id": str(linked.id),
+            "approval_status": linked.approval_status,
+            "is_removed": linked.is_removed,
             "errors": [],
         }
-    if pos_row.faculty_id is not None:
-        raise ValidationError(
-            {
-                "author_positions": (
-                    f"Author position {confirmed_pos} on publication {pub.id} is already linked to another faculty member."
-                )
-            }
-        )
 
-    pos_row.faculty = faculty_profile
-    pos_row.approval_status = ApprovalStatus.PENDING
-    pos_row.is_removed = False
-    pos_row.save(
-        update_fields=["faculty", "approval_status", "is_removed", "updated_at"]
-    )
     return {
         "action": reused_action,
         "publication_id": str(pub.id),
-        "association_id": str(pos_row.id),
-        "approval_status": pos_row.approval_status,
-        "is_removed": pos_row.is_removed,
+        "association_id": str(linked.id),
+        "approval_status": linked.approval_status,
+        "is_removed": linked.is_removed,
         "created_pending_count": 1,
         "errors": [],
     }
@@ -1448,3 +1436,66 @@ def import_discovered_records(
         )
 
     return {**counts, "items": results}
+
+
+def import_faculty_works_candidates(
+    *,
+    candidates: list[dict[str, Any]],
+    faculty_profile: FacultyProfile,
+    user,
+    confirmed_matches: dict[str, str] | None = None,
+    author_positions: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Import selected Phase 4/9 discovered publication candidates via Phase 7 unified ingestion."""
+    from .ingestion import ingest_publication_candidate
+
+    confirmed_matches = confirmed_matches or {}
+    author_positions = author_positions or {}
+
+    results: list[dict[str, Any]] = []
+    counts = {
+        "created_publications": 0,
+        "reused_publications": 0,
+        "created_associations": 0,
+        "preserved_existing_associations": 0,
+        "confirmation_required": 0,
+        "errors": 0,
+    }
+
+    for idx, cand in enumerate(candidates):
+        idx_key = str(idx)
+        confirmed_pub_id = confirmed_matches.get(idx_key)
+        actor_pos = author_positions.get(idx_key)
+        try:
+            outcome = ingest_publication_candidate(
+                candidate=cand,
+                actor_faculty=faculty_profile,
+                actor_user=user,
+                ingestion_mode="DISCOVERY_IMPORT",
+                confirmed_publication_id=confirmed_pub_id,
+                actor_author_position=actor_pos,
+                fill_missing_metadata_on_reuse=True,
+            )
+            action = outcome["action"]
+            if action == "CREATED":
+                counts["created_publications"] += 1
+            elif action == "REUSED":
+                counts["reused_publications"] += 1
+            elif action == "CONFIRMATION_REQUIRED":
+                counts["confirmation_required"] += 1
+            counts["created_associations"] += len(outcome.get("created_associations") or [])
+            counts["preserved_existing_associations"] += len(
+                outcome.get("preserved_associations") or []
+            )
+            results.append({"index": idx, **outcome})
+        except ValidationError as exc:
+            counts["errors"] += 1
+            results.append(
+                {
+                    "index": idx,
+                    "action": "ERROR",
+                    "errors": _format_validation_error(exc),
+                }
+            )
+
+    return {"summary": counts, "results": results}

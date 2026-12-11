@@ -242,6 +242,10 @@ export const discoveryApi = {
     apiRequest("/discovery/preview/", { method: "POST", body: payload, auth: true }),
   importRecords: (payload) =>
     apiRequest("/discovery/import/", { method: "POST", body: payload, auth: true }),
+  facultyWorksPreview: (payload = {}) =>
+    apiRequest("/discovery/faculty-works/", { method: "POST", body: payload, auth: true }),
+  facultyWorksImport: (payload) =>
+    apiRequest("/discovery/faculty-works/import/", { method: "POST", body: payload, auth: true }),
 };
 
 export const adminFacultyApi = {
@@ -257,4 +261,6 @@ export const adminFacultyApi = {
     apiRequest(`/admin/faculty/${id}/reactivate/`, { method: "POST", auth: true }),
   verifyIdentifier: (id, payload) =>
     apiRequest(`/admin/faculty/${id}/verify-identifier/`, { method: "POST", body: payload, auth: true }),
+  discoverWorks: (id) =>
+    apiRequest(`/admin/faculty/${id}/discover-works/`, { method: "POST", auth: true }),
 };

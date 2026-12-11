@@ -14,6 +14,7 @@ from faculty.models import FacultyProfile
 from .deduplication import merge_publications
 from .discovery import (
     import_discovered_records,
+    import_faculty_works_candidates,
     parse_bibtex_entries,
     parse_structured_records,
     preview_discovery_records,
@@ -26,6 +27,7 @@ from .serializers import (
     DiscoveryPreviewSerializer,
     EnrichmentSearchSerializer,
     FacultyAssociationSerializer,
+    FacultyWorksDiscoveryImportSerializer,
     FacultyWorksDiscoverySerializer,
     ManualSubmitCreateSerializer,
     ManualSubmitReuseSerializer,
@@ -261,6 +263,29 @@ class FacultyWorksDiscoveryPreviewView(APIView):
         result = preview_faculty_works_discovery(
             faculty_profile,
             enrich_incomplete=serializer.validated_data["enrich_incomplete"],
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+
+class FacultyWorksDiscoveryImportView(APIView):
+    """Import selected Phase 4/9 discovered works through Phase 7 unified ingestion."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request):
+        try:
+            faculty_profile = request.user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+        serializer = FacultyWorksDiscoveryImportSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result = import_faculty_works_candidates(
+            candidates=serializer.validated_data["candidates"],
+            faculty_profile=faculty_profile,
+            user=request.user,
+            confirmed_matches=serializer.validated_data.get("confirmed_matches"),
+            author_positions=serializer.validated_data.get("author_positions"),
         )
         return Response(result, status=status.HTTP_200_OK)
 

@@ -149,13 +149,26 @@ def get_visible_faculty_publications_queryset(faculty_profile):
     )
 
 
-def get_faculty_associations_queryset(faculty_profile):
-    """Return all PublicationAuthor associations (PENDING/APPROVED/REJECTED) for a faculty member."""
-    from .models import PublicationAuthor
+def get_faculty_associations_queryset(faculty_profile, *, status: str | None = None):
+    """Return PublicationAuthor associations for a faculty member, optionally filtered by status."""
+    from .models import ApprovalStatus, PublicationAuthor
+
+    qs = PublicationAuthor.objects.filter(faculty=faculty_profile)
+    if status is not None:
+        cleaned_status = status.strip().upper()
+        if cleaned_status:
+            if cleaned_status not in ApprovalStatus.values:
+                raise ValidationError(
+                    {
+                        "status": (
+                            f"Invalid status. Allowed values: {', '.join(ApprovalStatus.values)}."
+                        )
+                    }
+                )
+            qs = qs.filter(approval_status=cleaned_status)
 
     return (
-        PublicationAuthor.objects.filter(faculty=faculty_profile)
-        .select_related("publication")
+        qs.select_related("publication")
         .prefetch_related(
             Prefetch("publication__authors", queryset=PublicationAuthor.objects.order_by("author_position"))
         )
@@ -270,28 +283,15 @@ def reuse_existing_publication_for_faculty(
                 .first()
             )
             if pos_row is not None:
-                if pos_row.faculty_id is None:
-                    pos_row.faculty = faculty_profile
-                    pos_row.approval_status = ApprovalStatus.APPROVED
-                    pos_row.is_removed = False
-                    pos_row.save(
-                        update_fields=[
-                            "faculty",
-                            "approval_status",
-                            "is_removed",
-                            "updated_at",
-                        ]
-                    )
-                    return pos_row
-                if pos_row.faculty_id == faculty_profile.id:
-                    return pos_row
-                raise ValidationError(
-                    {
-                        "author_position": (
-                            "This author position is already linked to another faculty member."
-                        )
-                    }
+                from .ingestion import _link_or_preserve_faculty_on_reused_pub
+
+                linked, _ = _link_or_preserve_faculty_on_reused_pub(
+                    publication=publication,
+                    faculty_profile=faculty_profile,
+                    author_position=author_position,
+                    new_approval_status=ApprovalStatus.APPROVED,
                 )
+                return linked
 
             max_pos = (
                 PublicationAuthor.objects.select_for_update()
@@ -346,10 +346,11 @@ def reuse_existing_publication_for_faculty(
 
 
 def create_manual_publication(*, faculty_profile, user, validated_data: dict):
-    """Workflow B: Create a new canonical publication and ordered author associations."""
+    """Workflow B: Create a new canonical publication via Phase 7 unified ingestion."""
     from faculty.models import FacultyProfile
 
-    from .models import ApprovalStatus, Publication, PublicationAuthor
+    from .ingestion import ingest_publication_candidate
+    from .models import Publication
 
     data = dict(validated_data)
     authors_data = data.pop("authors")
@@ -387,63 +388,44 @@ def create_manual_publication(*, faculty_profile, user, validated_data: dict):
         for entry in authors_data
         if entry.get("faculty_profile_id") is not None
     }
-    faculty_map = {
-        fp.id: fp
-        for fp in FacultyProfile.objects.filter(id__in=referenced_faculty_ids)
+    if referenced_faculty_ids:
+        found_count = FacultyProfile.objects.filter(id__in=referenced_faculty_ids).count()
+        if found_count != len(referenced_faculty_ids):
+            raise ValidationError(
+                {"authors": "One or more referenced faculty_profile_id values do not exist."}
+            )
+
+    candidate = {
+        **data,
+        "authors": authors_data,
     }
-    if len(faculty_map) != len(referenced_faculty_ids):
+    result = ingest_publication_candidate(
+        candidate=candidate,
+        actor_faculty=faculty_profile,
+        actor_user=user,
+        ingestion_mode="MANUAL_CREATE",
+    )
+    if result["action"] == "CONFIRMATION_REQUIRED":
+        candidates = result.get("candidates") or []
+        detail = {
+            "title": (
+                "A potential duplicate publication already exists in the repository; "
+                "review and reuse the existing publication if it is the same work."
+            ),
+        }
+        if candidates:
+            detail["existing_publication_id"] = candidates[0]["id"]
+        raise ValidationError(detail)
+
+    if result["action"] == "REUSED" and result.get("publication_id"):
         raise ValidationError(
-            {"authors": "One or more referenced faculty_profile_id values do not exist."}
+            {
+                "doi": "A canonical publication with this DOI already exists.",
+                "existing_publication_id": result["publication_id"],
+            }
         )
 
-    try:
-        with transaction.atomic():
-            publication = Publication.objects.create(
-                **data,
-                last_updated_by=user,
-            )
-            for entry in authors_data:
-                fac_id = entry.get("faculty_profile_id")
-                if fac_id is None:
-                    fac_obj = None
-                    status = None
-                elif fac_id == faculty_profile.id:
-                    fac_obj = faculty_profile
-                    status = ApprovalStatus.APPROVED
-                else:
-                    fac_obj = faculty_map[fac_id]
-                    status = ApprovalStatus.PENDING
-
-                PublicationAuthor.objects.create(
-                    publication=publication,
-                    faculty=fac_obj,
-                    author_name=entry["author_name"],
-                    author_position=entry["author_position"],
-                    approval_status=status,
-                    is_removed=False,
-                )
-            return publication
-    except IntegrityError as exc:
-        constraint = _get_constraint_name(exc)
-        if constraint == "uq_publication_normalized_doi":
-            existing = (
-                Publication.objects.filter(normalized_doi=doi_val).first()
-                if doi_val
-                else None
-            )
-            detail = {"doi": "A canonical publication with this DOI already exists."}
-            if existing is not None:
-                detail["existing_publication_id"] = str(existing.id)
-            raise ValidationError(detail) from exc
-        if constraint == "uq_pub_author_faculty":
-            raise ValidationError(
-                {"authors": "Duplicate faculty member in author list."}
-            ) from exc
-        if constraint == "uq_pub_author_position":
-            raise ValidationError(
-                {"authors": "Duplicate author_position in author list."}
-            ) from exc
-        raise
+    return Publication.objects.get(pk=result["publication_id"])
 
 
 __all__ = [
