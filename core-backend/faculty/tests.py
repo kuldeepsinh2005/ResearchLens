@@ -127,6 +127,7 @@ class FacultyAdminAPITests(TestCase):
                     "/api/v1/admin/faculty/",
                     {
                         "email": "rollback.test@ddu.ac.in",
+                        "password": "TempPassword123!",
                         "department_id": str(self.dept_ce.id),
                         "full_name": "Dr. Rollback",
                         "designation": "Professor",
@@ -143,6 +144,7 @@ class FacultyAdminAPITests(TestCase):
             "/api/v1/admin/faculty/",
             {
                 "email": "move.target@ddu.ac.in",
+                "password": "TempPassword123!",
                 "department_id": str(self.dept_ce.id),
                 "full_name": "Dr. Move Target",
                 "designation": "Assistant Professor",
@@ -266,6 +268,7 @@ class FacultyAdminAPITests(TestCase):
                 "/api/v1/admin/faculty/",
                 {
                     "email": "race@ddu.ac.in",
+                    "password": "TempPassword123!",
                     "department_id": str(self.dept_ce.id),
                     "full_name": "Dr. Race",
                     "designation": "Professor",
@@ -285,6 +288,7 @@ class FacultyAdminAPITests(TestCase):
                     "/api/v1/admin/faculty/",
                     {
                         "email": "other@ddu.ac.in",
+                        "password": "TempPassword123!",
                         "department_id": str(self.dept_ce.id),
                         "full_name": "Dr. Other",
                         "designation": "Professor",
@@ -1161,4 +1165,89 @@ class ResearcherIdentityAndVerificationTests(TestCase):
                 format="json",
             )
         self.assertEqual(res_super.status_code, 200)
+
+
+class Fix3OnboardingPasswordRegressionTests(TestCase):
+    """Regression tests for Fix 3: required usable password on faculty onboarding."""
+
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.admin = User.objects.create_user(
+            email="admin.ce@ddu.ac.in",
+            password="AdminPassword123!",
+            role=UserRole.DEPT_ADMIN,
+            department=self.dept,
+        )
+        self.client = APIClient()
+
+    def test_invalid_onboarding_passwords_rejected_with_zero_writes(self):
+        self.client.force_authenticate(user=self.admin)
+        base_payload = {
+            "email": "new.fac@ddu.ac.in",
+            "full_name": "Dr. New Faculty",
+            "designation": "Assistant Professor",
+            "department_id": str(self.dept.id),
+        }
+
+        invalid_cases = [
+            ("missing", {}),
+            ("empty", {"password": ""}),
+            ("whitespace_only", {"password": "        "}),
+            ("too_short", {"password": "Short1!"}),
+            ("short_with_spaces", {"password": "  abc12  "}),
+        ]
+
+        initial_users = User.objects.count()
+        initial_profiles = FacultyProfile.objects.count()
+
+        for label, extra in invalid_cases:
+            payload = {**base_payload, **extra}
+            res = self.client.post("/api/v1/admin/faculty/", payload, format="json")
+            self.assertEqual(res.status_code, 400, msg=label)
+            self.assertIn("password", res.data, msg=label)
+            self.assertEqual(User.objects.count(), initial_users, msg=label)
+            self.assertEqual(FacultyProfile.objects.count(), initial_profiles, msg=label)
+
+    def test_valid_onboarding_password_is_hashed_omitted_and_can_login(self):
+        self.client.force_authenticate(user=self.admin)
+        raw_password = "UsablePassword123!"
+        res = self.client.post(
+            "/api/v1/admin/faculty/",
+            {
+                "email": "usable.fac@ddu.ac.in",
+                "password": raw_password,
+                "full_name": "Dr. Usable Faculty",
+                "designation": "Assistant Professor",
+                "department_id": str(self.dept.id),
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201)
+        self.assertNotIn("password", res.data)
+
+        created_user = User.objects.get(email="usable.fac@ddu.ac.in")
+        self.assertNotEqual(created_user.password, raw_password)
+        self.assertTrue(created_user.check_password(raw_password))
+        self.assertTrue(created_user.has_usable_password())
+
+        # Newly onboarded faculty can log in immediately via JWT endpoint
+        anon_client = APIClient()
+        login_res = anon_client.post(
+            "/api/v1/auth/login/",
+            {"email": "usable.fac@ddu.ac.in", "password": raw_password},
+            format="json",
+        )
+        self.assertEqual(login_res.status_code, 200)
+        self.assertIn("access", login_res.data)
+
+        # Admin profile update does not reset or alter the faculty user's password
+        profile = created_user.faculty_profile
+        patch_res = self.client.patch(
+            f"/api/v1/admin/faculty/{profile.id}/",
+            {"designation": "Associate Professor"},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        created_user.refresh_from_db()
+        self.assertTrue(created_user.check_password(raw_password))
 

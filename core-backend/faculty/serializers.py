@@ -58,7 +58,13 @@ class AdminFacultyOnboardSerializer(serializers.Serializer):
     """Atomic onboarding serializer creating User(FACULTY) and FacultyProfile."""
 
     email = serializers.EmailField(max_length=254)
-    password = serializers.CharField(write_only=True, required=False, allow_blank=True, min_length=8)
+    password = serializers.CharField(
+        write_only=True,
+        required=True,
+        allow_blank=False,
+        trim_whitespace=False,
+        min_length=8,
+    )
     department_id = serializers.UUIDField(required=False, allow_null=True)
     full_name = serializers.CharField(max_length=200)
     designation = serializers.CharField(max_length=120)
@@ -70,6 +76,13 @@ class AdminFacultyOnboardSerializer(serializers.Serializer):
     scholar_id = serializers.CharField(max_length=100, required=False, allow_null=True, allow_blank=True)
     orcid = serializers.CharField(max_length=100, required=False, allow_null=True, allow_blank=True)
     openalex_id = serializers.CharField(max_length=100, required=False, allow_null=True, allow_blank=True)
+
+    def validate_password(self, value: str) -> str:
+        if not value or not value.strip() or len(value.strip()) < 8:
+            raise serializers.ValidationError(
+                "Password must contain at least 8 non-whitespace characters."
+            )
+        return value
 
     def validate_orcid(self, value):
         return normalize_orcid(value)
@@ -114,7 +127,7 @@ class AdminFacultyOnboardSerializer(serializers.Serializer):
         department = validated_data.pop("resolved_department")
         validated_data.pop("department_id", None)
         email = validated_data.pop("email")
-        password = validated_data.pop("password", None) or None
+        password = validated_data.pop("password")
 
         try:
             with transaction.atomic():
@@ -181,6 +194,13 @@ class AdminFacultyUpdateSerializer(serializers.ModelSerializer):
         if not cleaned:
             raise serializers.ValidationError("Full name cannot be blank.")
         return cleaned
+
+    def validate_password(self, value: str) -> str:
+        if not value or not value.strip() or len(value.strip()) < 8:
+            raise serializers.ValidationError(
+                "Password must contain at least 8 non-whitespace characters."
+            )
+        return value
 
     def validate_orcid(self, value):
         return normalize_orcid(value)
@@ -297,6 +317,13 @@ class FacultySelfServiceUpdateSerializer(serializers.ModelSerializer):
             "scholar_profile_url",
             "openalex_id",
         )
+
+    def validate_password(self, value: str) -> str:
+        if not value or not value.strip() or len(value.strip()) < 8:
+            raise serializers.ValidationError(
+                "Password must contain at least 8 non-whitespace characters."
+            )
+        return value
 
     def validate_orcid(self, value):
         return normalize_orcid(value)

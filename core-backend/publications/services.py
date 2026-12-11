@@ -34,13 +34,30 @@ def normalize_title(title: str | None) -> str:
     return collapsed
 
 
-def get_public_publications_queryset():
-    """Return canonical publications with ordered authors for repository list/detail."""
+def get_canonical_publications_queryset():
+    """Return all canonical publications with ordered authors (for internal/authorized workflows)."""
     from .models import Publication, PublicationAuthor
 
     return Publication.objects.prefetch_related(
         Prefetch("authors", queryset=PublicationAuthor.objects.order_by("author_position"))
     ).order_by("-publication_year", "-created_at")
+
+
+def get_public_publications_queryset():
+    """Return publicly visible canonical publications with at least one active APPROVED association."""
+    from .models import ApprovalStatus
+
+    return (
+        get_canonical_publications_queryset()
+        .filter(
+            authors__approval_status=ApprovalStatus.APPROVED,
+            authors__is_removed=False,
+            authors__faculty__is_active=True,
+            authors__faculty__user__is_active=True,
+            authors__faculty__department__is_active=True,
+        )
+        .distinct()
+    )
 
 
 def _parse_int_query_param(raw_value: str | None, field_name: str) -> int | None:
@@ -139,7 +156,7 @@ def get_visible_faculty_publications_queryset(faculty_profile):
     from .models import ApprovalStatus
 
     return (
-        get_public_publications_queryset()
+        get_canonical_publications_queryset()
         .filter(
             authors__faculty=faculty_profile,
             authors__approval_status=ApprovalStatus.APPROVED,
@@ -283,13 +300,27 @@ def reuse_existing_publication_for_faculty(
                 .first()
             )
             if pos_row is not None:
+                from .author_matching import normalize_person_name
                 from .ingestion import _link_or_preserve_faculty_on_reused_pub
+
+                cleaned_author_name = (author_name or "").strip()
+                if cleaned_author_name and pos_row.faculty_id is None:
+                    if normalize_person_name(cleaned_author_name) != normalize_person_name(pos_row.author_name):
+                        raise ValidationError(
+                            {
+                                "author_position": (
+                                    f"Submitted author_name '{cleaned_author_name}' does not match canonical author "
+                                    f"'{pos_row.author_name}' at position {author_position}."
+                                )
+                            }
+                        )
 
                 linked, _ = _link_or_preserve_faculty_on_reused_pub(
                     publication=publication,
                     faculty_profile=faculty_profile,
                     author_position=author_position,
                     new_approval_status=ApprovalStatus.APPROVED,
+                    expected_author_name=faculty_profile.full_name,
                 )
                 return linked
 
@@ -432,6 +463,7 @@ __all__ = [
     "approve_faculty_association",
     "create_manual_publication",
     "filter_public_publications_queryset",
+    "get_canonical_publications_queryset",
     "get_faculty_associations_queryset",
     "get_public_publications_queryset",
     "get_visible_faculty_publications_queryset",

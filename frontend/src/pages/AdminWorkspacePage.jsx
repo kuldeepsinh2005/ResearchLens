@@ -149,6 +149,7 @@ export default function AdminWorkspacePage() {
     try {
       const payload = {
         email: onboardForm.email.trim(),
+        password: onboardForm.password,
         full_name: onboardForm.full_name.trim(),
         designation: onboardForm.designation.trim(),
         institutional_email: onboardForm.institutional_email.trim() || null,
@@ -156,9 +157,6 @@ export default function AdminWorkspacePage() {
         orcid: onboardForm.orcid.trim() || null,
         openalex_id: onboardForm.openalex_id.trim() || null,
       };
-      if (onboardForm.password.trim()) {
-        payload.password = onboardForm.password;
-      }
       if (isSuperAdmin) {
         payload.department_id = onboardForm.department_id;
       }
@@ -457,14 +455,15 @@ export default function AdminWorkspacePage() {
           </div>
           <div>
             <label className="block text-xs font-medium text-slate-600 mb-1">
-              Initial Password (optional, min 8)
+              Initial Password * (min 8 characters)
             </label>
             <input
               type="password"
+              required
               minLength={8}
               value={onboardForm.password}
               onChange={(e) => setOnboardForm((f) => ({ ...f, password: e.target.value }))}
-              placeholder="Leave blank for unusable password"
+              placeholder="Minimum 8 characters"
               className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
             />
           </div>

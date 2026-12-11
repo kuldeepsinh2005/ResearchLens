@@ -40,6 +40,7 @@ from .services import (
     approve_faculty_association,
     create_manual_publication,
     filter_public_publications_queryset,
+    get_canonical_publications_queryset,
     get_faculty_associations_queryset,
     get_public_publications_queryset,
     reject_faculty_association,
@@ -56,6 +57,8 @@ class PublicationListView(generics.ListAPIView):
     serializer_class = PublicPublicationSerializer
 
     def get_queryset(self):
+        if self.request.method == "PATCH":
+            return get_canonical_publications_queryset()
         return filter_public_publications_queryset(
             get_public_publications_queryset(),
             self.request.query_params,
@@ -73,6 +76,8 @@ class PublicationDetailUpdateView(generics.RetrieveUpdateAPIView):
         return [AllowAny()]
 
     def get_queryset(self):
+        if self.request.method == "PATCH":
+            return get_canonical_publications_queryset()
         return filter_public_publications_queryset(
             get_public_publications_queryset(),
             self.request.query_params,
@@ -95,7 +100,7 @@ class PublicationDetailUpdateView(generics.RetrieveUpdateAPIView):
             if _get_constraint_name(exc) == "uq_publication_normalized_doi":
                 raise ValidationError({"doi": ["A publication with this normalized DOI already exists."]}) from exc
             raise
-        publication = get_public_publications_queryset().get(pk=publication.pk)
+        publication = get_canonical_publications_queryset().get(pk=publication.pk)
         return Response(PublicPublicationSerializer(publication).data)
 
 
@@ -304,7 +309,7 @@ class PublicationMergeView(APIView):
             target_publication_id=serializer.validated_data["target_publication_id"],
             user=request.user,
         )
-        target_pub = get_public_publications_queryset().get(
+        target_pub = get_canonical_publications_queryset().get(
             pk=result["target_publication_id"]
         )
         return Response(

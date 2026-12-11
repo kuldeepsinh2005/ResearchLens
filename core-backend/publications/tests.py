@@ -224,6 +224,19 @@ class Module4PublicationAndAssociationAPITests(TestCase):
         self.client = APIClient()
 
     def test_public_repository_ordering_and_author_privacy(self):
+        # Approve one association on self.pub and add an approved association on self.pub_older
+        # so both satisfy the public repository visibility rule.
+        self.link_a.approval_status = ApprovalStatus.APPROVED
+        self.link_a.save(update_fields=["approval_status"])
+        PublicationAuthor.objects.create(
+            publication=self.pub_older,
+            faculty=self.fac_a,
+            author_name="Dr. A",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+
         res = self.client.get("/api/v1/publications/")
         self.assertEqual(res.status_code, 200)
         self.assertEqual(
@@ -905,7 +918,7 @@ class ManualPublicationSubmissionTests(TestCase):
         PublicationAuthor.objects.create(
             publication=pub,
             faculty=None,
-            author_name="External Slot",
+            author_name="Dr. CoAuthor B",
             author_position=2,
             approval_status=None,
         )
@@ -2265,13 +2278,13 @@ class Module7PublicationSearchAndFilterTests(TestCase):
         self.client = APIClient()
 
     def test_search_q_year_venue_and_validation_errors(self):
-        # No filters returns all 3 ordered by -publication_year
+        # No filters returns only the 2 publicly visible publications (pub_hidden is excluded)
         res_all = self.client.get("/api/v1/publications/")
         self.assertEqual(res_all.status_code, 200)
-        self.assertEqual(res_all.data["count"], 3)
+        self.assertEqual(res_all.data["count"], 2)
         self.assertEqual(
             [p["id"] for p in res_all.data["results"]],
-            [str(self.pub1.id), str(self.pub_hidden.id), str(self.pub2.id)],
+            [str(self.pub1.id), str(self.pub2.id)],
         )
 
         # q by title, doi, and author_name
@@ -2285,7 +2298,7 @@ class Module7PublicationSearchAndFilterTests(TestCase):
         )
         self.assertEqual(
             [p["id"] for p in self.client.get("/api/v1/publications/?q=IT Researcher").data["results"]],
-            [str(self.pub_hidden.id), str(self.pub2.id)],
+            [str(self.pub2.id)],
         )
 
         # Exact year and year range
@@ -2295,7 +2308,7 @@ class Module7PublicationSearchAndFilterTests(TestCase):
         )
         self.assertEqual(
             [p["id"] for p in self.client.get("/api/v1/publications/?year_from=2023&year_to=2024").data["results"]],
-            [str(self.pub1.id), str(self.pub_hidden.id)],
+            [str(self.pub1.id)],
         )
 
         # Venue type
@@ -2777,3 +2790,424 @@ class Module7PublicationSearchAndFilterTests(TestCase):
         )
         self.assertEqual(res_dup_match_alias.status_code, 400)
         self.assertEqual(PublicationAuthor.objects.count(), initial_author_count)
+
+
+class Fix1PublicPublicationVisibilityRegressionTests(TestCase):
+    """Regression tests for Fix 1: strict public visibility on publication list and detail."""
+
+    def setUp(self):
+        self.dept_active = Department.objects.create(code="CE", name="Computer Engineering", is_active=True)
+        self.dept_inactive = Department.objects.create(code="ME", name="Mechanical Engineering", is_active=False)
+
+        self.user_a = User.objects.create_user(email="vis.a@ddu.ac.in", password="Password123!", role=UserRole.FACULTY)
+        self.user_b = User.objects.create_user(email="vis.b@ddu.ac.in", password="Password123!", role=UserRole.FACULTY)
+        self.user_inactive = User.objects.create_user(
+            email="vis.inactive@ddu.ac.in", password="Password123!", role=UserRole.FACULTY, is_active=False
+        )
+        self.user_inactive_prof = User.objects.create_user(
+            email="vis.inprof@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.user_inactive_dept = User.objects.create_user(
+            email="vis.indept@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+
+        self.fac_a = FacultyProfile.objects.create(
+            user=self.user_a, department=self.dept_active, full_name="Dr. Visible A", designation="Professor"
+        )
+        self.fac_b = FacultyProfile.objects.create(
+            user=self.user_b, department=self.dept_active, full_name="Dr. Visible B", designation="Associate Professor"
+        )
+        self.fac_inactive_user = FacultyProfile.objects.create(
+            user=self.user_inactive,
+            department=self.dept_active,
+            full_name="Dr. Inactive User",
+            designation="Professor",
+            is_active=True,
+        )
+        self.fac_inactive_prof = FacultyProfile.objects.create(
+            user=self.user_inactive_prof,
+            department=self.dept_active,
+            full_name="Dr. Inactive Profile",
+            designation="Professor",
+            is_active=False,
+        )
+        self.fac_inactive_dept = FacultyProfile.objects.create(
+            user=self.user_inactive_dept,
+            department=self.dept_inactive,
+            full_name="Dr. Inactive Dept",
+            designation="Professor",
+            is_active=True,
+        )
+        self.client = APIClient()
+
+    def _assert_hidden(self, pub):
+        list_res = self.client.get("/api/v1/publications/")
+        self.assertEqual(list_res.status_code, 200)
+        self.assertNotIn(str(pub.id), [item["id"] for item in list_res.data["results"]])
+        detail_res = self.client.get(f"/api/v1/publications/{pub.id}/")
+        self.assertEqual(detail_res.status_code, 404)
+
+    def _assert_visible(self, pub):
+        list_res = self.client.get("/api/v1/publications/")
+        self.assertEqual(list_res.status_code, 200)
+        self.assertIn(str(pub.id), [item["id"] for item in list_res.data["results"]])
+        detail_res = self.client.get(f"/api/v1/publications/{pub.id}/")
+        self.assertEqual(detail_res.status_code, 200)
+        self.assertEqual(detail_res.data["id"], str(pub.id))
+
+    def test_single_non_qualifying_states_are_hidden_from_list_and_detail(self):
+        # 1. Pending only
+        pub_pending = Publication.objects.create(title="Pending Only", publication_year=2025)
+        PublicationAuthor.objects.create(
+            publication=pub_pending,
+            faculty=self.fac_a,
+            author_name="Dr. Visible A",
+            author_position=1,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=False,
+        )
+        self._assert_hidden(pub_pending)
+
+        # 2. Rejected only
+        pub_rejected = Publication.objects.create(title="Rejected Only", publication_year=2025)
+        PublicationAuthor.objects.create(
+            publication=pub_rejected,
+            faculty=self.fac_a,
+            author_name="Dr. Visible A",
+            author_position=1,
+            approval_status=ApprovalStatus.REJECTED,
+            is_removed=False,
+        )
+        self._assert_hidden(pub_rejected)
+
+        # 3. Removed only
+        pub_removed = Publication.objects.create(title="Removed Only", publication_year=2025)
+        PublicationAuthor.objects.create(
+            publication=pub_removed,
+            faculty=self.fac_a,
+            author_name="Dr. Visible A",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=True,
+        )
+        self._assert_hidden(pub_removed)
+
+        # 4. Inactive faculty profile
+        pub_inprof = Publication.objects.create(title="Inactive Prof Only", publication_year=2025)
+        PublicationAuthor.objects.create(
+            publication=pub_inprof,
+            faculty=self.fac_inactive_prof,
+            author_name="Dr. Inactive Profile",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+        self._assert_hidden(pub_inprof)
+
+        # 5. Inactive user account
+        pub_inuser = Publication.objects.create(title="Inactive User Only", publication_year=2025)
+        PublicationAuthor.objects.create(
+            publication=pub_inuser,
+            faculty=self.fac_inactive_user,
+            author_name="Dr. Inactive User",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+        self._assert_hidden(pub_inuser)
+
+        # 6. Inactive department
+        pub_indept = Publication.objects.create(title="Inactive Dept Only", publication_year=2025)
+        PublicationAuthor.objects.create(
+            publication=pub_indept,
+            faculty=self.fac_inactive_dept,
+            author_name="Dr. Inactive Dept",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+        self._assert_hidden(pub_indept)
+
+    def test_mixed_and_multiple_non_qualifying_visibility_rules(self):
+        # 7. One approved + one pending -> visible
+        pub_app_pend = Publication.objects.create(title="Approved Plus Pending", publication_year=2025)
+        PublicationAuthor.objects.create(
+            publication=pub_app_pend,
+            faculty=self.fac_a,
+            author_name="Dr. Visible A",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+        PublicationAuthor.objects.create(
+            publication=pub_app_pend,
+            faculty=self.fac_b,
+            author_name="Dr. Visible B",
+            author_position=2,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=False,
+        )
+        self._assert_visible(pub_app_pend)
+
+        # 8. One approved + one removed -> visible
+        pub_app_rem = Publication.objects.create(title="Approved Plus Removed", publication_year=2025)
+        PublicationAuthor.objects.create(
+            publication=pub_app_rem,
+            faculty=self.fac_a,
+            author_name="Dr. Visible A",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+        PublicationAuthor.objects.create(
+            publication=pub_app_rem,
+            faculty=self.fac_b,
+            author_name="Dr. Visible B",
+            author_position=2,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=True,
+        )
+        self._assert_visible(pub_app_rem)
+
+        # 9. Multiple non-qualifying associations -> hidden
+        pub_multi_bad = Publication.objects.create(title="Multiple Non Qualifying", publication_year=2025)
+        PublicationAuthor.objects.create(
+            publication=pub_multi_bad,
+            faculty=self.fac_a,
+            author_name="Dr. Visible A",
+            author_position=1,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=False,
+        )
+        PublicationAuthor.objects.create(
+            publication=pub_multi_bad,
+            faculty=self.fac_b,
+            author_name="Dr. Visible B",
+            author_position=2,
+            approval_status=ApprovalStatus.REJECTED,
+            is_removed=False,
+        )
+        PublicationAuthor.objects.create(
+            publication=pub_multi_bad,
+            faculty=self.fac_inactive_prof,
+            author_name="Dr. Inactive Profile",
+            author_position=3,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+        self._assert_hidden(pub_multi_bad)
+
+    def test_visibility_transitions_on_approve_remove_and_reject(self):
+        pub = Publication.objects.create(title="Transition Paper", publication_year=2025)
+        PublicationAuthor.objects.create(
+            publication=pub,
+            faculty=self.fac_a,
+            author_name="Dr. Visible A",
+            author_position=1,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=False,
+        )
+        # Initially hidden
+        self._assert_hidden(pub)
+
+        # Approve -> becomes visible
+        self.client.force_authenticate(user=self.user_a)
+        approve_res = self.client.post(f"/api/v1/publications/{pub.id}/association/approve/")
+        self.assertEqual(approve_res.status_code, 200)
+        self.client.force_authenticate(user=None)
+        self._assert_visible(pub)
+
+        # Remove last active approved association -> becomes hidden
+        self.client.force_authenticate(user=self.user_a)
+        remove_res = self.client.post(f"/api/v1/publications/{pub.id}/association/remove/")
+        self.assertEqual(remove_res.status_code, 200)
+        self.client.force_authenticate(user=None)
+        self._assert_hidden(pub)
+
+        # Restore -> visible again, then reject -> hidden again
+        self.client.force_authenticate(user=self.user_a)
+        restore_res = self.client.post(f"/api/v1/publications/{pub.id}/association/restore/")
+        self.assertEqual(restore_res.status_code, 200)
+        self.client.force_authenticate(user=None)
+        self._assert_visible(pub)
+
+        # Rejecting a pending publication keeps it hidden
+        pub_pend = Publication.objects.create(title="Pending Then Rejected", publication_year=2025)
+        PublicationAuthor.objects.create(
+            publication=pub_pend,
+            faculty=self.fac_a,
+            author_name="Dr. Visible A",
+            author_position=1,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=False,
+        )
+        self._assert_hidden(pub_pend)
+        self.client.force_authenticate(user=self.user_a)
+        reject_res = self.client.post(f"/api/v1/publications/{pub_pend.id}/association/reject/")
+        self.assertEqual(reject_res.status_code, 200)
+        self.client.force_authenticate(user=None)
+        self._assert_hidden(pub_pend)
+
+
+class Fix2ManualReuseAuthorPositionIntegrityTests(TestCase):
+    """Regression tests for Fix 2: manual reuse author-position integrity."""
+
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.user_alice = User.objects.create_user(
+            email="alice.sharma@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.user_bob = User.objects.create_user(
+            email="bob.mehta@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.user_anil = User.objects.create_user(
+            email="anil.sharma@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+
+        self.fac_alice = FacultyProfile.objects.create(
+            user=self.user_alice, department=self.dept, full_name="Alice Sharma", designation="Professor"
+        )
+        self.fac_bob = FacultyProfile.objects.create(
+            user=self.user_bob, department=self.dept, full_name="Bob Mehta", designation="Associate Professor"
+        )
+        self.fac_anil = FacultyProfile.objects.create(
+            user=self.user_anil, department=self.dept, full_name="Anil Sharma", designation="Assistant Professor"
+        )
+
+        self.pub = Publication.objects.create(
+            title="Distributed Ledger Protocols",
+            doi="10.1000/ledger.2025",
+            publication_year=2025,
+            metadata_source=MetadataSource.MANUAL,
+        )
+        self.slot_bob = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=None,
+            author_name="Bob Mehta",
+            author_position=1,
+            approval_status=None,
+        )
+        self.slot_alice = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=None,
+            author_name="Alice Sharma",
+            author_position=2,
+            approval_status=None,
+        )
+        self.client = APIClient()
+
+    def _snapshot(self):
+        return list(
+            PublicationAuthor.objects.filter(publication=self.pub)
+            .order_by("author_position")
+            .values_list("id", "faculty_id", "author_name", "author_position", "approval_status", "is_removed")
+        )
+
+    def test_matching_name_and_position_links_successfully(self):
+        self.client.force_authenticate(user=self.user_alice)
+        res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub.id), "author_position": 2, "author_name": "Dr. Alice Sharma"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.slot_alice.refresh_from_db()
+        self.assertEqual(self.slot_alice.faculty_id, self.fac_alice.id)
+        self.assertEqual(self.slot_alice.author_name, "Alice Sharma")
+        self.assertEqual(self.slot_alice.approval_status, ApprovalStatus.APPROVED)
+        self.assertFalse(self.slot_alice.is_removed)
+
+    def test_wrong_name_at_existing_position_is_rejected_without_db_mutation(self):
+        before = self._snapshot()
+        self.client.force_authenticate(user=self.user_alice)
+        res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub.id), "author_position": 1, "author_name": "Alice Sharma"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self._snapshot(), before)
+
+    def test_same_surname_different_full_name_is_rejected(self):
+        before = self._snapshot()
+        self.client.force_authenticate(user=self.user_anil)
+        res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub.id), "author_position": 2, "author_name": "Anil Sharma"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self._snapshot(), before)
+
+    def test_matching_caller_profile_name_at_different_position_is_rejected(self):
+        # Caller is Alice Sharma, selects position 1 (Bob Mehta) without passing author_name
+        before = self._snapshot()
+        self.client.force_authenticate(user=self.user_alice)
+        res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub.id), "author_position": 1},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self._snapshot(), before)
+
+    def test_slot_already_linked_to_another_faculty_is_rejected(self):
+        self.slot_bob.faculty = self.fac_bob
+        self.slot_bob.approval_status = ApprovalStatus.APPROVED
+        self.slot_bob.save(update_fields=["faculty", "approval_status"])
+        before = self._snapshot()
+
+        self.client.force_authenticate(user=self.user_alice)
+        res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub.id), "author_position": 1, "author_name": "Bob Mehta"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self._snapshot(), before)
+
+    def test_existing_caller_association_preserved_across_all_states(self):
+        for initial_status, initial_removed in (
+            (ApprovalStatus.APPROVED, False),
+            (ApprovalStatus.PENDING, False),
+            (ApprovalStatus.REJECTED, False),
+            (ApprovalStatus.APPROVED, True),
+        ):
+            self.slot_alice.faculty = self.fac_alice
+            self.slot_alice.approval_status = initial_status
+            self.slot_alice.is_removed = initial_removed
+            self.slot_alice.save(update_fields=["faculty", "approval_status", "is_removed"])
+            before = self._snapshot()
+
+            self.client.force_authenticate(user=self.user_alice)
+            res = self.client.post(
+                "/api/v1/publications/manual-submit/",
+                {"existing_publication_id": str(self.pub.id), "author_position": 2, "author_name": "Alice Sharma"},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(self._snapshot(), before)
+
+    def test_next_sequential_append_succeeds_and_non_sequential_append_rejected(self):
+        # Non-sequential append (position 4 when max is 2) -> 400
+        before = self._snapshot()
+        self.client.force_authenticate(user=self.user_anil)
+        bad_res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub.id), "author_position": 4, "author_name": "Anil Sharma"},
+            format="json",
+        )
+        self.assertEqual(bad_res.status_code, 400)
+        self.assertEqual(self._snapshot(), before)
+
+        # Next sequential append (position 3 when max is 2) -> 200
+        ok_res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub.id), "author_position": 3, "author_name": "Anil Sharma"},
+            format="json",
+        )
+        self.assertEqual(ok_res.status_code, 200)
+        appended = PublicationAuthor.objects.get(publication=self.pub, author_position=3)
+        self.assertEqual(appended.faculty_id, self.fac_anil.id)
+        self.assertEqual(appended.author_name, "Anil Sharma")
+        self.assertEqual(appended.approval_status, ApprovalStatus.APPROVED)
