@@ -57,8 +57,6 @@ class PublicationListView(generics.ListAPIView):
     serializer_class = PublicPublicationSerializer
 
     def get_queryset(self):
-        if self.request.method == "PATCH":
-            return get_canonical_publications_queryset()
         return filter_public_publications_queryset(
             get_public_publications_queryset(),
             self.request.query_params,

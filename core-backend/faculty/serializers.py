@@ -195,13 +195,6 @@ class AdminFacultyUpdateSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Full name cannot be blank.")
         return cleaned
 
-    def validate_password(self, value: str) -> str:
-        if not value or not value.strip() or len(value.strip()) < 8:
-            raise serializers.ValidationError(
-                "Password must contain at least 8 non-whitespace characters."
-            )
-        return value
-
     def validate_orcid(self, value):
         return normalize_orcid(value)
 
@@ -317,13 +310,6 @@ class FacultySelfServiceUpdateSerializer(serializers.ModelSerializer):
             "scholar_profile_url",
             "openalex_id",
         )
-
-    def validate_password(self, value: str) -> str:
-        if not value or not value.strip() or len(value.strip()) < 8:
-            raise serializers.ValidationError(
-                "Password must contain at least 8 non-whitespace characters."
-            )
-        return value
 
     def validate_orcid(self, value):
         return normalize_orcid(value)
