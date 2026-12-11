@@ -699,271 +699,249 @@ class Batch3RemediationRegressionTests(TestCase):
         # Tampered f_amb1 was NOT attached!
         self.assertFalse(PublicationAuthor.objects.filter(publication=created_pub, faculty=self.f_amb1).exists())
 
-        # 5. Re-importing the same candidate is idempotent and preserves Bob's APPROVED and Alice's PENDING
-        self.client.force_authenticate(user=alice_user)
+    def test_reimport_idempotency_preserves_all_association_states(self):
+        pub = Publication.objects.create(
+            title="Idempotent State Preservation Paper",
+            doi="10.1000/idem.b3",
+            publication_year=2024,
+            venue_name="IEEE Access",
+            metadata_source=MetadataSource.OPENALEX,
+        )
+        link_a = PublicationAuthor.objects.create(
+            publication=pub,
+            faculty=self.f_a,
+            author_name="Alice Sharma",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=True,
+        )
+        link_b = PublicationAuthor.objects.create(
+            publication=pub,
+            faculty=self.f_b,
+            author_name="Bob Mehta",
+            author_position=2,
+            approval_status=ApprovalStatus.REJECTED,
+            is_removed=False,
+        )
+        PublicationAuthor.objects.create(
+            publication=pub,
+            faculty=None,
+            author_name="External Collaborator",
+            author_position=3,
+            approval_status=None,
+        )
+
+        self.client.force_authenticate(user=self.u_a)
+        cand_payload = {
+            "title": "Idempotent State Preservation Paper",
+            "doi": "10.1000/idem.b3",
+            "publication_year": 2024,
+            "venue_name": "IEEE Access",
+            "authors": [
+                {"name": "Alice Sharma", "author_position": 1},
+                {"name": "Bob Mehta", "author_position": 2},
+                {"name": "External Collaborator", "author_position": 3},
+            ],
+        }
         reimp = self.client.post(
             "/api/v1/discovery/faculty-works/import/",
             {"candidates": [cand_payload], "author_positions": {"0": 1}},
             format="json",
         )
         self.assertEqual(reimp.status_code, 200)
-        self.assertEqual(Publication.objects.count(), 1)
-        alice_link.refresh_from_db()
-        bob_link.refresh_from_db()
-        self.assertEqual(bob_link.approval_status, ApprovalStatus.APPROVED)
-        self.assertEqual(alice_link.approval_status, ApprovalStatus.PENDING)
+        self.assertEqual(Publication.objects.filter(normalized_doi="10.1000/idem.b3").count(), 1)
+        link_a.refresh_from_db()
+        link_b.refresh_from_db()
+        self.assertEqual(link_a.approval_status, ApprovalStatus.APPROVED)
+        self.assertTrue(link_a.is_removed)
+        self.assertEqual(link_b.approval_status, ApprovalStatus.REJECTED)
+        self.assertFalse(link_b.is_removed)
 
-
-class Batch3RemediationRegressionTests(TestCase):
-    def setUp(self):
-        self.dept_ce = Department.objects.create(code="CE", name="Computer Engineering")
-        self.dept_it = Department.objects.create(code="IT", name="Information Technology")
-        self.u_a = User.objects.create_user(email="b3r.a@ddu.ac.in", password="Password123!", role=UserRole.FACULTY)
-        self.f_a = FacultyProfile.objects.create(
-            user=self.u_a, department=self.dept_ce, full_name="Alice Sharma", designation="Professor"
-        )
-        self.u_b = User.objects.create_user(email="b3r.b@ddu.ac.in", password="Password123!", role=UserRole.FACULTY)
-        self.f_b = FacultyProfile.objects.create(
-            user=self.u_b, department=self.dept_it, full_name="Bob Mehta", designation="Associate Professor"
-        )
-        self.u_amb1 = User.objects.create_user(email="b3r.amb1@ddu.ac.in", password="Password123!", role=UserRole.FACULTY)
-        self.f_amb1 = FacultyProfile.objects.create(
-            user=self.u_amb1, department=self.dept_ce, full_name="Kiran Joshi", designation="Assistant Professor"
-        )
-        self.u_amb2 = User.objects.create_user(email="b3r.amb2@ddu.ac.in", password="Password123!", role=UserRole.FACULTY)
-        self.f_amb2 = FacultyProfile.objects.create(
-            user=self.u_amb2, department=self.dept_it, full_name="Kiran Joshi", designation="Assistant Professor"
-        )
-        self.client = APIClient()
-
-    def test_misplaced_discover_works_removed_from_identifier_verify_view(self):
-        from faculty.views import AdminFacultyViewSet, FacultyIdentifierVerifyView
-
-        self.assertFalse(hasattr(FacultyIdentifierVerifyView, "discover_works"))
-        self.assertTrue(hasattr(AdminFacultyViewSet, "discover_works"))
-
-    def test_bibtex_and_json_imports_use_unified_ingestion_and_reused_coauthor_reconciliation(self):
-        self.client.force_authenticate(user=self.u_a)
-
-        # 1. BibTeX import creates canonical publication, links cross-dept confident coauthor PENDING,
-        #    and leaves ambiguous coauthor unlinked.
-        bib = (
-            "@article{k1,\n"
-            "  title={Unified BibTeX Paper},\n"
-            "  author={Alice Sharma and Bob Mehta and Kiran Joshi},\n"
-            "  year={2024},\n"
-            "  journal={IEEE Access},\n"
-            "  doi={10.1000/bib.1}\n"
-            "}"
-        )
-        res_bib = self.client.post(
-            "/api/v1/discovery/import/",
-            {"bibtex": bib, "author_positions": {"0": 1}},
-            format="json",
-        )
-        self.assertEqual(res_bib.status_code, 200)
-        self.assertEqual(res_bib.data["created_publications"], 1)
-        pub = Publication.objects.get(normalized_doi="10.1000/bib.1")
-        self.assertEqual(
-            PublicationAuthor.objects.get(publication=pub, faculty=self.f_a).approval_status,
-            ApprovalStatus.APPROVED if False else ApprovalStatus.PENDING,
-        )
-        self.assertEqual(
-            PublicationAuthor.objects.get(publication=pub, faculty=self.f_b).approval_status,
-            ApprovalStatus.PENDING,
-        )
-        self.assertIsNone(PublicationAuthor.objects.get(publication=pub, author_position=3).faculty)
-
-        # 2. Reused publication co-author reconciliation: create existing pub with unlinked Bob Mehta slot
-        pub_reused = Publication.objects.create(
-            title="Reused Coauthor Target",
-            doi="10.1000/reused.co",
+    def test_reused_pub_author_position_integrity_and_rollback(self):
+        pub = Publication.objects.create(
+            title="Reordered Author Integrity Paper",
+            doi="10.1000/order.1",
             publication_year=2024,
-            venue_name="Existing Venue",
-            abstract=None,
             metadata_source=MetadataSource.MANUAL,
         )
-        PublicationAuthor.objects.create(
-            publication=pub_reused, faculty=None, author_name="Alice Sharma", author_position=1
+        slot1 = PublicationAuthor.objects.create(
+            publication=pub, faculty=None, author_name="Alice Sharma", author_position=1
         )
-        PublicationAuthor.objects.create(
-            publication=pub_reused, faculty=None, author_name="Bob Mehta", author_position=2
+        slot2 = PublicationAuthor.objects.create(
+            publication=pub, faculty=None, author_name="Bob Mehta", author_position=2
         )
-        PublicationAuthor.objects.create(
-            publication=pub_reused, faculty=None, author_name="Kiran Joshi", author_position=3
+        slot3 = PublicationAuthor.objects.create(
+            publication=pub, faculty=None, author_name="External Collaborator", author_position=3
         )
 
-        # Import via structured JSON -> fills missing abstract, preserves Existing Venue,
-        # links Alice (position 1) PENDING AND confidently matched Bob (position 2) PENDING, leaves Kiran unlinked!
-        res_json = self.client.post(
-            "/api/v1/discovery/import/",
-            {
-                "records": [
-                    {
-                        "title": "Reused Coauthor Target",
-                        "doi": "10.1000/reused.co",
-                        "publication_year": 2024,
-                        "venue_name": "Should Not Overwrite",
-                        "abstract": "Enriched abstract",
-                        "authors": ["Alice Sharma", "Bob Mehta", "Kiran Joshi"],
-                    }
-                ],
-                "author_positions": {"0": 1},
-            },
-            format="json",
+        # 1. Reordered candidate author list: Alice tries to confirm position 1 where candidate has Bob Mehta -> rejected
+        #    Also supply fillable metadata (abstract, venue_name) to prove full transactional rollback.
+        before_pub_meta = (pub.title, pub.abstract, pub.venue_name, pub.last_updated_by_id)
+        before_authors = list(
+            PublicationAuthor.objects.filter(publication=pub)
+            .order_by("author_position")
+            .values_list("id", "faculty_id", "author_name", "author_position", "approval_status", "is_removed")
         )
-        self.assertEqual(res_json.status_code, 200)
-        self.assertEqual(res_json.data["reused_publications"], 1)
-        pub_reused.refresh_from_db()
-        self.assertEqual(pub_reused.venue_name, "Existing Venue")
-        self.assertEqual(pub_reused.abstract, "Enriched abstract")
-        self.assertEqual(
-            PublicationAuthor.objects.get(publication=pub_reused, faculty=self.f_a).approval_status,
-            ApprovalStatus.PENDING,
-        )
-        self.assertEqual(
-            PublicationAuthor.objects.get(publication=pub_reused, faculty=self.f_b).approval_status,
-            ApprovalStatus.PENDING,
-        )
-        self.assertIsNone(PublicationAuthor.objects.get(publication=pub_reused, author_position=3).faculty)
-
-    def test_ingestion_author_validation_and_boolean_position_rejection(self):
-        # Duplicate, non-sequential, out-of-range, and boolean author positions rejected
-        invalid_cases = [
-            {
-                "authors": [
-                    {"author_name": "Alice Sharma", "author_position": 1},
-                    {"author_name": "Bob Mehta", "author_position": 1},
-                ],
-                "actor_pos": 1,
-            },
-            {
-                "authors": [
-                    {"author_name": "Alice Sharma", "author_position": 1},
-                    {"author_name": "Bob Mehta", "author_position": 3},
-                ],
-                "actor_pos": 1,
-            },
-            {
-                "authors": [{"author_name": "Alice Sharma", "author_position": 1}],
-                "actor_pos": 2,
-            },
-            {
-                "authors": [{"author_name": "Alice Sharma", "author_position": True}],
-                "actor_pos": 1,
-            },
-            {
-                "authors": [{"author_name": "Alice Sharma", "author_position": 1}],
-                "actor_pos": True,
-            },
-            {
-                "authors": [
-                    {"author_name": "Alice Sharma", "author_position": 1, "faculty_profile_id": str(self.f_b.id)},
-                    {"author_name": "Bob Mehta", "author_position": 2, "faculty_profile_id": str(self.f_b.id)},
-                ],
-                "actor_pos": None,
-            },
-        ]
-        for case in invalid_cases:
-            with self.assertRaises(DrfValidationError):
-                ingest_publication_candidate(
-                    candidate={
-                        "title": "Invalid Author Case",
-                        "publication_year": 2024,
-                        "authors": case["authors"],
-                    },
-                    actor_faculty=self.f_a,
-                    actor_user=self.u_a,
-                    ingestion_mode="MANUAL_CREATE",
-                    actor_author_position=case["actor_pos"],
-                )
-
-        # API rejects boolean, 0, and negative author_positions on /discovery/faculty-works/import/
-        self.client.force_authenticate(user=self.u_a)
-        cand = {
-            "title": "Boolean Position Guard",
-            "publication_year": 2024,
-            "authors": [{"name": "Alice Sharma", "author_position": 1}],
-        }
-        for bad_pos in (True, False, 0, -1):
-            res = self.client.post(
-                "/api/v1/discovery/faculty-works/import/",
-                {"candidates": [cand], "author_positions": {"0": bad_pos}},
-                format="json",
+        with self.assertRaises(DrfValidationError):
+            ingest_publication_candidate(
+                candidate={
+                    "title": "Reordered Author Integrity Paper",
+                    "doi": "10.1000/order.1",
+                    "publication_year": 2024,
+                    "abstract": "Should roll back",
+                    "venue_name": "Should roll back",
+                    "authors": [
+                        {"author_name": "Bob Mehta", "author_position": 1},
+                        {"author_name": "Alice Sharma", "author_position": 2},
+                        {"author_name": "External Collaborator", "author_position": 3},
+                    ],
+                },
+                actor_faculty=self.f_a,
+                actor_user=self.u_a,
+                ingestion_mode="DISCOVERY_IMPORT",
+                confirmed_publication_id=pub.id,
+                actor_author_position=1,
             )
-            self.assertEqual(res.status_code, 400)
+        # Canonical publication metadata and author list/states remain completely unchanged
+        pub.refresh_from_db()
+        self.assertEqual((pub.title, pub.abstract, pub.venue_name, pub.last_updated_by_id), before_pub_meta)
+        after_authors = list(
+            PublicationAuthor.objects.filter(publication=pub)
+            .order_by("author_position")
+            .values_list("id", "faculty_id", "author_name", "author_position", "approval_status", "is_removed")
+        )
+        self.assertEqual(after_authors, before_authors)
 
-    def test_automatic_import_security_confirmation_validation_and_batch_isolation(self):
-        import uuid
+        # 2. Candidate and canonical names match with formatting variation ("Dr. Sharma, Alice") -> succeeds
+        res_ok = ingest_publication_candidate(
+            candidate={
+                "title": "Reordered Author Integrity Paper",
+                "doi": "10.1000/order.1",
+                "publication_year": 2024,
+                "authors": [
+                    {"author_name": "Dr. Sharma, Alice", "author_position": 1},
+                    {"author_name": "Bob Mehta", "author_position": 2},
+                    {"author_name": "External Collaborator", "author_position": 3},
+                ],
+            },
+            actor_faculty=self.f_a,
+            actor_user=self.u_a,
+            ingestion_mode="DISCOVERY_IMPORT",
+            confirmed_publication_id=pub.id,
+            actor_author_position=1,
+        )
+        self.assertEqual(res_ok["action"], "REUSED")
+        slot1.refresh_from_db()
+        self.assertEqual(slot1.faculty_id, self.f_a.id)
+        self.assertEqual(slot1.author_name, "Alice Sharma")
 
-        unrelated_pub = Publication.objects.create(
-            title="Completely Unrelated Paper",
-            publication_year=2020,
-            metadata_source=MetadataSource.MANUAL,
+        # 3. Existing slot linked to another faculty (f_a at pos 1) -> f_c confirming pos 1 fails
+        u_c = User.objects.create_user(email="b3r.c@ddu.ac.in", password="Password123!", role=UserRole.FACULTY)
+        f_c = FacultyProfile.objects.create(
+            user=u_c, department=self.dept_ce, full_name="Charlie Rao", designation="Professor"
         )
-        fuzzy_pub = Publication.objects.create(
-            title="Deep Graph Networks",
-            publication_year=2024,
-            venue_name="ICML",
-            metadata_source=MetadataSource.MANUAL,
+        with self.assertRaises(DrfValidationError):
+            ingest_publication_candidate(
+                candidate={
+                    "title": "Reordered Author Integrity Paper",
+                    "doi": "10.1000/order.1",
+                    "publication_year": 2024,
+                    "authors": [
+                        {"author_name": "Charlie Rao", "author_position": 1},
+                        {"author_name": "Alice Sharma", "author_position": 2},
+                    ],
+                },
+                actor_faculty=f_c,
+                actor_user=u_c,
+                ingestion_mode="DISCOVERY_IMPORT",
+                confirmed_publication_id=pub.id,
+                actor_author_position=1,
+            )
+
+        # 4. Existing faculty association already present -> no duplicate created
+        res_dup = ingest_publication_candidate(
+            candidate={
+                "title": "Reordered Author Integrity Paper",
+                "doi": "10.1000/order.1",
+                "publication_year": 2024,
+                "authors": [
+                    {"author_name": "Alice Sharma", "author_position": 1},
+                    {"author_name": "Bob Mehta", "author_position": 2},
+                ],
+            },
+            actor_faculty=self.f_a,
+            actor_user=self.u_a,
+            ingestion_mode="DISCOVERY_IMPORT",
+            confirmed_publication_id=pub.id,
+            actor_author_position=1,
         )
-        PublicationAuthor.objects.create(
-            publication=fuzzy_pub, faculty=None, author_name="External One", author_position=1
-        )
+        self.assertEqual(res_dup["action"], "REUSED")
+        self.assertEqual(PublicationAuthor.objects.filter(publication=pub, faculty=self.f_a).count(), 1)
+
+    def test_automatic_import_publication_date_validation(self):
+        import datetime
 
         self.client.force_authenticate(user=self.u_a)
-        cand_fuzzy = {
-            "title": "Deep Graph Network",
-            "publication_year": 2024,
-            "venue_name": "ICML",
-            "authors": [
-                {"name": "Alice Sharma", "author_position": 1},
-                # Tampered arbitrary faculty_profile_id for f_amb1 must be ignored by server!
-                {"name": "Random Collaborator", "author_position": 2, "faculty_profile_id": str(self.f_amb1.id)},
-            ],
-        }
 
-        # 1. Arbitrary unrelated publication UUID in confirmed_matches -> 400
-        res_arb = self.client.post(
+        # Valid ISO date, null date, and absent publication_date key succeed
+        res_valid = self.client.post(
             "/api/v1/discovery/faculty-works/import/",
             {
-                "candidates": [cand_fuzzy],
-                "confirmed_matches": {"0": str(unrelated_pub.id)},
-                "author_positions": {"0": 1},
+                "candidates": [
+                    {
+                        "title": "Valid ISO Date Paper",
+                        "publication_year": 2024,
+                        "publication_date": "2024-05-10",
+                        "authors": [{"name": "Alice Sharma", "author_position": 1}],
+                    },
+                    {
+                        "title": "Null Date Paper",
+                        "publication_year": 2024,
+                        "publication_date": None,
+                        "authors": [{"name": "Alice Sharma", "author_position": 1}],
+                    },
+                    {
+                        "title": "Absent Date Key Paper",
+                        "publication_year": 2024,
+                        "authors": [{"name": "Alice Sharma", "author_position": 1}],
+                    },
+                ],
+                "author_positions": {"0": 1, "1": 1, "2": 1},
             },
             format="json",
         )
-        self.assertEqual(res_arb.status_code, 400)
-
-        # 2. Nonexistent UUID in confirmed_matches -> 400
-        res_missing = self.client.post(
-            "/api/v1/discovery/faculty-works/import/",
-            {
-                "candidates": [cand_fuzzy],
-                "confirmed_matches": {"0": str(uuid.uuid4())},
-                "author_positions": {"0": 1},
-            },
-            format="json",
+        self.assertEqual(res_valid.status_code, 200)
+        self.assertEqual(res_valid.data["summary"]["created_publications"], 3)
+        self.assertEqual(
+            Publication.objects.get(title="Valid ISO Date Paper").publication_date,
+            datetime.date(2024, 5, 10),
         )
-        self.assertEqual(res_missing.status_code, 400)
+        self.assertIsNone(Publication.objects.get(title="Null Date Paper").publication_date)
+        self.assertIsNone(Publication.objects.get(title="Absent Date Key Paper").publication_date)
 
-        # 3. confirmed_new_indices creates distinct publication AND strips tampered faculty_profile_id
-        #    while batch continues even if another item is invalid
-        bad_cand = {"title": "", "publication_year": 2024, "authors": [{"name": "Alice Sharma"}]}
-        res_batch = self.client.post(
+        # Invalid format and impossible calendar dates produce item-level ERROR without 500
+        res_bad_dates = self.client.post(
             "/api/v1/discovery/faculty-works/import/",
             {
-                "candidates": [cand_fuzzy, bad_cand],
-                "confirmed_new_indices": [0],
+                "candidates": [
+                    {
+                        "title": "Malformed Date Paper",
+                        "publication_year": 2024,
+                        "publication_date": "10/05/2024",
+                        "authors": [{"name": "Alice Sharma", "author_position": 1}],
+                    },
+                    {
+                        "title": "Impossible Calendar Date Paper",
+                        "publication_year": 2024,
+                        "publication_date": "2024-02-30",
+                        "authors": [{"name": "Alice Sharma", "author_position": 1}],
+                    },
+                ],
                 "author_positions": {"0": 1, "1": 1},
             },
             format="json",
         )
-        self.assertEqual(res_batch.status_code, 200)
-        self.assertEqual(res_batch.data["summary"]["created_publications"], 1)
-        self.assertEqual(res_batch.data["summary"]["errors"], 1)
-
-        created_pub = Publication.objects.get(title="Deep Graph Network")
-        self.assertTrue(PublicationAuthor.objects.filter(publication=created_pub, faculty=self.f_a).exists())
-        # Tampered f_amb1 was NOT attached!
-        self.assertFalse(PublicationAuthor.objects.filter(publication=created_pub, faculty=self.f_amb1).exists())
+        self.assertEqual(res_bad_dates.status_code, 200)
+        self.assertEqual(res_bad_dates.data["summary"]["errors"], 2)
+        self.assertFalse(Publication.objects.filter(title="Malformed Date Paper").exists())
+        self.assertFalse(Publication.objects.filter(title="Impossible Calendar Date Paper").exists())

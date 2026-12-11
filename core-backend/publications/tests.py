@@ -1546,7 +1546,7 @@ class DiscoveryImportTests(TestCase):
         PublicationAuthor.objects.create(
             publication=pub_doi,
             faculty=None,
-            author_name="Slot One",
+            author_name="Dr. Importer A",
             author_position=1,
             approval_status=None,
         )
@@ -1558,7 +1558,7 @@ class DiscoveryImportTests(TestCase):
         PublicationAuthor.objects.create(
             publication=pub_ty,
             faculty=None,
-            author_name="Candidate Slot One",
+            author_name="Dr. Importer A",
             author_position=1,
             approval_status=None,
         )
@@ -2020,7 +2020,7 @@ class Module6HardeningRegressionTests(TestCase):
             title="Existing DOI Explicit ID", doi="10.4321/EXPLICIT", publication_year=2024
         )
         PublicationAuthor.objects.create(
-            publication=pub_doi, faculty=None, author_name="Slot 1", author_position=1
+            publication=pub_doi, faculty=None, author_name="Dr. Hardening A", author_position=1
         )
         res_doi = self.client.post(
             "/api/v1/discovery/import/",
@@ -2048,7 +2048,7 @@ class Module6HardeningRegressionTests(TestCase):
         # 3. Confirmed TITLE_YEAR_CANDIDATE with explicit importer faculty_profile_id
         pub_ty = Publication.objects.create(title="Existing TY Explicit ID", publication_year=2023)
         PublicationAuthor.objects.create(
-            publication=pub_ty, faculty=None, author_name="Slot 1", author_position=1
+            publication=pub_ty, faculty=None, author_name="Dr. Hardening A", author_position=1
         )
         res_ty = self.client.post(
             "/api/v1/discovery/import/",
@@ -2655,7 +2655,7 @@ class Module7PublicationSearchAndFilterTests(TestCase):
             title="DOI Reuse Target", doi="10.9090/PREVAL", publication_year=2024
         )
         PublicationAuthor.objects.create(
-            publication=pub_doi, faculty=None, author_name="Slot 1", author_position=1
+            publication=pub_doi, faculty=None, author_name="Dr. Hardening A", author_position=1
         )
         pub_ty = Publication.objects.create(
             title="TY Reuse Target", publication_year=2023

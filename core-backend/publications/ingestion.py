@@ -171,6 +171,7 @@ def _link_or_preserve_faculty_on_reused_pub(
     faculty_profile: FacultyProfile,
     author_position: int | None,
     new_approval_status: str,
+    expected_author_name: str | None = None,
 ) -> tuple[PublicationAuthor | None, bool]:
     """Preserve an existing (publication, faculty) row or link an unlinked slot without resetting state."""
     existing = (
@@ -208,6 +209,19 @@ def _link_or_preserve_faculty_on_reused_pub(
                 )
             }
         )
+
+    if expected_author_name is not None:
+        norm_expected = normalize_person_name(expected_author_name)
+        norm_existing = normalize_person_name(pos_row.author_name)
+        if not norm_expected or not norm_existing or norm_expected != norm_existing:
+            raise ValidationError(
+                {
+                    "author_position": (
+                        f"Candidate author '{expected_author_name}' does not match canonical author "
+                        f"'{pos_row.author_name}' at position {author_position}."
+                    )
+                }
+            )
 
     pos_row.faculty = faculty_profile
     pos_row.approval_status = new_approval_status
@@ -491,11 +505,17 @@ def ingest_publication_candidate(
                         candidate=candidate,
                         actor_user=actor_user,
                     )
+                expected_actor_name = (
+                    normalized_authors[actor_author_position - 1]["author_name"]
+                    if actor_author_position is not None
+                    else None
+                )
                 assoc, created = _link_or_preserve_faculty_on_reused_pub(
                     publication=pub,
                     faculty_profile=actor_faculty,
                     author_position=actor_author_position,
                     new_approval_status=actor_approval_status,
+                    expected_author_name=expected_actor_name,
                 )
                 co_created, co_preserved, ambiguous_authors = _reconcile_coauthors_on_reused_pub(
                     publication=pub,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import re
 import uuid
 from typing import Any
@@ -1424,12 +1425,31 @@ def _sanitize_works_candidate(raw_cand: dict[str, Any]) -> dict[str, Any]:
     if length_errors:
         raise ValidationError({"candidates": length_errors})
 
+    raw_pub_date = raw_cand.get("publication_date")
+    parsed_pub_date: datetime.date | None = None
+    if raw_pub_date is not None:
+        if isinstance(raw_pub_date, datetime.datetime) or isinstance(raw_pub_date, bool):
+            raise ValidationError({"publication_date": "publication_date must be a valid YYYY-MM-DD date."})
+        if isinstance(raw_pub_date, datetime.date):
+            parsed_pub_date = raw_pub_date
+        elif isinstance(raw_pub_date, str):
+            cleaned_date = raw_pub_date.strip()
+            if cleaned_date:
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned_date):
+                    raise ValidationError({"publication_date": "publication_date must use YYYY-MM-DD format."})
+                try:
+                    parsed_pub_date = datetime.date.fromisoformat(cleaned_date)
+                except ValueError as exc:
+                    raise ValidationError({"publication_date": "publication_date is not a valid calendar date."}) from exc
+        else:
+            raise ValidationError({"publication_date": "publication_date must be a valid YYYY-MM-DD date."})
+
     return {
         "title": title,
         "doi": doi,
         "abstract": raw_cand.get("abstract") if isinstance(raw_cand.get("abstract"), str) else None,
         "publication_year": pub_year,
-        "publication_date": raw_cand.get("publication_date"),
+        "publication_date": parsed_pub_date,
         "venue_name": venue_name,
         "venue_type": venue_type,
         "publisher": publisher,
