@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -14,16 +13,82 @@ from .models import Publication, PublicationAuthor
 from .services import normalize_doi, normalize_title
 
 
-def _extract_surname_counts(author_names: list[str]) -> tuple[Counter[str], int]:
-    """Return a multiset of normalized surnames and total valid author count."""
-    surnames: Counter[str] = Counter()
-    total = 0
+def _normalize_author_list(author_names: list[str]) -> list[str]:
+    """Normalize non-empty author names while preserving order and multiplicity."""
+    normalized: list[str] = []
     for name in author_names:
         norm = normalize_person_name(name)
         if norm:
-            surnames[norm.split()[-1]] += 1
-            total += 1
-    return surnames, total
+            normalized.append(norm)
+    return normalized
+
+
+def _is_defensible_author_variant(norm_a: str, norm_b: str) -> bool:
+    """Match exact full names or defensible first/middle initial variants (never surname-only)."""
+    if norm_a == norm_b:
+        return True
+    a_tokens = norm_a.split()
+    b_tokens = norm_b.split()
+    if len(a_tokens) < 2 or len(b_tokens) < 2:
+        return False
+    # Require identical surname
+    if a_tokens[-1] != b_tokens[-1]:
+        return False
+
+    # First name must either match exactly or be a defensible initial match
+    first_a, first_b = a_tokens[0], b_tokens[0]
+    first_ok = first_a == first_b or (
+        (len(first_a) == 1 or len(first_b) == 1) and first_a[0] == first_b[0]
+    )
+    if not first_ok:
+        return False
+
+    # Check middle tokens/initials when both names include middle components
+    mid_a, mid_b = a_tokens[1:-1], b_tokens[1:-1]
+    if mid_a and mid_b:
+        if len(mid_a) != len(mid_b):
+            return False
+        for ma, mb in zip(mid_a, mid_b):
+            if ma != mb and not ((len(ma) == 1 or len(mb) == 1) and ma[0] == mb[0]):
+                return False
+    return True
+
+
+def _count_compatible_authors(cand_names: list[str], pub_names: list[str]) -> tuple[int, int]:
+    """One-to-one conservative author matching returning (exact_matches, initial_variant_matches)."""
+    if not cand_names or not pub_names:
+        return 0, 0
+    remaining_pub = list(range(len(pub_names)))
+    exact_matched = 0
+    variant_matched = 0
+    unmatched_cand: list[int] = []
+
+    # Pass 1: exact normalized full-name matches
+    for c_idx, c_norm in enumerate(cand_names):
+        found_pos = None
+        for pos, p_idx in enumerate(remaining_pub):
+            if c_norm == pub_names[p_idx]:
+                found_pos = pos
+                break
+        if found_pos is not None:
+            remaining_pub.pop(found_pos)
+            exact_matched += 1
+        else:
+            unmatched_cand.append(c_idx)
+
+    # Pass 2: defensible initial/middle-name variants (cannot independently establish safe reuse)
+    for c_idx in unmatched_cand:
+        c_norm = cand_names[c_idx]
+        found_pos = None
+        for pos, p_idx in enumerate(remaining_pub):
+            if _is_defensible_author_variant(c_norm, pub_names[p_idx]):
+                found_pos = pos
+                break
+        if found_pos is not None:
+            remaining_pub.pop(found_pos)
+            variant_matched += 1
+
+    return exact_matched, variant_matched
 
 
 def _serialize_dedup_candidate(pub: Publication) -> dict[str, Any]:
@@ -65,7 +130,9 @@ def classify_publication_candidate(
         for a in (candidate.get("authors") or [])
         if isinstance(a, dict)
     ]
-    cand_surnames, cand_total = _extract_surname_counts([n for n in cand_author_names if n])
+    cand_norm_authors = _normalize_author_list(cand_author_names)
+    cand_total = len(cand_norm_authors)
+    norm_cand_venue = normalize_title(candidate.get("venue_name"))
 
     pubs = (
         existing_publications
@@ -98,14 +165,28 @@ def classify_publication_candidate(
                 continue
             if pub.normalized_title != norm_title or pub.publication_year != pub_year:
                 continue
-            pub_surnames, pub_total = _extract_surname_counts(
-                [a.author_name for a in pub.authors.all()]
+            norm_pub_venue = normalize_title(pub.venue_name)
+            if norm_cand_venue and norm_pub_venue:
+                if norm_cand_venue != norm_pub_venue:
+                    # Clearly conflicting venues prevent strong automatic reuse
+                    continue
+                required_author_overlap = 0.5
+            else:
+                # Missing venue data is never treated as proof of compatibility;
+                # require complete (100%) compatible author match.
+                required_author_overlap = 1.0
+
+            pub_norm_authors = _normalize_author_list(
+                [a.author_name for a in sorted(pub.authors.all(), key=lambda a: a.author_position)]
             )
+            pub_total = len(pub_norm_authors)
             if pub_total == 0:
                 continue
-            matched_count = sum((cand_surnames & pub_surnames).values())
-            overlap = matched_count / max(cand_total, pub_total)
-            if overlap >= 0.5:
+            exact_matched, _variant_matched = _count_compatible_authors(
+                cand_norm_authors, pub_norm_authors
+            )
+            exact_overlap = exact_matched / max(cand_total, pub_total)
+            if exact_overlap >= required_author_overlap:
                 strong_matches.append(pub)
 
     if len(strong_matches) == 1:
@@ -118,8 +199,8 @@ def classify_publication_candidate(
             "safe_to_reuse": True,
             "requires_review": False,
             "reason": (
-                "Exact normalized title, matching publication year, no DOI conflict, "
-                "and >=50% author surname overlap."
+                "Exact normalized title, matching publication year, no DOI or venue conflict, "
+                "and sufficient exact normalized full-name author match."
             ),
         }
     if len(strong_matches) > 1:
@@ -259,7 +340,8 @@ def merge_publications(
     target_authors = [a for a in locked_authors if a.publication_id == target_pub.id]
     source_authors = [a for a in locked_authors if a.publication_id == source_pub.id]
 
-    target_faculty_ids = {a.faculty_id for a in target_authors if a.faculty_id is not None}
+    target_faculty_map = {a.faculty_id: a for a in target_authors if a.faculty_id is not None}
+    target_faculty_ids = set(target_faculty_map.keys())
     target_norm_names = {
         normalize_person_name(a.author_name)
         for a in target_authors
@@ -275,7 +357,38 @@ def merge_publications(
     for src_author in source_authors:
         if src_author.faculty_id is not None:
             if src_author.faculty_id in target_faculty_ids:
-                # Case A: Keep target association and its exact approval_status/is_removed
+                # Case A: Keep target association and its exact approval_status/is_removed.
+                # Also remove any unique duplicate unlinked external slot on target with the
+                # same normalized full name.
+                target_linked = target_faculty_map[src_author.faculty_id]
+                candidate_names = {
+                    n
+                    for n in (
+                        normalize_person_name(target_linked.author_name),
+                        normalize_person_name(src_author.author_name),
+                    )
+                    if n
+                }
+                dup_ext_slots = [
+                    a
+                    for a in target_authors
+                    if a.faculty_id is None
+                    and normalize_person_name(a.author_name) in candidate_names
+                ]
+                if len(dup_ext_slots) > 1:
+                    raise ValidationError(
+                        {
+                            "authors": (
+                                f"Multiple unlinked external author slots on target match "
+                                f"'{target_linked.author_name}'; resolve ambiguity before merging."
+                            )
+                        }
+                    )
+                if len(dup_ext_slots) == 1:
+                    dup_slot = dup_ext_slots[0]
+                    target_authors.remove(dup_slot)
+                    dup_slot.delete()
+                    removed_duplicate_author_count += 1
                 src_author.delete()
                 preserved_faculty_count += 1
                 removed_duplicate_author_count += 1

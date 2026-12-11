@@ -359,8 +359,20 @@ class DeduplicationAndMergePhase6Tests(TestCase):
         self.assertEqual(r1["classification"], "EXACT_DOI_MATCH")
         self.assertTrue(r1["safe_to_reuse"])
 
-        # Tier 2: Strong bibliographic match (no DOI, exact title+year, >=50% author overlap)
+        # Tier 2: Strong bibliographic match (no DOI, exact title+year, exact normalized full-name authors)
         r2 = classify_publication_candidate(
+            {
+                "title": "Graph Neural Networks for Citations!",
+                "doi": None,
+                "publication_year": 2024,
+                "authors": [{"name": "Alice Sharma"}, {"name": "John External"}],
+            }
+        )
+        self.assertEqual(r2["classification"], "STRONG_BIBLIOGRAPHIC_MATCH")
+        self.assertTrue(r2["safe_to_reuse"])
+
+        # Initial-only variants must NOT establish safe automatic reuse
+        r2_initials = classify_publication_candidate(
             {
                 "title": "Graph Neural Networks for Citations!",
                 "doi": None,
@@ -368,8 +380,9 @@ class DeduplicationAndMergePhase6Tests(TestCase):
                 "authors": [{"name": "A. Sharma"}, {"name": "J. External"}],
             }
         )
-        self.assertEqual(r2["classification"], "STRONG_BIBLIOGRAPHIC_MATCH")
-        self.assertTrue(r2["safe_to_reuse"])
+        self.assertEqual(r2_initials["classification"], "FUZZY_DUPLICATE_CANDIDATE")
+        self.assertFalse(r2_initials["safe_to_reuse"])
+        self.assertTrue(r2_initials["requires_review"])
 
         # Insufficient author overlap -> FUZZY_DUPLICATE_CANDIDATE
         r_low = classify_publication_candidate(
@@ -869,3 +882,328 @@ class Batch2RemediationRegressionTests(TestCase):
         self.assertEqual(err_res.status_code, 400)
         self.assertTrue(Publication.objects.filter(id=source_ambig.id).exists())
         self.assertEqual(PublicationAuthor.objects.filter(publication=target_ambig).count(), 2)
+
+    def test_strong_match_rejects_surname_coincidence_and_enforces_venue_compatibility(self):
+        pub_venue = Publication.objects.create(
+            title="Federated Learning Systems",
+            publication_year=2024,
+            venue_name="IEEE Access",
+            metadata_source=MetadataSource.MANUAL,
+        )
+        PublicationAuthor.objects.create(
+            publication=pub_venue, faculty=self.f1, author_name="Alice Smith", author_position=1, approval_status=ApprovalStatus.APPROVED
+        )
+        PublicationAuthor.objects.create(
+            publication=pub_venue, faculty=None, author_name="Bob Jones", author_position=2, approval_status=None
+        )
+
+        # 1. Same surnames, different full names -> must NOT be STRONG_BIBLIOGRAPHIC_MATCH
+        res_diff_first = classify_publication_candidate(
+            {
+                "title": "Federated Learning Systems",
+                "doi": None,
+                "publication_year": 2024,
+                "venue_name": "IEEE Access",
+                "authors": [{"name": "Carol Smith"}, {"name": "David Jones"}],
+            }
+        )
+        self.assertEqual(res_diff_first["classification"], "FUZZY_DUPLICATE_CANDIDATE")
+        self.assertFalse(res_diff_first["safe_to_reuse"])
+
+        # 2. Repeated surnames, different authors -> must NOT be STRONG_BIBLIOGRAPHIC_MATCH
+        pub_rep = Publication.objects.create(
+            title="Repeated Surnames Study",
+            publication_year=2023,
+            venue_name="ICML",
+            metadata_source=MetadataSource.MANUAL,
+        )
+        PublicationAuthor.objects.create(publication=pub_rep, faculty=None, author_name="Alice Smith", author_position=1)
+        PublicationAuthor.objects.create(publication=pub_rep, faculty=None, author_name="Bob Smith", author_position=2)
+        res_rep = classify_publication_candidate(
+            {
+                "title": "Repeated Surnames Study",
+                "doi": None,
+                "publication_year": 2023,
+                "venue_name": "ICML",
+                "authors": [{"name": "Carol Smith"}, {"name": "David Smith"}],
+            }
+        )
+        self.assertEqual(res_rep["classification"], "FUZZY_DUPLICATE_CANDIDATE")
+        self.assertFalse(res_rep["safe_to_reuse"])
+
+        # 3. Matching full authors + compatible venue -> STRONG_BIBLIOGRAPHIC_MATCH
+        res_match = classify_publication_candidate(
+            {
+                "title": "Federated Learning Systems",
+                "doi": None,
+                "publication_year": 2024,
+                "venue_name": "IEEE Access",
+                "authors": [{"name": "Bob Jones"}, {"name": "Alice Smith"}],  # order-independent
+            }
+        )
+        self.assertEqual(res_match["classification"], "STRONG_BIBLIOGRAPHIC_MATCH")
+        self.assertTrue(res_match["safe_to_reuse"])
+
+        # 4. Conflicting venues -> must NOT qualify for automatic strong reuse
+        res_venue_conflict = classify_publication_candidate(
+            {
+                "title": "Federated Learning Systems",
+                "doi": None,
+                "publication_year": 2024,
+                "venue_name": "ACM Computing Surveys",
+                "authors": [{"name": "Alice Smith"}, {"name": "Bob Jones"}],
+            }
+        )
+        self.assertEqual(res_venue_conflict["classification"], "FUZZY_DUPLICATE_CANDIDATE")
+        self.assertFalse(res_venue_conflict["safe_to_reuse"])
+
+        # 5. Missing venue: partial (50%) author match is insufficient -> requires 100%
+        res_missing_venue_partial = classify_publication_candidate(
+            {
+                "title": "Federated Learning Systems",
+                "doi": None,
+                "publication_year": 2024,
+                "venue_name": None,
+                "authors": [{"name": "Alice Smith"}, {"name": "Other Author"}],
+            }
+        )
+        self.assertEqual(res_missing_venue_partial["classification"], "FUZZY_DUPLICATE_CANDIDATE")
+        self.assertFalse(res_missing_venue_partial["safe_to_reuse"])
+
+        res_missing_venue_full = classify_publication_candidate(
+            {
+                "title": "Federated Learning Systems",
+                "doi": None,
+                "publication_year": 2024,
+                "venue_name": None,
+                "authors": [{"name": "Alice Smith"}, {"name": "Bob Jones"}],
+            }
+        )
+        self.assertEqual(res_missing_venue_full["classification"], "STRONG_BIBLIOGRAPHIC_MATCH")
+
+    def test_merge_target_linked_plus_duplicate_external_slot_and_ambiguous_rollback(self):
+        target = Publication.objects.create(
+            title="Duplicate External Cleanup Target",
+            publication_year=2024,
+            metadata_source=MetadataSource.MANUAL,
+        )
+        PublicationAuthor.objects.create(
+            publication=target,
+            faculty=self.f1,
+            author_name="Brijesh S. Bhatt",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=True,
+        )
+        PublicationAuthor.objects.create(
+            publication=target,
+            faculty=None,
+            author_name="Dr. Brijesh S. Bhatt",
+            author_position=2,
+            approval_status=None,
+        )
+        PublicationAuthor.objects.create(
+            publication=target,
+            faculty=None,
+            author_name="External Coauthor",
+            author_position=3,
+            approval_status=None,
+        )
+
+        source = Publication.objects.create(
+            title="Duplicate External Cleanup Source",
+            publication_year=2024,
+            metadata_source=MetadataSource.OPENALEX,
+        )
+        PublicationAuthor.objects.create(
+            publication=source,
+            faculty=self.f1,
+            author_name="Brijesh S. Bhatt",
+            author_position=1,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=False,
+        )
+
+        res = merge_publications(
+            source_publication_id=source.id,
+            target_publication_id=target.id,
+            user=self.super_admin,
+        )
+        self.assertEqual(res["preserved_target_faculty_count"], 1)
+        self.assertFalse(Publication.objects.filter(id=source.id).exists())
+        f1_link = PublicationAuthor.objects.get(publication=target, faculty=self.f1)
+        self.assertEqual(f1_link.approval_status, ApprovalStatus.APPROVED)
+        self.assertTrue(f1_link.is_removed)
+        ext_names = list(
+            PublicationAuthor.objects.filter(publication=target, faculty__isnull=True)
+            .order_by("author_position")
+            .values_list("author_name", flat=True)
+        )
+        self.assertEqual(ext_names, ["External Coauthor"])
+
+        # Multiple ambiguous matching external slots on target when f1 is on both -> rollback
+        target_amb = Publication.objects.create(
+            title="Ambig Case A Target",
+            publication_year=2024,
+            venue_name="Target Venue",
+            metadata_source=MetadataSource.MANUAL,
+        )
+        PublicationAuthor.objects.create(
+            publication=target_amb,
+            faculty=self.f1,
+            author_name="Brijesh S. Bhatt",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=True,
+        )
+        PublicationAuthor.objects.create(
+            publication=target_amb,
+            faculty=None,
+            author_name="Brijesh S. Bhatt",
+            author_position=2,
+            approval_status=None,
+            is_removed=False,
+        )
+        PublicationAuthor.objects.create(
+            publication=target_amb,
+            faculty=None,
+            author_name="Dr. Brijesh S. Bhatt",
+            author_position=3,
+            approval_status=None,
+            is_removed=False,
+        )
+        source_amb = Publication.objects.create(
+            title="Ambig Case A Source",
+            publication_year=2024,
+            abstract="Source abstract should not copy on rollback",
+            venue_name="Source Venue",
+            metadata_source=MetadataSource.OPENALEX,
+        )
+        PublicationAuthor.objects.create(
+            publication=source_amb,
+            faculty=self.f1,
+            author_name="Brijesh S. Bhatt",
+            author_position=1,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=False,
+        )
+
+        before_target_meta = (target_amb.title, target_amb.abstract, target_amb.venue_name, target_amb.last_updated_by_id)
+        before_source_meta = (source_amb.title, source_amb.abstract, source_amb.venue_name, source_amb.last_updated_by_id)
+        before_target_authors = list(
+            PublicationAuthor.objects.filter(publication=target_amb)
+            .order_by("author_position")
+            .values_list("id", "faculty_id", "author_name", "author_position", "approval_status", "is_removed")
+        )
+        before_source_authors = list(
+            PublicationAuthor.objects.filter(publication=source_amb)
+            .order_by("author_position")
+            .values_list("id", "faculty_id", "author_name", "author_position", "approval_status", "is_removed")
+        )
+
+        self.client.force_authenticate(user=self.super_admin)
+        err = self.client.post(
+            "/api/v1/publications/merge/",
+            {"source_publication_id": str(source_amb.id), "target_publication_id": str(target_amb.id)},
+            format="json",
+        )
+        self.assertEqual(err.status_code, 400)
+
+        target_amb.refresh_from_db()
+        source_amb.refresh_from_db()
+        self.assertEqual(
+            (target_amb.title, target_amb.abstract, target_amb.venue_name, target_amb.last_updated_by_id),
+            before_target_meta,
+        )
+        self.assertEqual(
+            (source_amb.title, source_amb.abstract, source_amb.venue_name, source_amb.last_updated_by_id),
+            before_source_meta,
+        )
+        self.assertEqual(
+            list(
+                PublicationAuthor.objects.filter(publication=target_amb)
+                .order_by("author_position")
+                .values_list("id", "faculty_id", "author_name", "author_position", "approval_status", "is_removed")
+            ),
+            before_target_authors,
+        )
+        self.assertEqual(
+            list(
+                PublicationAuthor.objects.filter(publication=source_amb)
+                .order_by("author_position")
+                .values_list("id", "faculty_id", "author_name", "author_position", "approval_status", "is_removed")
+            ),
+            before_source_authors,
+        )
+
+    def test_initial_only_and_mixed_author_matches_require_review(self):
+        pub_single = Publication.objects.create(
+            title="Initial Only Verification Paper",
+            publication_year=2024,
+            venue_name="IEEE Access",
+            metadata_source=MetadataSource.MANUAL,
+        )
+        PublicationAuthor.objects.create(
+            publication=pub_single, faculty=None, author_name="John Smith", author_position=1
+        )
+
+        # A. Initial-only match ("J Smith" vs "John Smith") -> FUZZY_DUPLICATE_CANDIDATE
+        res_init = classify_publication_candidate(
+            {
+                "title": "Initial Only Verification Paper",
+                "doi": None,
+                "publication_year": 2024,
+                "venue_name": "IEEE Access",
+                "authors": [{"name": "J Smith"}],
+            }
+        )
+        self.assertEqual(res_init["classification"], "FUZZY_DUPLICATE_CANDIDATE")
+        self.assertFalse(res_init["safe_to_reuse"])
+        self.assertTrue(res_init["requires_review"])
+
+        # C. Mixed exact + initial-only matches where strong match depends on initial-only -> review required
+        pub_mixed = Publication.objects.create(
+            title="Mixed Exact And Initial Paper",
+            publication_year=2024,
+            venue_name=None,  # Missing venue requires 100% exact author match
+            metadata_source=MetadataSource.MANUAL,
+        )
+        PublicationAuthor.objects.create(publication=pub_mixed, faculty=None, author_name="Alice Brown", author_position=1)
+        PublicationAuthor.objects.create(publication=pub_mixed, faculty=None, author_name="John Smith", author_position=2)
+
+        res_mixed_missing_venue = classify_publication_candidate(
+            {
+                "title": "Mixed Exact And Initial Paper",
+                "doi": None,
+                "publication_year": 2024,
+                "venue_name": None,
+                "authors": [{"name": "Alice Brown"}, {"name": "J Smith"}],
+            }
+        )
+        self.assertEqual(res_mixed_missing_venue["classification"], "FUZZY_DUPLICATE_CANDIDATE")
+        self.assertFalse(res_mixed_missing_venue["safe_to_reuse"])
+        self.assertTrue(res_mixed_missing_venue["requires_review"])
+
+        # Also with 3 authors + venue: 1 exact (1/3 = 33%) + 1 initial-only (would be 2/3 if counted) -> NOT strong
+        pub_mixed_3 = Publication.objects.create(
+            title="Three Author Mixed Initial Paper",
+            publication_year=2024,
+            venue_name="ICML",
+            metadata_source=MetadataSource.MANUAL,
+        )
+        PublicationAuthor.objects.create(publication=pub_mixed_3, faculty=None, author_name="Alice Brown", author_position=1)
+        PublicationAuthor.objects.create(publication=pub_mixed_3, faculty=None, author_name="John Smith", author_position=2)
+        PublicationAuthor.objects.create(publication=pub_mixed_3, faculty=None, author_name="Carol White", author_position=3)
+
+        res_mixed_3 = classify_publication_candidate(
+            {
+                "title": "Three Author Mixed Initial Paper",
+                "doi": None,
+                "publication_year": 2024,
+                "venue_name": "ICML",
+                "authors": [{"name": "Alice Brown"}, {"name": "J Smith"}, {"name": "Other Person"}],
+            }
+        )
+        self.assertEqual(res_mixed_3["classification"], "FUZZY_DUPLICATE_CANDIDATE")
+        self.assertFalse(res_mixed_3["safe_to_reuse"])
+        self.assertTrue(res_mixed_3["requires_review"])
