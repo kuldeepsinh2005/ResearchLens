@@ -9,9 +9,12 @@ from urllib.parse import quote
 
 import httpx
 from django.conf import settings
+from rest_framework.exceptions import ValidationError as DrfValidationError
+
+from faculty.identifiers import normalize_openalex_id, normalize_orcid
 
 from .models import MetadataSource, VenueType
-from .services import normalize_doi
+from .services import normalize_doi, normalize_title
 
 PROVIDER_TIMEOUT_SECONDS = 8.0
 MAX_QUERY_RESULTS = 5
@@ -148,6 +151,8 @@ class CrossrefClient:
 
         if response.status_code == 404:
             return [], None
+        if response.status_code == 429:
+            return [], "Crossref rate limit exceeded (HTTP 429)."
         if response.status_code >= 400:
             return [], f"Crossref returned HTTP {response.status_code}."
 
@@ -226,9 +231,19 @@ class CrossrefClient:
                 name = _clean_str(entry.get("name"))
                 full_name = " ".join(part for part in (given, family) if part) or name
                 if full_name:
+                    raw_author_orcid = _clean_str(entry.get("ORCID"))
+                    author_orcid = None
+                    if raw_author_orcid:
+                        try:
+                            author_orcid = normalize_orcid(raw_author_orcid)
+                        except DrfValidationError:
+                            author_orcid = None
                     authors.append(
                         {
+                            "name": full_name,
                             "author_name": full_name,
+                            "author_openalex_id": None,
+                            "author_orcid": author_orcid,
                             "author_position": len(authors) + 1,
                         }
                     )
@@ -293,6 +308,8 @@ class OpenAlexClient:
 
         if response.status_code == 404:
             return [], None
+        if response.status_code == 429:
+            return [], "OpenAlex rate limit exceeded (HTTP 429)."
         if response.status_code >= 400:
             return [], f"OpenAlex returned HTTP {response.status_code}."
 
@@ -379,9 +396,36 @@ class OpenAlexClient:
                 if not display_name:
                     display_name = _clean_str(entry.get("raw_author_name"))
                 if display_name:
+                    raw_oa_id = (
+                        _clean_str(author_obj.get("id"))
+                        if isinstance(author_obj, dict)
+                        else None
+                    )
+                    author_oa_id = None
+                    if raw_oa_id:
+                        try:
+                            author_oa_id = normalize_openalex_id(raw_oa_id)
+                        except DrfValidationError:
+                            author_oa_id = None
+
+                    raw_orcid = (
+                        _clean_str(author_obj.get("orcid"))
+                        if isinstance(author_obj, dict)
+                        else None
+                    )
+                    author_orcid = None
+                    if raw_orcid:
+                        try:
+                            author_orcid = normalize_orcid(raw_orcid)
+                        except DrfValidationError:
+                            author_orcid = None
+
                     authors.append(
                         {
+                            "name": display_name,
                             "author_name": display_name,
+                            "author_openalex_id": author_oa_id,
+                            "author_orcid": author_orcid,
                             "author_position": len(authors) + 1,
                         }
                     )
@@ -402,6 +446,146 @@ class OpenAlexClient:
             "source_url": source_url,
             "metadata_source": MetadataSource.OPENALEX,
             "authors": authors,
+        }
+
+    def fetch_author_works(
+        self,
+        *,
+        openalex_id: str | None = None,
+        orcid: str | None = None,
+        per_page: int = 50,
+        max_pages: int = 4,
+    ) -> dict[str, Any]:
+        """Retrieve and normalize OpenAlex works for verified author ID(s) with cursor pagination."""
+        filters: list[str] = []
+        if openalex_id:
+            norm_oa = normalize_openalex_id(openalex_id)
+            filters.append(f"author.id:{norm_oa}")
+        if orcid:
+            norm_orcid = normalize_orcid(orcid)
+            filters.append(f"author.orcid:{norm_orcid}")
+
+        if not filters:
+            return {
+                "candidates": [],
+                "warnings": [],
+                "status": "EMPTY",
+                "pages_fetched": 0,
+            }
+
+        mailto = getattr(settings, "OPENALEX_MAILTO", "") or ""
+        deduped: list[dict[str, Any]] = []
+        seen_keys: set[tuple[Any, ...]] = set()
+        warnings: list[str] = []
+        pages_fetched = 0
+        had_failure = False
+
+        for filter_expr in filters:
+            cursor: str | None = "*"
+            for _page in range(max(1, max_pages)):
+                if not cursor:
+                    break
+                params: dict[str, Any] = {
+                    "filter": filter_expr,
+                    "per-page": per_page,
+                    "cursor": cursor,
+                }
+                if mailto:
+                    params["mailto"] = mailto
+
+                try:
+                    with httpx.Client(timeout=self.timeout, headers=self._headers()) as client:
+                        response = client.get(self.BASE_URL, params=params)
+                except httpx.TimeoutException:
+                    warnings.append("OpenAlex author works request timed out.")
+                    had_failure = True
+                    break
+                except httpx.HTTPError:
+                    warnings.append("OpenAlex author works request failed due to a network error.")
+                    had_failure = True
+                    break
+
+                if response.status_code == 429:
+                    warnings.append("OpenAlex rate limit exceeded (HTTP 429).")
+                    had_failure = True
+                    break
+                if response.status_code >= 400:
+                    warnings.append(f"OpenAlex returned HTTP {response.status_code}.")
+                    had_failure = True
+                    break
+
+                try:
+                    payload = response.json()
+                except ValueError:
+                    warnings.append("OpenAlex returned malformed JSON.")
+                    had_failure = True
+                    break
+
+                if not isinstance(payload, dict):
+                    warnings.append("OpenAlex returned an unexpected response structure.")
+                    had_failure = True
+                    break
+
+                results = payload.get("results")
+                if not isinstance(results, list):
+                    warnings.append("OpenAlex returned an unexpected response structure.")
+                    had_failure = True
+                    break
+
+                pages_fetched += 1
+                for item in results:
+                    if not isinstance(item, dict):
+                        continue
+                    candidate = self._normalize_item(item)
+                    if not candidate.get("title"):
+                        continue
+                    norm_doi_val = normalize_doi(candidate.get("doi"))
+                    if norm_doi_val:
+                        dedup_key: tuple[Any, ...] = ("doi", norm_doi_val)
+                    else:
+                        first_author = (
+                            candidate["authors"][0]["author_name"].lower()
+                            if candidate["authors"]
+                            else ""
+                        )
+                        dedup_key = (
+                            "bib",
+                            normalize_title(candidate["title"]),
+                            candidate.get("publication_year"),
+                            first_author,
+                            candidate.get("source_url") or "",
+                        )
+                    if dedup_key not in seen_keys:
+                        seen_keys.add(dedup_key)
+                        deduped.append(candidate)
+
+                if not results:
+                    break
+
+                meta = payload.get("meta")
+                if not isinstance(meta, dict):
+                    warnings.append("OpenAlex pagination metadata missing or invalid.")
+                    had_failure = True
+                    break
+                next_cursor = meta.get("next_cursor")
+                if next_cursor is not None and not isinstance(next_cursor, str):
+                    warnings.append("OpenAlex returned an invalid pagination cursor.")
+                    had_failure = True
+                    break
+                cursor = next_cursor.strip() if isinstance(next_cursor, str) and next_cursor.strip() else None
+
+        if had_failure:
+            status_val = "PARTIAL" if deduped else "FAILED"
+        elif deduped:
+            status_val = "SUCCESS"
+        else:
+            status_val = "EMPTY"
+
+        return {
+            "candidates": deduped,
+            "warnings": list(dict.fromkeys(warnings)),
+            "status": status_val,
+            "pages_fetched": pages_fetched,
         }
 
 

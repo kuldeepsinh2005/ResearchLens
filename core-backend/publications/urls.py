@@ -11,6 +11,7 @@ from .views import (
     PublicationAssociationRestoreView,
     PublicationDetailUpdateView,
     PublicationListView,
+    PublicationMergeView,
 )
 
 app_name = "publications"
@@ -19,6 +20,7 @@ urlpatterns = [
     path("", PublicationListView.as_view(), name="publication-list"),
     path("enrichment/search/", EnrichmentSearchView.as_view(), name="publication-enrichment-search"),
     path("manual-submit/", ManualPublicationSubmitView.as_view(), name="publication-manual-submit"),
+    path("merge/", PublicationMergeView.as_view(), name="publication-merge"),
     path("<uuid:pk>/", PublicationDetailUpdateView.as_view(), name="publication-detail"),
     path("<uuid:pk>/association/approve/", PublicationAssociationApproveView.as_view(), name="publication-assoc-approve"),
     path("<uuid:pk>/association/reject/", PublicationAssociationRejectView.as_view(), name="publication-assoc-reject"),

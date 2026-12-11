@@ -401,3 +401,23 @@ class DiscoveryImportSerializer(DiscoveryPreviewSerializer):
                         f"Position for key '{raw_k}' must be a positive integer."
                     )
         return self._normalize_index_map(value, "author_positions")
+
+
+class FacultyWorksDiscoverySerializer(serializers.Serializer):
+    """Input serializer for read-only automatic faculty works discovery preview."""
+
+    enrich_incomplete = serializers.BooleanField(required=False, default=True)
+
+
+class PublicationMergeSerializer(serializers.Serializer):
+    """Input serializer for confirmed duplicate publication merging."""
+
+    source_publication_id = serializers.UUIDField()
+    target_publication_id = serializers.UUIDField()
+
+    def validate(self, attrs):
+        if attrs["source_publication_id"] == attrs["target_publication_id"]:
+            raise serializers.ValidationError(
+                {"target_publication_id": "Source and target publications must be different."}
+            )
+        return attrs

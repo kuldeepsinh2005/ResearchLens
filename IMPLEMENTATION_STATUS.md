@@ -2,7 +2,7 @@
 
 ## Current phase
 
-**Modules 1–7 + Batch 1 (Phases 0–3: Faculty Scraper, Idempotent Seeding, Researcher Identity) complete — Ready for Batch 2.**
+**Modules 1–7 + Batch 1 (Phases 0–3) + Batch 2 (Phases 4–6: Automated Discovery, Author Identification, Safe Deduplication & Merge) complete.**
 
 This status reflects the current repository progress reported on 2026-12-11. Update this file whenever implementation work is completed.
 
@@ -48,10 +48,16 @@ This status reflects the current repository progress reported on 2026-12-11. Upd
   - **Phase 1 (`scripts/faculty_scraper/`):** Implemented standalone DDU faculty scraper (`scraper.py`, `extractors.py`, `normalizers.py`, `validators.py`, `exporters.py`, `README.md`) exporting `faculty_seed.json`, `faculty_seed.csv`, and `faculty_seed_report.json` (recording `input_file` and `--base-url` traceability) with strict Google Scholar hostname validation, institutional-host-matched official profile URL classification (`www`/non-`www`), strict email boundary regex, ISO 7064 MOD 11-2 ORCID checksum validation, zero DB writes, and `9/9` offline `pytest` tests passing.
   - **Phase 2 (`faculty/management/commands/import_faculty.py`):** Implemented idempotent seeding command with `--dry-run`, `--default-password` (validated non-empty and >= 8 chars), per-record `transaction.atomic()`, `UserManager.create_user()` hashing, inactive department rejection, duplicate normalized email conflict exclusion within the seed file, password/role/department preservation on re-import, and safe optional metadata backfill.
   - **Phase 3 (`faculty/models.py`, `faculty/identifiers.py`, `faculty/serializers.py`, `faculty/views.py`, `faculty/urls.py` & frontend):** Added `FacultyProfile.openalex_id` via migration `faculty.0002_facultyprofile_openalex_id`, `full_name`/`designation` whitespace normalization in `FacultyProfile.clean()`, ORCID (ISO 7064 MOD 11-2 checksum), OpenAlex (`A<digits>`), and Google Scholar (`scholar.google.*/citations?user=`) normalizers/validators, self-service & admin identifier updates, non-mutating `POST /api/v1/faculty/me/identifiers/verify/` and `POST /api/v1/admin/faculty/<id>/verify-identifier/` (`VERIFIED_MATCH`, `UNCERTAIN_MATCH`, `NOT_FOUND`, `LOOKUP_FAILED`) for OpenAlex and ORCID, and frontend identifier editing/verification in `FacultyWorkspacePage.jsx`, `AdminWorkspacePage.jsx`, and `FacultyProfilePage.jsx`.
-- [x] **Validation:** `manage.py check`, `makemigrations --check --dry-run`, `71/71` backend tests (`accounts`, `departments`, `faculty`, `publications`), `9/9` offline `pytest` scraper tests, and `frontend npm run build` passed.
+- [x] **Validation:** `manage.py check`, `makemigrations --check --dry-run`, `81/81` backend tests (`accounts`, `departments`, `faculty`, `publications`), `9/9` offline `pytest` scraper tests, and `frontend npm run build` passed.
+- [x] **Batch 2 — Phases 4–6 (Automated Discovery, Author Identification & Safe Deduplication):**
+  - **Phase 4 (`COMPLETED AND TESTED`):** Extended `OpenAlexClient.fetch_author_works()` (`publications/providers.py`) with `author.id` / `author.orcid` filters, cursor pagination (`per-page=50`, `max_pages=4`), `OPENALEX_MAILTO`, in-memory deduplication, abstract reconstruction, author ORCID/OpenAlex ID extraction, and partial-result warning preservation. Aligned Crossref, OpenAlex, BibTeX, and structured JSON to the shared candidate contract. Added read-only `POST /api/v1/discovery/faculty-works/` (`FacultyWorksDiscoveryPreviewView` + `preview_faculty_works_discovery()`).
+  - **Phase 5 (`COMPLETED AND TESTED`):** Implemented `publications/author_matching.py` (`normalize_person_name()`, `get_active_faculty_profiles()`, `match_authors_to_faculty()`) with the 5-level evidence hierarchy across all active departments (`ORCID` -> `OPENALEX_ID` -> unique `EXACT_NAME` -> `AMBIGUOUS_MATCH` for duplicates/variants/conflicts -> `NO_MATCH` external) and integrated into `preview_discovery_records()` and `preview_faculty_works_discovery()`.
+  - **Phase 6 (`COMPLETED AND TESTED`):** Implemented `publications/deduplication.py` (`classify_publication_candidate()` 4-tier classifier: `EXACT_DOI_MATCH`, `STRONG_BIBLIOGRAPHIC_MATCH`, `FUZZY_DUPLICATE_CANDIDATE`, `NEW`; and transactional `merge_publications()` with `select_for_update()`, non-overwriting metadata fill, exact `approval_status`/`is_removed` preservation, external author reconciliation, `author_position` collision handling, and `on_delete=PROTECT`-safe source deletion). Added `SUPER_ADMIN`-only `POST /api/v1/publications/merge/` (`PublicationMergeView`).
+  - **Batch 2 Verification:** `publications/tests_batch2.py` added 10 new mocked/transactional tests; `manage.py check` (0 issues), `makemigrations --check --dry-run` (no changes), `81/81` backend tests (`python manage.py test -v 2`), and `git diff --check` (clean) passed.
+  - **Known limitations:** Because the 5-table schema stores no `orcid_verified`/`openalex_verified` boolean columns, `POST /api/v1/discovery/faculty-works/` verifies configured identifiers live via `verify_researcher_identifier()` before querying OpenAlex works, while `author_matching.py` matches against stored `FacultyProfile.orcid` / `FacultyProfile.openalex_id` without live per-faculty API calls. Frontend UI for `/discovery/faculty-works/` and `/publications/merge/` is deferred.
 
 ## Upcoming modules
-- Batch 2 — Automated Publication Discovery, Author Matching & Deduplication (planned).
+- Batch 3 — Unified Submission, Legacy Discovery & Follow-on Enhancements (planned).
 
 ## Explicitly deferred
 

@@ -2,11 +2,20 @@
 
 from django.urls import path
 
-from .views import DiscoveryImportView, DiscoveryPreviewView
+from .views import (
+    DiscoveryImportView,
+    DiscoveryPreviewView,
+    FacultyWorksDiscoveryPreviewView,
+)
 
 app_name = "discovery"
 
 urlpatterns = [
     path("preview/", DiscoveryPreviewView.as_view(), name="discovery-preview"),
     path("import/", DiscoveryImportView.as_view(), name="discovery-import"),
+    path(
+        "faculty-works/",
+        FacultyWorksDiscoveryPreviewView.as_view(),
+        name="discovery-faculty-works",
+    ),
 ]

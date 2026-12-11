@@ -8,14 +8,16 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.permissions import IsAssociatedFaculty, IsFaculty
+from accounts.permissions import IsAssociatedFaculty, IsFaculty, IsSuperAdmin
 from faculty.models import FacultyProfile
 
+from .deduplication import merge_publications
 from .discovery import (
     import_discovered_records,
     parse_bibtex_entries,
     parse_structured_records,
     preview_discovery_records,
+    preview_faculty_works_discovery,
 )
 from .models import Publication
 from .providers import search_enrichment_candidates
@@ -24,8 +26,10 @@ from .serializers import (
     DiscoveryPreviewSerializer,
     EnrichmentSearchSerializer,
     FacultyAssociationSerializer,
+    FacultyWorksDiscoverySerializer,
     ManualSubmitCreateSerializer,
     ManualSubmitReuseSerializer,
+    PublicationMergeSerializer,
     PublicationMetadataUpdateSerializer,
     PublicPublicationSerializer,
 )
@@ -141,6 +145,51 @@ class EnrichmentSearchView(APIView):
         return Response(result, status=status.HTTP_200_OK)
 
 
+class FacultyWorksDiscoveryPreviewView(APIView):
+    """Read-only Phase 4/5/6 automatic publication discovery preview for the caller's profile."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request):
+        try:
+            faculty_profile = request.user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+        serializer = FacultyWorksDiscoverySerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        result = preview_faculty_works_discovery(
+            faculty_profile,
+            enrich_incomplete=serializer.validated_data["enrich_incomplete"],
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+
+class PublicationMergeView(APIView):
+    """Confirmed duplicate publication merge restricted to SUPER_ADMIN."""
+
+    permission_classes = [IsSuperAdmin]
+
+    def post(self, request):
+        serializer = PublicationMergeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result = merge_publications(
+            source_publication_id=serializer.validated_data["source_publication_id"],
+            target_publication_id=serializer.validated_data["target_publication_id"],
+            user=request.user,
+        )
+        target_pub = get_public_publications_queryset().get(
+            pk=result["target_publication_id"]
+        )
+        return Response(
+            {
+                **result,
+                "target_publication": PublicPublicationSerializer(target_pub).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
 class ManualPublicationSubmitView(APIView):
     """Submit a publication manually via existing-publication reuse or new creation."""
 
@@ -239,3 +288,48 @@ class DiscoveryImportView(APIView):
             author_positions=serializer.validated_data.get("author_positions"),
         )
         return Response(result, status=status.HTTP_200_OK)
+
+
+class FacultyWorksDiscoveryPreviewView(APIView):
+    """Read-only Phase 4/5/6 automatic publication discovery preview for the caller's profile."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request):
+        try:
+            faculty_profile = request.user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+        serializer = FacultyWorksDiscoverySerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        result = preview_faculty_works_discovery(
+            faculty_profile,
+            enrich_incomplete=serializer.validated_data["enrich_incomplete"],
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+
+class PublicationMergeView(APIView):
+    """Confirmed duplicate publication merge restricted to SUPER_ADMIN."""
+
+    permission_classes = [IsSuperAdmin]
+
+    def post(self, request):
+        serializer = PublicationMergeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result = merge_publications(
+            source_publication_id=serializer.validated_data["source_publication_id"],
+            target_publication_id=serializer.validated_data["target_publication_id"],
+            user=request.user,
+        )
+        target_pub = get_public_publications_queryset().get(
+            pk=result["target_publication_id"]
+        )
+        return Response(
+            {
+                **result,
+                "target_publication": PublicPublicationSerializer(target_pub).data,
+            },
+            status=status.HTTP_200_OK,
+        )

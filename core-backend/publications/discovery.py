@@ -12,9 +12,13 @@ from bibtexparser.bparser import BibTexParser
 from django.db import IntegrityError, transaction
 from rest_framework.exceptions import ValidationError
 
+from faculty.identifiers import verify_researcher_identifier
 from faculty.models import FacultyProfile
 
+from .author_matching import get_active_faculty_profiles, match_authors_to_faculty
+from .deduplication import classify_publication_candidate
 from .models import ApprovalStatus, MetadataSource, Publication, PublicationAuthor, VenueType
+from .providers import CrossrefClient, OpenAlexClient
 from .services import _get_constraint_name, normalize_doi, normalize_title
 
 MAX_AUTHOR_NAME_LENGTH = 200
@@ -259,7 +263,10 @@ def parse_bibtex_entries(bibtex_text: str) -> list[dict[str, Any]]:
         author_names = _split_bibtex_authors(entry.get("author", ""))
         authors = [
             {
+                "name": name,
                 "author_name": name,
+                "author_openalex_id": None,
+                "author_orcid": None,
                 "author_position": pos,
                 "faculty_profile_id": None,
             }
@@ -283,6 +290,7 @@ def parse_bibtex_entries(bibtex_text: str) -> list[dict[str, Any]]:
             "title": title,
             "doi": doi,
             "publication_year": year,
+            "publication_date": None,
             "venue_name": venue_name,
             "venue_type": venue_type,
             "publisher": publisher,
@@ -401,13 +409,16 @@ def parse_structured_records(records: list[Any]) -> list[dict[str, Any]]:
                         else:
                             authors.append(
                                 {
+                                    "name": name,
                                     "author_name": name,
+                                    "author_openalex_id": None,
+                                    "author_orcid": None,
                                     "author_position": pos_idx,
                                     "faculty_profile_id": None,
                                 }
                             )
                     elif isinstance(author_entry, dict):
-                        a_name = author_entry.get("author_name")
+                        a_name = author_entry.get("author_name") or author_entry.get("name")
                         name = (
                             _WHITESPACE_RE.sub(" ", a_name).strip()
                             if isinstance(a_name, str)
@@ -431,7 +442,10 @@ def parse_structured_records(records: list[Any]) -> list[dict[str, Any]]:
                             )
                         authors.append(
                             {
+                                "name": name,
                                 "author_name": name,
+                                "author_openalex_id": None,
+                                "author_orcid": None,
                                 "author_position": a_pos,
                                 "faculty_profile_id": str(fid).strip() if fid is not None else None,
                             }
@@ -471,6 +485,7 @@ def parse_structured_records(records: list[Any]) -> list[dict[str, Any]]:
             "title": title,
             "doi": doi,
             "publication_year": year,
+            "publication_date": None,
             "venue_name": venue_name,
             "venue_type": venue_type,
             "publisher": publisher,
@@ -570,7 +585,17 @@ def classify_record(parsed_item: dict[str, Any]) -> dict[str, Any]:
 
 def preview_discovery_records(parsed_items: list[dict[str, Any]]) -> dict[str, Any]:
     """Classify all discovery items and compute summary counts without DB writes."""
+    active_profiles = get_active_faculty_profiles()
     classified = [classify_record(item) for item in parsed_items]
+    for item in classified:
+        record = item.get("record")
+        if item["classification"] != "INVALID" and isinstance(record, dict):
+            item["author_matches"] = match_authors_to_faculty(
+                record.get("authors") or [],
+                faculty_profiles=active_profiles,
+            )
+        else:
+            item["author_matches"] = []
     summary = {
         "total": len(classified),
         "NEW": sum(1 for item in classified if item["classification"] == "NEW"),
@@ -583,6 +608,225 @@ def preview_discovery_records(parsed_items: list[dict[str, Any]]) -> dict[str, A
         "INVALID": sum(1 for item in classified if item["classification"] == "INVALID"),
     }
     return {"summary": summary, "items": classified}
+
+
+def _enrich_candidate_from_crossref(
+    candidate: dict[str, Any],
+    crossref_client: CrossrefClient,
+) -> str | None:
+    """Optionally fill missing fields from Crossref by DOI without overwriting OpenAlex values."""
+    norm_doi_val = normalize_doi(candidate.get("doi"))
+    if not norm_doi_val:
+        return None
+    needs_enrichment = not all(
+        candidate.get(field)
+        for field in ("abstract", "venue_name", "publisher", "publication_year")
+    )
+    if not needs_enrichment:
+        return None
+
+    cr_items, cr_warning = crossref_client.search(doi=norm_doi_val)
+    if cr_items:
+        cr = cr_items[0]
+        for field in (
+            "abstract",
+            "publication_year",
+            "publication_date",
+            "venue_name",
+            "venue_type",
+            "publisher",
+            "paper_url",
+        ):
+            if not candidate.get(field) and cr.get(field):
+                candidate[field] = cr[field]
+        if not candidate.get("keywords") and cr.get("keywords"):
+            candidate["keywords"] = list(cr["keywords"])
+    return cr_warning
+
+
+def preview_faculty_works_discovery(
+    faculty_profile: FacultyProfile,
+    *,
+    enrich_incomplete: bool = True,
+) -> dict[str, Any]:
+    """Read-only Phase 4/5/6 discovery preview for a faculty member's verified identifiers."""
+    if not faculty_profile.openalex_id and not faculty_profile.orcid:
+        return {
+            "status": "IDENTIFIER_REQUIRED",
+            "message": (
+                "Configure and verify an OpenAlex ID or ORCID on your profile "
+                "before running automatic publication discovery."
+            ),
+            "verified_identifiers": {"openalex_id": None, "orcid": None},
+            "summary": {
+                "total": 0,
+                "NEW": 0,
+                "EXACT_DOI_MATCH": 0,
+                "STRONG_BIBLIOGRAPHIC_MATCH": 0,
+                "FUZZY_DUPLICATE_CANDIDATE": 0,
+            },
+            "candidates": [],
+            "warnings": [],
+        }
+
+    verified_oa_id: str | None = None
+    verified_orcid: str | None = None
+    warnings: list[dict[str, str]] = []
+
+    if faculty_profile.openalex_id:
+        oa_check = verify_researcher_identifier(
+            faculty_profile=faculty_profile,
+            provider="OPENALEX",
+            identifier=faculty_profile.openalex_id,
+        )
+        if oa_check["status"] == "VERIFIED_MATCH":
+            verified_oa_id = oa_check["normalized_identifier"]
+        elif oa_check["status"] == "LOOKUP_FAILED":
+            warnings.append(
+                {
+                    "provider": MetadataSource.OPENALEX,
+                    "message": oa_check.get("warning") or "OpenAlex identifier verification failed.",
+                }
+            )
+        else:
+            warnings.append(
+                {
+                    "provider": MetadataSource.OPENALEX,
+                    "message": (
+                        f"Configured OpenAlex ID '{oa_check['normalized_identifier']}' "
+                        f"is not verified ({oa_check['status']})."
+                    ),
+                }
+            )
+
+    if faculty_profile.orcid:
+        orcid_check = verify_researcher_identifier(
+            faculty_profile=faculty_profile,
+            provider="ORCID",
+            identifier=faculty_profile.orcid,
+        )
+        if orcid_check["status"] == "VERIFIED_MATCH":
+            verified_orcid = orcid_check["normalized_identifier"]
+        elif orcid_check["status"] == "LOOKUP_FAILED":
+            warnings.append(
+                {
+                    "provider": "ORCID",
+                    "message": orcid_check.get("warning") or "ORCID verification failed.",
+                }
+            )
+        else:
+            warnings.append(
+                {
+                    "provider": "ORCID",
+                    "message": (
+                        f"Configured ORCID '{orcid_check['normalized_identifier']}' "
+                        f"is not verified ({orcid_check['status']})."
+                    ),
+                }
+            )
+
+    if not verified_oa_id and not verified_orcid:
+        return {
+            "status": "UNVERIFIED_IDENTIFIERS",
+            "message": (
+                "No configured OpenAlex ID or ORCID could be verified as a match for your profile. "
+                "Verify your researcher identifiers before running automatic discovery."
+            ),
+            "verified_identifiers": {"openalex_id": None, "orcid": None},
+            "summary": {
+                "total": 0,
+                "NEW": 0,
+                "EXACT_DOI_MATCH": 0,
+                "STRONG_BIBLIOGRAPHIC_MATCH": 0,
+                "FUZZY_DUPLICATE_CANDIDATE": 0,
+            },
+            "candidates": [],
+            "warnings": warnings,
+        }
+
+    oa_client = OpenAlexClient()
+    works_result = oa_client.fetch_author_works(
+        openalex_id=verified_oa_id,
+        orcid=verified_orcid,
+    )
+    for msg in works_result["warnings"]:
+        warnings.append({"provider": MetadataSource.OPENALEX, "message": msg})
+
+    candidates = works_result["candidates"]
+    if enrich_incomplete and candidates:
+        crossref_client = CrossrefClient()
+        enriched_count = 0
+        for candidate in candidates:
+            if enriched_count >= 5:
+                break
+            if normalize_doi(candidate.get("doi")) and not all(
+                candidate.get(f) for f in ("abstract", "venue_name", "publisher", "publication_year")
+            ):
+                cr_warn = _enrich_candidate_from_crossref(candidate, crossref_client)
+                enriched_count += 1
+                if cr_warn:
+                    warnings.append({"provider": MetadataSource.CROSSREF, "message": cr_warn})
+
+    active_profiles = get_active_faculty_profiles()
+    existing_pubs = list(
+        Publication.objects.prefetch_related("authors").order_by("created_at", "id")
+    )
+
+    review_candidates: list[dict[str, Any]] = []
+    for candidate in candidates:
+        author_matches = match_authors_to_faculty(
+            candidate.get("authors") or [],
+            faculty_profiles=active_profiles,
+        )
+        dedup = classify_publication_candidate(
+            candidate,
+            existing_publications=existing_pubs,
+        )
+        has_ambiguous_author = any(
+            m["outcome"] == "AMBIGUOUS_MATCH" for m in author_matches
+        )
+        review_candidates.append(
+            {
+                "candidate": candidate,
+                "author_matches": author_matches,
+                "deduplication": dedup,
+                "requires_confirmation": bool(dedup["requires_review"] or has_ambiguous_author),
+            }
+        )
+
+    summary = {
+        "total": len(review_candidates),
+        "NEW": sum(
+            1 for c in review_candidates if c["deduplication"]["classification"] == "NEW"
+        ),
+        "EXACT_DOI_MATCH": sum(
+            1
+            for c in review_candidates
+            if c["deduplication"]["classification"] == "EXACT_DOI_MATCH"
+        ),
+        "STRONG_BIBLIOGRAPHIC_MATCH": sum(
+            1
+            for c in review_candidates
+            if c["deduplication"]["classification"] == "STRONG_BIBLIOGRAPHIC_MATCH"
+        ),
+        "FUZZY_DUPLICATE_CANDIDATE": sum(
+            1
+            for c in review_candidates
+            if c["deduplication"]["classification"] == "FUZZY_DUPLICATE_CANDIDATE"
+        ),
+    }
+
+    return {
+        "status": works_result["status"],
+        "message": None,
+        "verified_identifiers": {
+            "openalex_id": verified_oa_id,
+            "orcid": verified_orcid,
+        },
+        "summary": summary,
+        "candidates": review_candidates,
+        "warnings": warnings,
+    }
 
 
 def _resolve_importer_position(
