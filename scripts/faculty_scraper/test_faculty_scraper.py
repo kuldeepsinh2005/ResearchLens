@@ -210,6 +210,50 @@ def test_profile_url_classification_email_boundaries_and_orcid_checksum():
     assert rec["institutional_email"] == "jane.doe@ddu.ac.in"
 
 
+def test_scholar_and_official_profile_hostname_validation():
+    # Deceptive Scholar domains, unrelated external faculty/profile URLs,
+    # deceptive DDU suffix, nav/breadcrumb links, and source listing URL must all be rejected;
+    # genuine regional/case-insensitive Scholar URL and www/non-www DDU profile URL must work.
+    html = """
+    <html><body>
+      <div class="faculty-card">
+        <h3 class="faculty-name">Dr. Host Guard</h3>
+        <span class="designation">Professor</span>
+        <nav><a class="profile-link" href="/faculty/nav-item">Nav Profile</a></nav>
+        <a class="breadcrumb" href="/faculty/breadcrumb-item">Breadcrumb Profile</a>
+        <a href="https://www.ddu.ac.in/ce-faculty#top">Source Listing Self</a>
+        <a href="https://scholar.google.com.evil.example/citations?user=Fake123456">Evil Scholar 1</a>
+        <a href="https://not-scholar.google.com/citations?user=Fake234567">Evil Scholar 2</a>
+        <a href="https://scholar.google.com.example.org/citations?user=Fake345678">Evil Scholar 3</a>
+        <a href="https://SCHOLAR.GOOGLE.CO.IN/citations?user=RealIn123456">Real Scholar IN</a>
+        <a class="profile-link" href="https://example.com/faculty/profile/host-guard">External Profile</a>
+        <a class="profile-link" href="https://ddu.ac.in.evil.example/faculty/host-guard">Deceptive DDU</a>
+        <a class="profile-link" href="https://ddu.ac.in/faculty/host-guard">Official DDU Non-WWW</a>
+      </div>
+    </body></html>
+    """
+    records = extract_faculty_from_html(
+        html,
+        department="CE",
+        source_url="https://www.ddu.ac.in/ce-faculty",
+    )
+    assert len(records) == 1
+    rec = records[0]
+    assert rec["scholar_profile_url"] == "https://scholar.google.co.in/citations?user=RealIn123456"
+    assert rec["scholar_id"] == "RealIn123456"
+    assert rec["official_profile_url"] == "https://ddu.ac.in/faculty/host-guard"
+
+    # When source_url is unavailable, do not guess any external link as official_profile_url
+    no_source_records = extract_faculty_from_html(
+        '<div class="faculty-card"><h3 class="faculty-name">Dr. No Source</h3>'
+        '<a class="profile-link" href="https://www.ddu.ac.in/faculty/no-source">Profile</a></div>',
+        department="CE",
+        source_url=None,
+    )
+    assert len(no_source_records) == 1
+    assert no_source_records[0]["official_profile_url"] is None
+
+
 def test_cli_errors_and_http_failure(tmp_path: Path):
     # Missing input file -> non-zero exit
     assert main(["--department", "CE", "--input-html", str(tmp_path / "missing.html")]) == 2

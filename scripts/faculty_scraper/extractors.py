@@ -42,8 +42,23 @@ _IGNORED_EXTENSIONS = (
     ".gif",
     ".zip",
 )
+_SCHOLAR_HOST_RE = re.compile(
+    r"^scholar\.google\.(?:com(?:\.[a-z]{2})?|co\.[a-z]{2}|[a-z]{2,3})$"
+)
 
 _LAST_FETCH_TS = 0.0
+
+
+def _is_google_scholar_host(hostname: str | None) -> bool:
+    host = (hostname or "").strip().lower().rstrip(".")
+    return bool(_SCHOLAR_HOST_RE.match(host))
+
+
+def _normalize_institutional_host(hostname: str | None) -> str:
+    host = (hostname or "").strip().lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    return host
 
 
 def _is_valid_orcid_checksum(orcid_hyphenated: str) -> bool:
@@ -152,6 +167,12 @@ def _extract_from_container(
     official_profile_url = None
     scholar_profile_url = None
     orcid = None
+    expected_institutional_host = (
+        _normalize_institutional_host(urlparse(source_url).hostname) if source_url else ""
+    )
+    normalized_source_url = (
+        urlparse(source_url)._replace(fragment="").geturl().rstrip("/") if source_url else ""
+    )
 
     for link in container.select("a[href]"):
         href = clean_whitespace(link.get("href"))
@@ -170,8 +191,8 @@ def _extract_from_container(
         if path_lower.endswith(_IGNORED_EXTENSIONS):
             continue
 
-        host_lower = parsed_abs.netloc.lower()
-        if "scholar.google." in host_lower:
+        host_lower = (parsed_abs.hostname or "").strip().lower().rstrip(".")
+        if _is_google_scholar_host(host_lower):
             if not scholar_profile_url:
                 scholar_profile_url = normalize_url(abs_url)
             continue
@@ -182,10 +203,15 @@ def _extract_from_container(
                     orcid = m.group(1).upper()
             continue
 
-        if not official_profile_url:
-            if source_url and abs_url.rstrip("/") == source_url.rstrip("/"):
+        if not official_profile_url and expected_institutional_host:
+            if _normalize_institutional_host(host_lower) != expected_institutional_host:
+                continue
+            comparable_abs = parsed_abs._replace(fragment="").geturl().rstrip("/")
+            if comparable_abs == normalized_source_url:
                 continue
             link_classes = " ".join(link.get("class", [])).lower()
+            if "breadcrumb" in link_classes or link.find_parent("nav") is not None:
+                continue
             link_text = link.get_text(" ", strip=True).lower()
             is_profile_hint = (
                 "profile" in link_classes

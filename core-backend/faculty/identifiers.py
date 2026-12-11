@@ -17,7 +17,9 @@ _ORCID_RAW_RE = re.compile(r"^(?:https?://orcid\.org/)?(\d{4}-\d{4}-\d{4}-\d{3}[
 _ORCID_COMPACT_RE = re.compile(r"^(\d{15}[\dX])$", re.I)
 _OPENALEX_RE = re.compile(r"^(?:https?://openalex\.org/(?:authors/)?)?(A\d+)$", re.I)
 _SCHOLAR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,32}$")
-_SCHOLAR_HOST_RE = re.compile(r"^scholar\.google\.(?:com|co\.[a-z]{2}|[a-z]{2,3})$")
+_SCHOLAR_HOST_RE = re.compile(
+    r"^scholar\.google\.(?:com(?:\.[a-z]{2})?|co\.[a-z]{2}|[a-z]{2,3})$"
+)
 
 
 def validate_orcid_checksum(orcid_digits: str) -> bool:

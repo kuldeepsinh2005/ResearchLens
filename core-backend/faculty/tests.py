@@ -875,12 +875,20 @@ class ResearcherIdentityAndVerificationTests(TestCase):
             normalize_scholar_id("https://scholar.google.co.in/citations?user=AbCdEf123456"),
             "AbCdEf123456",
         )
+        self.assertEqual(
+            normalize_scholar_id("https://SCHOLAR.GOOGLE.COM.AU/citations?user=AbCdEf123456"),
+            "AbCdEf123456",
+        )
         with self.assertRaises(DrfValidationError):
             normalize_scholar_id("https://scholar.google.com/citations?hl=en")
         with self.assertRaises(DrfValidationError):
             normalize_scholar_id("https://example.com/profile?user=AbCdEf123456")
         with self.assertRaises(DrfValidationError):
             normalize_scholar_id("https://scholar.google.com.evil.example/citations?user=AbCdEf123456")
+        with self.assertRaises(DrfValidationError):
+            normalize_scholar_id("https://not-scholar.google.com/citations?user=AbCdEf123456")
+        with self.assertRaises(DrfValidationError):
+            normalize_scholar_id("https://scholar.google.com.example.org/citations?user=AbCdEf123456")
         with self.assertRaises(DrfValidationError):
             normalize_scholar_id("https://scholar.google.com/scholar?user=AbCdEf123456")
         with self.assertRaises(DrfValidationError):
