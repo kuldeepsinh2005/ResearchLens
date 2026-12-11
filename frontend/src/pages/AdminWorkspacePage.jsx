@@ -176,6 +176,7 @@ export default function AdminWorkspacePage() {
   const openFacultyEditor = (fac) => {
     setEditingFacultyId(fac.id);
     setEditFacultyForm({
+      full_name: fac.full_name || "",
       designation: fac.designation || "",
       department: fac.department_id || "",
       institutional_email: fac.institutional_email || "",
@@ -192,6 +193,7 @@ export default function AdminWorkspacePage() {
     setSuccess("");
     try {
       const payload = {
+        full_name: editFacultyForm.full_name.trim(),
         designation: editFacultyForm.designation.trim(),
         institutional_email: editFacultyForm.institutional_email.trim() || null,
         official_profile_url: editFacultyForm.official_profile_url.trim() || null,
@@ -256,7 +258,7 @@ export default function AdminWorkspacePage() {
               <input
                 type="text"
                 required
-                maxLength={20}
+                maxLength={16}
                 value={newDept.code}
                 onChange={(e) => setNewDept((d) => ({ ...d, code: e.target.value }))}
                 placeholder="e.g. EC"
@@ -295,6 +297,7 @@ export default function AdminWorkspacePage() {
                   <input
                     type="text"
                     required
+                    maxLength={16}
                     value={editDeptForm.code}
                     onChange={(e) => setEditDeptForm((f) => ({ ...f, code: e.target.value }))}
                     className="rounded border border-slate-300 px-2 py-1 w-24"
@@ -302,6 +305,7 @@ export default function AdminWorkspacePage() {
                   <input
                     type="text"
                     required
+                    maxLength={150}
                     value={editDeptForm.name}
                     onChange={(e) => setEditDeptForm((f) => ({ ...f, name: e.target.value }))}
                     className="rounded border border-slate-300 px-2 py-1 flex-1 min-w-[200px]"
@@ -549,6 +553,21 @@ export default function AdminWorkspacePage() {
                     onSubmit={(e) => handleSaveFaculty(e, fac.id)}
                     className="border-t border-slate-100 pt-3 grid grid-cols-1 md:grid-cols-3 gap-3"
                   >
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Full Name *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        maxLength={200}
+                        value={editFacultyForm.full_name}
+                        onChange={(e) =>
+                          setEditFacultyForm((f) => ({ ...f, full_name: e.target.value }))
+                        }
+                        className="w-full rounded border border-slate-300 px-2.5 py-1.5"
+                      />
+                    </div>
                     <div>
                       <label className="block text-xs font-medium text-slate-600 mb-1">
                         Designation

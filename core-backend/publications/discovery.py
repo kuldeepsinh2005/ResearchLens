@@ -265,6 +265,8 @@ def parse_bibtex_entries(bibtex_text: str) -> list[dict[str, Any]]:
             }
             for pos, name in enumerate(author_names, start=1)
         ]
+        if not authors:
+            errors.append("At least one valid author is required.")
 
         _validate_common_field_lengths(
             title=title,
@@ -384,7 +386,9 @@ def parse_structured_records(records: list[Any]) -> list[dict[str, Any]]:
 
         authors: list[dict[str, Any]] = []
         raw_authors = raw.get("authors")
-        if raw_authors is not None:
+        if raw_authors is None:
+            errors.append("At least one valid author is required.")
+        else:
             if not isinstance(raw_authors, list):
                 errors.append("authors must be a list.")
             else:
@@ -435,7 +439,9 @@ def parse_structured_records(records: list[Any]) -> list[dict[str, Any]]:
                     else:
                         errors.append("Each author entry must be a string or object.")
 
-                if authors and sorted(a["author_position"] for a in authors) != list(
+                if not authors:
+                    errors.append("At least one valid author is required.")
+                elif sorted(a["author_position"] for a in authors) != list(
                     range(1, len(authors) + 1)
                 ):
                     errors.append("Author positions must be sequential starting from 1.")

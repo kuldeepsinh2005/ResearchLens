@@ -1427,8 +1427,8 @@ class DiscoveryPreviewTests(TestCase):
         )
 
         records = [
-            {"title": "Different Title", "doi": "doi:10.1000/existing.doi", "publication_year": 2024},
-            {"title": "  ambiguous title ", "publication_year": 2023},
+            {"title": "Different Title", "doi": "doi:10.1000/existing.doi", "publication_year": 2024, "authors": ["Dr. Discovery A"]},
+            {"title": "  ambiguous title ", "publication_year": 2023, "authors": ["Dr. Discovery A"]},
             {"title": "Brand New Paper", "publication_year": 2025, "authors": ["Dr. Discovery A"]},
             {"title": "", "publication_year": 0},
         ]
@@ -1573,8 +1573,9 @@ class DiscoveryImportTests(TestCase):
                         "doi": "https://doi.org/10.8888/canon.1",
                         "publication_year": 2020,
                         "venue_name": "Wrong Venue",
+                        "authors": ["Dr. Importer A"],
                     },
-                    {"title": "Candidate Match Paper", "publication_year": 2023},
+                    {"title": "Candidate Match Paper", "publication_year": 2023, "authors": ["Dr. Importer A"]},
                 ],
                 "author_positions": {"0": 1},
             },
@@ -1596,7 +1597,7 @@ class DiscoveryImportTests(TestCase):
         res_bad_match = self.client.post(
             "/api/v1/discovery/import/",
             {
-                "records": [{"title": "Candidate Match Paper", "publication_year": 2023}],
+                "records": [{"title": "Candidate Match Paper", "publication_year": 2023, "authors": ["Dr. Importer A"]}],
                 "confirmed_matches": {"0": str(unrelated_pub.id)},
                 "author_positions": {"0": 1},
             },
@@ -1608,7 +1609,7 @@ class DiscoveryImportTests(TestCase):
         res_good_match = self.client.post(
             "/api/v1/discovery/import/",
             {
-                "records": [{"title": "Candidate Match Paper", "publication_year": 2023}],
+                "records": [{"title": "Candidate Match Paper", "publication_year": 2023, "authors": ["Dr. Importer A"]}],
                 "confirmed_matches": {"0": str(pub_ty.id)},
                 "author_positions": {"0": 1},
             },
@@ -1697,7 +1698,7 @@ class DiscoveryStatePreservationAndSecurityTests(TestCase):
             )
 
         records = [
-            {"title": f"Overwrite {idx}", "doi": doi, "publication_year": 2024}
+            {"title": f"Overwrite {idx}", "doi": doi, "publication_year": 2024, "authors": [f"Preserved Name {idx}"]}
             for idx, (doi, _, _) in enumerate(states)
         ]
         for _ in range(2):
@@ -2515,6 +2516,138 @@ class Module7PublicationSearchAndFilterTests(TestCase):
 
         self.pub1.refresh_from_db()
         self.assertEqual(self.pub1.title, "Graph Neural Networks for Security")
+
+    def test_manual_submit_source_url_null_empty_valid_and_invalid(self):
+        self.client.force_authenticate(user=self.user_ce)
+
+        for idx, (src_val, expected_stored) in enumerate(
+            [
+                (None, ""),
+                ("", ""),
+                ("https://scholar.google.com/citations?view_op=view_citation", "https://scholar.google.com/citations?view_op=view_citation"),
+            ]
+        ):
+            payload = {
+                "title": f"Source URL Variant {idx}",
+                "publication_year": 2025,
+                "source_url": src_val,
+                "authors": [
+                    {
+                        "author_name": "Dr. CE Researcher",
+                        "author_position": 1,
+                        "faculty_profile_id": str(self.fac_ce.id),
+                    }
+                ],
+            }
+            res = self.client.post("/api/v1/publications/manual-submit/", payload, format="json")
+            self.assertEqual(res.status_code, 201)
+            self.assertEqual(res.data["publication"]["source_url"], expected_stored)
+
+        # Omitted source_url -> ""
+        res_omitted = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "title": "Source URL Omitted",
+                "publication_year": 2025,
+                "authors": [
+                    {
+                        "author_name": "Dr. CE Researcher",
+                        "author_position": 1,
+                        "faculty_profile_id": str(self.fac_ce.id),
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(res_omitted.status_code, 201)
+        self.assertEqual(res_omitted.data["publication"]["source_url"], "")
+
+        # Invalid URL -> 400
+        res_invalid = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "title": "Source URL Invalid",
+                "publication_year": 2025,
+                "source_url": "not-a-valid-url",
+                "authors": [
+                    {
+                        "author_name": "Dr. CE Researcher",
+                        "author_position": 1,
+                        "faculty_profile_id": str(self.fac_ce.id),
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(res_invalid.status_code, 400)
+
+    def test_discovery_rejects_missing_empty_or_blank_authors(self):
+        self.client.force_authenticate(user=self.user_ce)
+
+        # BibTeX without author or with empty author -> INVALID in preview and ERROR in import
+        bib_missing_author = """
+@article{noauth, title={No Author Bib}, year={2025}}
+@article{emptyauth, title={Empty Author Bib}, author={}, year={2025}}
+@article{validauth, title={Valid Multi Author Bib}, author={Dr. CE Researcher and Jane Doe}, year={2025}}
+"""
+        res_bib_prev = self.client.post(
+            "/api/v1/discovery/preview/", {"bibtex": bib_missing_author}, format="json"
+        )
+        self.assertEqual(res_bib_prev.status_code, 200)
+        self.assertEqual(res_bib_prev.data["summary"]["INVALID"], 2)
+        self.assertEqual(res_bib_prev.data["summary"]["NEW"], 1)
+
+        # Structured JSON with missing authors, empty authors [], blank author -> INVALID
+        before_count = Publication.objects.count()
+        bad_records = [
+            {"title": "Missing Authors", "publication_year": 2025},
+            {"title": "Empty Authors", "publication_year": 2025, "authors": []},
+            {"title": "Blank Author", "publication_year": 2025, "authors": ["   "]},
+        ]
+        res_json_prev = self.client.post(
+            "/api/v1/discovery/preview/", {"records": bad_records}, format="json"
+        )
+        self.assertEqual(res_json_prev.status_code, 200)
+        self.assertEqual(res_json_prev.data["summary"]["INVALID"], 3)
+
+        res_json_imp = self.client.post(
+            "/api/v1/discovery/import/",
+            {"records": bad_records, "author_positions": {"0": 1, "1": 1, "2": 1}},
+            format="json",
+        )
+        self.assertEqual(res_json_imp.status_code, 200)
+        self.assertEqual(res_json_imp.data["errors"], 3)
+        self.assertEqual(res_json_imp.data["created_publications"], 0)
+        self.assertEqual(Publication.objects.count(), before_count)
+
+    def test_repository_search_normalizes_title_and_doi_queries(self):
+        # Title punctuation & case variation
+        self.assertEqual(
+            [
+                p["id"]
+                for p in self.client.get(
+                    "/api/v1/publications/?q=  GRAPH-NEURAL:   networks!! "
+                ).data["results"]
+            ],
+            [str(self.pub1.id)],
+        )
+        # DOI resolver URL & doi: prefix
+        for doi_q in (
+            "https://doi.org/10.1000/GNN.2024",
+            "http://dx.doi.org/10.1000/gnn.2024",
+            "doi: 10.1000/GNN.2024",
+            "10.1000/gnn.2024",
+        ):
+            res = self.client.get(f"/api/v1/publications/?q={doi_q}")
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual([p["id"] for p in res.data["results"]], [str(self.pub1.id)])
+
+        # Author name & combined department/faculty still work
+        res_author = self.client.get(
+            f"/api/v1/publications/?q=Dr. CE Researcher&department=CE&faculty={self.fac_ce.id}"
+        )
+        self.assertEqual(res_author.status_code, 200)
+        self.assertEqual([p["id"] for p in res_author.data["results"]], [str(self.pub1.id)])
 
     def test_request_wide_nonexistent_faculty_id_and_canonical_index_aliases(self):
         self.client.force_authenticate(user=self.user_ce)

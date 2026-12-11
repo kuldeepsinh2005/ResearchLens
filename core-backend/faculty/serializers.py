@@ -149,6 +149,7 @@ class AdminFacultyUpdateSerializer(serializers.ModelSerializer):
     class Meta:
         model = FacultyProfile
         fields = (
+            "full_name",
             "designation",
             "department",
             "institutional_email",
@@ -157,6 +158,12 @@ class AdminFacultyUpdateSerializer(serializers.ModelSerializer):
             "scholar_id",
             "orcid",
         )
+
+    def validate_full_name(self, value: str) -> str:
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise serializers.ValidationError("Full name cannot be blank.")
+        return cleaned
 
     def validate_department(self, department: Department) -> Department:
         request = self.context["request"]

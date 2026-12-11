@@ -166,6 +166,48 @@ class FacultyAdminAPITests(TestCase):
         self.profile_ce.refresh_from_db()
         self.assertEqual(self.profile_ce.department_id, self.dept_ce.id)
 
+    def test_admin_can_update_faculty_full_name_with_validation(self):
+        # DEPT_ADMIN can update own department faculty full_name (trimmed/collapsed)
+        self.client.force_authenticate(user=self.dept_admin_ce)
+        ok_res = self.client.patch(
+            f"/api/v1/admin/faculty/{self.profile_ce.id}/",
+            {"full_name": "  Dr.   Updated   Name  "},
+            format="json",
+        )
+        self.assertEqual(ok_res.status_code, 200)
+        self.assertEqual(ok_res.data["full_name"], "Dr. Updated Name")
+        self.profile_ce.refresh_from_db()
+        self.assertEqual(self.profile_ce.full_name, "Dr. Updated Name")
+
+        # Blank full_name rejected with 400
+        for blank in ("", "   "):
+            bad_res = self.client.patch(
+                f"/api/v1/admin/faculty/{self.profile_ce.id}/",
+                {"full_name": blank},
+                format="json",
+            )
+            self.assertEqual(bad_res.status_code, 400)
+
+        # DEPT_ADMIN cannot update full_name of faculty in another department -> 404
+        cross_res = self.client.patch(
+            f"/api/v1/admin/faculty/{self.profile_it.id}/",
+            {"full_name": "Unauthorized Edit"},
+            format="json",
+        )
+        self.assertEqual(cross_res.status_code, 404)
+
+        # SUPER_ADMIN can update full_name; protected fields like is_active are not modified via PATCH
+        self.client.force_authenticate(user=self.super_admin)
+        sa_res = self.client.patch(
+            f"/api/v1/admin/faculty/{self.profile_it.id}/",
+            {"full_name": "Dr. Super Updated", "is_active": False},
+            format="json",
+        )
+        self.assertEqual(sa_res.status_code, 200)
+        self.profile_it.refresh_from_db()
+        self.assertEqual(self.profile_it.full_name, "Dr. Super Updated")
+        self.assertTrue(self.profile_it.is_active)
+
     def test_dept_admin_scoping_updates_and_cross_department_404(self):
         self.client.force_authenticate(user=self.dept_admin_ce)
 

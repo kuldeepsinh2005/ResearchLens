@@ -259,6 +259,7 @@ class ManualSubmitCreateSerializer(serializers.Serializer):
     source_url = serializers.URLField(
         required=False,
         allow_blank=True,
+        allow_null=True,
         max_length=1000,
         default="",
     )

@@ -64,13 +64,18 @@ def filter_public_publications_queryset(queryset, params):
 
     q = (params.get("q") or "").strip()
     if q:
-        queryset = queryset.filter(
+        q_filter = (
             Q(title__icontains=q)
-            | Q(normalized_title__icontains=q)
             | Q(doi__icontains=q)
-            | Q(normalized_doi__icontains=q)
             | Q(authors__author_name__icontains=q)
-        ).distinct()
+        )
+        norm_q_title = normalize_title(q)
+        if norm_q_title:
+            q_filter |= Q(normalized_title__icontains=norm_q_title)
+        norm_q_doi = normalize_doi(q)
+        if norm_q_doi:
+            q_filter |= Q(normalized_doi__icontains=norm_q_doi)
+        queryset = queryset.filter(q_filter).distinct()
 
     year = _parse_int_query_param(params.get("year"), "year")
     year_from = _parse_int_query_param(params.get("year_from"), "year_from")

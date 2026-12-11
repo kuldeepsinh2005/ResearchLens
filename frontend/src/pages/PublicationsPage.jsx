@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { departmentsApi, publicationsApi } from "../api/client.js";
+import { departmentsApi, facultyApi, publicationsApi } from "../api/client.js";
 import AlertBanner from "../components/AlertBanner.jsx";
 import PaginationControls from "../components/PaginationControls.jsx";
 
@@ -9,9 +9,26 @@ const VENUE_TYPES = ["JOURNAL", "CONFERENCE", "BOOK_CHAPTER", "PATENT", "OTHER"]
 export default function PublicationsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [departments, setDepartments] = useState([]);
+  const [facultySearch, setFacultySearch] = useState("");
+  const [facultyPage, setFacultyPage] = useState(1);
+  const [facultyOptions, setFacultyOptions] = useState({ count: 0, results: [], next: null, previous: null });
+  const [loadingFaculty, setLoadingFaculty] = useState(false);
+  const [facultyError, setFacultyError] = useState("");
+  const [selectedFacultyOption, setSelectedFacultyOption] = useState(null);
   const [pubData, setPubData] = useState({ count: 0, results: [], next: null, previous: null });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+
+  const facultyRequestIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      facultyRequestIdRef.current += 1;
+    };
+  }, []);
 
   const [formState, setFormState] = useState({
     q: searchParams.get("q") || "",
@@ -39,6 +56,67 @@ export default function PublicationsPage() {
       active = false;
     };
   }, []);
+
+  const fetchFacultyOptions = useCallback(async (qVal, deptVal, pageNum) => {
+    if (!isMountedRef.current) return;
+    const requestId = ++facultyRequestIdRef.current;
+    setLoadingFaculty(true);
+    setFacultyError("");
+    try {
+      const res = await facultyApi.listPublic({
+        q: qVal,
+        department: deptVal,
+        page: pageNum,
+      });
+      if (!isMountedRef.current || requestId !== facultyRequestIdRef.current) return;
+      setFacultyOptions(res || { count: 0, results: [], next: null, previous: null });
+    } catch (err) {
+      if (!isMountedRef.current || requestId !== facultyRequestIdRef.current) return;
+      setFacultyError(err.message || "Failed to load faculty list.");
+      setFacultyOptions({ count: 0, results: [], next: null, previous: null });
+    } finally {
+      if (isMountedRef.current && requestId === facultyRequestIdRef.current) {
+        setLoadingFaculty(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const trimmed = facultySearch.trim();
+    const delay = trimmed ? 300 : 0;
+    const timer = setTimeout(() => {
+      fetchFacultyOptions(trimmed, formState.department, facultyPage);
+    }, delay);
+    return () => {
+      clearTimeout(timer);
+      facultyRequestIdRef.current += 1;
+    };
+  }, [fetchFacultyOptions, facultySearch, formState.department, facultyPage]);
+
+  useEffect(() => {
+    const selectedId = formState.faculty;
+    if (!selectedId) {
+      setSelectedFacultyOption(null);
+      return;
+    }
+    const found = (facultyOptions.results || []).find((f) => f.id === selectedId);
+    if (found) {
+      setSelectedFacultyOption(found);
+      return;
+    }
+    let active = true;
+    facultyApi
+      .getPublicDetail(selectedId)
+      .then((res) => {
+        if (active && res) setSelectedFacultyOption(res);
+      })
+      .catch(() => {
+        if (active) setSelectedFacultyOption(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [formState.faculty, facultyOptions.results]);
 
   useEffect(() => {
     let active = true;
@@ -83,6 +161,9 @@ export default function PublicationsPage() {
   };
 
   const clearFilters = () => {
+    setFacultySearch("");
+    setFacultyPage(1);
+    setSelectedFacultyOption(null);
     setFormState({
       q: "",
       year: "",
@@ -138,9 +219,13 @@ export default function PublicationsPage() {
             </label>
             <select
               value={formState.department}
-              onChange={(e) =>
-                setFormState((s) => ({ ...s, department: e.target.value }))
-              }
+              onChange={(e) => {
+                const nextDept = e.target.value;
+                setFacultyPage(1);
+                setFacultySearch("");
+                setSelectedFacultyOption(null);
+                setFormState((s) => ({ ...s, department: nextDept, faculty: "" }));
+              }}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
             >
               <option value="">All Departments</option>
@@ -214,19 +299,76 @@ export default function PublicationsPage() {
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
           </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">
-              Faculty UUID (optional)
+          <div className="md:col-span-2 space-y-1">
+            <label className="block text-xs font-medium text-slate-600">
+              Faculty Member
             </label>
-            <input
-              type="text"
-              value={formState.faculty}
-              onChange={(e) => setFormState((s) => ({ ...s, faculty: e.target.value }))}
-              placeholder="Filter by faculty ID"
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={facultySearch}
+                onChange={(e) => {
+                  setFacultySearch(e.target.value);
+                  setFacultyPage(1);
+                }}
+                placeholder="Search faculty name..."
+                className="w-1/2 rounded-lg border border-slate-300 px-2.5 py-2 text-sm"
+              />
+              <select
+                value={formState.faculty}
+                disabled={loadingFaculty && (facultyOptions.results || []).length === 0}
+                onChange={(e) => setFormState((s) => ({ ...s, faculty: e.target.value }))}
+                className="w-1/2 rounded-lg border border-slate-300 px-2.5 py-2 text-sm bg-white disabled:opacity-60"
+              >
+                <option value="">
+                  {loadingFaculty ? "Loading faculty..." : "All Faculty"}
+                </option>
+                {selectedFacultyOption &&
+                  !(facultyOptions.results || []).some(
+                    (f) => f.id === selectedFacultyOption.id
+                  ) && (
+                    <option value={selectedFacultyOption.id}>
+                      {selectedFacultyOption.full_name} (
+                      {selectedFacultyOption.department?.code})
+                    </option>
+                  )}
+                {(facultyOptions.results || []).map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.full_name} ({f.department?.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+            {facultyError && (
+              <p className="text-xs text-rose-600">{facultyError}</p>
+            )}
+            {(facultyOptions.previous || facultyOptions.next) && (
+              <div className="flex items-center justify-between text-[11px] text-slate-500 pt-0.5">
+                <span>
+                  Faculty page {facultyPage} ({facultyOptions.count} matching)
+                </span>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!facultyOptions.previous || loadingFaculty}
+                    onClick={() => setFacultyPage((p) => Math.max(1, p - 1))}
+                    className="px-2 py-0.5 rounded border border-slate-300 bg-white disabled:opacity-50"
+                  >
+                    Prev
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!facultyOptions.next || loadingFaculty}
+                    onClick={() => setFacultyPage((p) => p + 1)}
+                    className="px-2 py-0.5 rounded border border-slate-300 bg-white disabled:opacity-50"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
-          <div className="flex gap-2">
+          <div className="flex gap-2 md:col-span-5 justify-end">
             <button
               type="submit"
               className="flex-1 rounded-lg bg-indigo-600 text-white px-4 py-2 text-sm font-medium hover:bg-indigo-700"
