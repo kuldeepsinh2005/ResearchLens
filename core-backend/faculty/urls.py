@@ -3,6 +3,7 @@
 from django.urls import path
 
 from .views import (
+    FacultyIdentifierVerifyView,
     FacultyOwnPublicationsListView,
     FacultySelfServiceView,
     PublicFacultyDetailView,
@@ -14,6 +15,7 @@ app_name = "faculty"
 
 urlpatterns = [
     path("me/", FacultySelfServiceView.as_view(), name="faculty-me"),
+    path("me/identifiers/verify/", FacultyIdentifierVerifyView.as_view(), name="faculty-me-verify-identifier"),
     path("me/publications/", FacultyOwnPublicationsListView.as_view(), name="faculty-me-publications"),
     path("", PublicFacultyListView.as_view(), name="public-faculty-list"),
     path("<uuid:pk>/", PublicFacultyDetailView.as_view(), name="public-faculty-detail"),

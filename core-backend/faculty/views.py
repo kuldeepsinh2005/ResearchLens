@@ -20,6 +20,7 @@ from publications.services import (
     get_visible_faculty_publications_queryset,
 )
 
+from .identifiers import verify_researcher_identifier
 from .models import FacultyProfile
 from .serializers import (
     AdminFacultyOnboardSerializer,
@@ -27,6 +28,7 @@ from .serializers import (
     AdminFacultyUpdateSerializer,
     FacultySelfServiceSerializer,
     FacultySelfServiceUpdateSerializer,
+    IdentifierVerifySerializer,
     PublicFacultyDetailSerializer,
     PublicFacultySerializer,
 )
@@ -107,6 +109,27 @@ class FacultySelfServiceView(APIView):
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(FacultySelfServiceSerializer(profile).data)
+
+
+class FacultyIdentifierVerifyView(APIView):
+    """Verify an external OpenAlex or ORCID identifier against the caller's profile without mutating DB."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request):
+        try:
+            profile = FacultyProfile.objects.select_related("department").get(user=request.user)
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+        serializer = IdentifierVerifySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result = verify_researcher_identifier(
+            faculty_profile=profile,
+            provider=serializer.validated_data["provider"],
+            identifier=serializer.validated_data["identifier"],
+        )
+        return Response(result, status=status.HTTP_200_OK)
 
 
 def _active_public_faculty_queryset():

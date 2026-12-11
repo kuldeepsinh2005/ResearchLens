@@ -29,6 +29,7 @@ class FacultyProfile(models.Model):
     scholar_profile_url = models.URLField(max_length=500, null=True, blank=True)
     scholar_id = models.CharField(max_length=100, null=True, blank=True)
     orcid = models.CharField(max_length=100, null=True, blank=True)
+    openalex_id = models.CharField(max_length=100, null=True, blank=True)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -46,6 +47,7 @@ class FacultyProfile(models.Model):
         for field_name in (
             "scholar_id",
             "orcid",
+            "openalex_id",
             "qualifications",
             "research_interests",
             "official_profile_url",

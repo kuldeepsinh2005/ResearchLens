@@ -1,0 +1,174 @@
+"""Offline unit and CLI tests for scripts.faculty_scraper."""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from scripts.faculty_scraper.extractors import (
+    ScraperFetchError,
+    extract_faculty_from_html,
+    fetch_html,
+)
+from scripts.faculty_scraper.normalizers import (
+    normalize_department,
+    normalize_email,
+    normalize_name,
+    normalize_url,
+)
+from scripts.faculty_scraper.scraper import main
+from scripts.faculty_scraper.validators import validate_and_flag_records
+
+SAMPLE_HTML = """
+<html>
+  <body>
+    <div class="faculty-card">
+      <h3 class="faculty-name">  Dr.   Alice   Sharma  </h3>
+      <span class="designation"> Professor &amp; Head </span>
+      <a href="mailto:Alice.Sharma@DDU.AC.IN">alice.sharma@ddu.ac.in</a>
+      <a class="profile-link" href="/faculty/alice-sharma">Profile</a>
+      <a href="https://scholar.google.com/citations?user=AbCdEf123456&hl=en">Scholar</a>
+      <a href="https://orcid.org/0000-0002-1825-0097">ORCID</a>
+    </div>
+    <div class="faculty-card">
+      <h3 class="faculty-name">Dr. Alice  Sharmaa</h3>
+      <span class="designation">Assistant Professor</span>
+      <a href="mailto:alice.sharma@ddu.ac.in">duplicate email</a>
+      <a class="profile-link" href="/faculty/alice-sharma">Profile</a>
+    </div>
+    <div class="faculty-card">
+      <h3 class="faculty-name">Prof. Missing Email</h3>
+    </div>
+  </body>
+</html>
+"""
+
+
+def test_normalizers():
+    assert normalize_name("  Dr.   Alice   Sharma ") == "Dr. Alice Sharma"
+    assert normalize_email("  MAILTO:Alice@DDU.AC.IN ") == "alice@ddu.ac.in"
+    assert normalize_url("HTTPS://Scholar.Google.com/citations?user=XYZ") == (
+        "https://scholar.google.com/citations?user=XYZ"
+    )
+    assert normalize_department("Computer Engineering") == "CE"
+    assert normalize_department("it") == "IT"
+
+
+def test_extract_faculty_and_missing_elements():
+    records = extract_faculty_from_html(
+        SAMPLE_HTML,
+        department="Computer Engineering",
+        source_url="https://www.ddu.ac.in/ce-faculty",
+    )
+    assert len(records) == 3
+
+    first = records[0]
+    assert first["full_name"] == "Dr. Alice Sharma"
+    assert first["designation"] == "Professor & Head"
+    assert first["department"] == "CE"
+    assert first["institutional_email"] == "alice.sharma@ddu.ac.in"
+    assert first["official_profile_url"] == "https://www.ddu.ac.in/faculty/alice-sharma"
+    assert first["scholar_id"] == "AbCdEf123456"
+    assert first["orcid"] == "0000-0002-1825-0097"
+    assert first["source_url"] == "https://www.ddu.ac.in/ce-faculty"
+
+    missing = records[2]
+    assert missing["full_name"] == "Prof. Missing Email"
+    assert missing["designation"] is None
+    assert missing["institutional_email"] is None
+
+
+def test_validation_duplicates_and_similar_names():
+    records = extract_faculty_from_html(
+        SAMPLE_HTML,
+        department="CE",
+        source_url="https://www.ddu.ac.in/ce-faculty",
+    )
+    summary = validate_and_flag_records(records, expected_department="CE")
+
+    assert len(summary["valid_records"]) == 2
+    assert summary["records_with_missing_fields"] == 1
+    assert len(summary["validation_failures"]) == 1
+    assert any(d["type"] == "DUPLICATE_EMAIL" for d in summary["duplicate_warnings"])
+    assert any(d["type"] == "DUPLICATE_PROFILE_URL" for d in summary["duplicate_warnings"])
+    assert any(f["type"] == "SIMILAR_NAME" for f in summary["manual_review_flags"])
+
+
+def test_validation_invalid_email_url_and_department_mismatch():
+    bad_records = [
+        {
+            "full_name": "Dr. Bad",
+            "designation": "Professor",
+            "department": "IT",
+            "institutional_email": "not-an-email",
+            "official_profile_url": "ftp://invalid.example",
+        }
+    ]
+    summary = validate_and_flag_records(bad_records, expected_department="CE")
+    assert summary["valid_records"] == []
+    assert len(summary["validation_failures"]) == 1
+    errs = " ".join(summary["validation_failures"][0]["errors"])
+    assert "Invalid email format" in errs
+    assert "Invalid URL" in errs
+    assert "Inconsistent department" in errs
+
+
+def test_cli_offline_fixture_and_exports(tmp_path: Path):
+    fixture = tmp_path / "ce.html"
+    fixture.write_text(SAMPLE_HTML, encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    exit_code = main(
+        [
+            "--department",
+            "CE",
+            "--input-html",
+            str(fixture),
+            "--base-url",
+            "https://www.ddu.ac.in/ce-faculty",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert exit_code == 0
+
+    json_file = out_dir / "faculty_seed.json"
+    csv_file = out_dir / "faculty_seed.csv"
+    report_file = out_dir / "faculty_seed_report.json"
+    assert json_file.is_file()
+    assert csv_file.is_file()
+    assert report_file.is_file()
+
+    exported = json.loads(json_file.read_text(encoding="utf-8"))
+    assert len(exported) == 3
+
+    with csv_file.open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+        assert len(rows) == 3
+        assert rows[0]["institutional_email"] == "alice.sharma@ddu.ac.in"
+
+    report = json.loads(report_file.read_text(encoding="utf-8"))
+    assert report["extracted_count"] == 3
+    assert report["valid_count"] == 2
+    assert report["records_with_missing_fields"] == 1
+
+
+def test_cli_errors_and_http_failure(tmp_path: Path):
+    # Missing input file -> non-zero exit
+    assert main(["--department", "CE", "--input-html", str(tmp_path / "missing.html")]) == 2
+
+    # Empty HTML -> non-zero exit
+    empty_html = tmp_path / "empty.html"
+    empty_html.write_text("<html><body></body></html>", encoding="utf-8")
+    assert main(["--department", "CE", "--input-html", str(empty_html)]) == 1
+
+    # Mocked HTTP 500 -> ScraperFetchError
+    mock_resp = MagicMock(status_code=500, text="Server Error")
+    with patch("scripts.faculty_scraper.extractors._http_requests") as mock_req:
+        mock_req.get.return_value = mock_resp
+        with pytest.raises(ScraperFetchError):
+            fetch_html("https://www.ddu.ac.in/ce-faculty", min_delay=0)

@@ -9,6 +9,11 @@ from departments.models import Department
 from publications.serializers import PublicPublicationSerializer
 from publications.services import get_visible_faculty_publications_queryset
 
+from .identifiers import (
+    normalize_openalex_id,
+    normalize_orcid,
+    normalize_scholar_id,
+)
 from .models import FacultyProfile
 
 
@@ -41,6 +46,7 @@ class AdminFacultyReadSerializer(serializers.ModelSerializer):
             "scholar_profile_url",
             "scholar_id",
             "orcid",
+            "openalex_id",
             "is_active",
             "created_at",
             "updated_at",
@@ -63,6 +69,16 @@ class AdminFacultyOnboardSerializer(serializers.Serializer):
     scholar_profile_url = serializers.URLField(max_length=500, required=False, allow_null=True, allow_blank=True)
     scholar_id = serializers.CharField(max_length=100, required=False, allow_null=True, allow_blank=True)
     orcid = serializers.CharField(max_length=100, required=False, allow_null=True, allow_blank=True)
+    openalex_id = serializers.CharField(max_length=100, required=False, allow_null=True, allow_blank=True)
+
+    def validate_orcid(self, value):
+        return normalize_orcid(value)
+
+    def validate_openalex_id(self, value):
+        return normalize_openalex_id(value)
+
+    def validate_scholar_id(self, value):
+        return normalize_scholar_id(value)
 
     def validate_email(self, value: str) -> str:
         cleaned = value.strip().lower()
@@ -157,6 +173,7 @@ class AdminFacultyUpdateSerializer(serializers.ModelSerializer):
             "scholar_profile_url",
             "scholar_id",
             "orcid",
+            "openalex_id",
         )
 
     def validate_full_name(self, value: str) -> str:
@@ -164,6 +181,15 @@ class AdminFacultyUpdateSerializer(serializers.ModelSerializer):
         if not cleaned:
             raise serializers.ValidationError("Full name cannot be blank.")
         return cleaned
+
+    def validate_orcid(self, value):
+        return normalize_orcid(value)
+
+    def validate_openalex_id(self, value):
+        return normalize_openalex_id(value)
+
+    def validate_scholar_id(self, value):
+        return normalize_scholar_id(value)
 
     def validate_department(self, department: Department) -> Department:
         request = self.context["request"]
@@ -201,6 +227,7 @@ class PublicFacultySerializer(serializers.ModelSerializer):
             "scholar_profile_url",
             "scholar_id",
             "orcid",
+            "openalex_id",
         )
         read_only_fields = fields
 
@@ -240,6 +267,7 @@ class FacultySelfServiceSerializer(serializers.ModelSerializer):
             "scholar_profile_url",
             "scholar_id",
             "orcid",
+            "openalex_id",
             "is_active",
             "created_at",
             "updated_at",
@@ -248,13 +276,36 @@ class FacultySelfServiceSerializer(serializers.ModelSerializer):
 
 
 class FacultySelfServiceUpdateSerializer(serializers.ModelSerializer):
-    """Strict allowlist for faculty self-service PATCH (qualifications & research_interests only)."""
+    """Strict allowlist for faculty self-service PATCH (profile & researcher identifiers)."""
 
-    ALLOWED_FIELDS = {"qualifications", "research_interests"}
+    ALLOWED_FIELDS = {
+        "qualifications",
+        "research_interests",
+        "orcid",
+        "scholar_id",
+        "scholar_profile_url",
+        "openalex_id",
+    }
 
     class Meta:
         model = FacultyProfile
-        fields = ("qualifications", "research_interests")
+        fields = (
+            "qualifications",
+            "research_interests",
+            "orcid",
+            "scholar_id",
+            "scholar_profile_url",
+            "openalex_id",
+        )
+
+    def validate_orcid(self, value):
+        return normalize_orcid(value)
+
+    def validate_openalex_id(self, value):
+        return normalize_openalex_id(value)
+
+    def validate_scholar_id(self, value):
+        return normalize_scholar_id(value)
 
     def validate(self, attrs):
         if isinstance(self.initial_data, dict):
@@ -264,4 +315,11 @@ class FacultySelfServiceUpdateSerializer(serializers.ModelSerializer):
                     {field: "This field cannot be modified via faculty self-service." for field in disallowed}
                 )
         return attrs
+
+
+class IdentifierVerifySerializer(serializers.Serializer):
+    """Validate input for external researcher identifier lookup/verification."""
+
+    provider = serializers.ChoiceField(choices=("OPENALEX", "ORCID"))
+    identifier = serializers.CharField(required=True, allow_blank=False, max_length=255)
 

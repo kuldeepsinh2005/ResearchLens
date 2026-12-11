@@ -1,6 +1,13 @@
 """Tests for Module 2 Faculty onboarding, administration, and lifecycle APIs."""
 
-from unittest.mock import patch
+import json
+import tempfile
+from io import StringIO
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import httpx
+from django.core.management import call_command
 
 from django.db import IntegrityError
 from django.test import TestCase
@@ -493,8 +500,8 @@ class FacultySelfServiceAndPublicDirectoryTests(TestCase):
             {"designation": "Dean"},
             {"department": str(self.dept_it.id)},
             {"institutional_email": "spoof@ddu.ac.in"},
+            {"official_profile_url": "https://spoof.example/prof"},
             {"is_active": False},
-            {"scholar_id": "hijacked"},
             {"full_name": "Changed Name"},
             {"role": "SUPER_ADMIN"},
         ):
@@ -507,7 +514,7 @@ class FacultySelfServiceAndPublicDirectoryTests(TestCase):
             {
                 "qualifications": "Should Not Save",
                 "designation": "Dean",
-                "scholar_id": "newScholarId",
+                "scholar_id": "newScholarId1",
             },
             format="json",
         )
@@ -581,4 +588,363 @@ class FacultySelfServiceAndPublicDirectoryTests(TestCase):
         res_mismatch = self.client.get("/api/v1/faculty/?department=IT&q=CE Prof")
         self.assertEqual(res_mismatch.status_code, 200)
         self.assertEqual(res_mismatch.data["results"], [])
+
+
+class ImportFacultyCommandTests(TestCase):
+    def setUp(self):
+        self.dept_ce = Department.objects.create(code="CE", name="Computer Engineering")
+        self.dept_it = Department.objects.create(code="IT", name="Information Technology")
+
+    def _run_import(self, records, *, dry_run=False, default_password=None):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            seed_file = Path(tmpdir) / "faculty_seed.json"
+            seed_file.write_text(json.dumps(records), encoding="utf-8")
+            stdout = StringIO()
+            kwargs = {"stdout": stdout, "dry_run": dry_run}
+            if default_password is not None:
+                kwargs["default_password"] = default_password
+            call_command("import_faculty", str(seed_file), **kwargs)
+            return json.loads(stdout.getvalue()), stdout.getvalue()
+
+    def test_dry_run_and_successful_seed_creation(self):
+        records = [
+            {
+                "full_name": "Dr. Seed One",
+                "designation": "Professor",
+                "department": "Computer Engineering",
+                "institutional_email": "Seed.One@DDU.AC.IN",
+                "official_profile_url": "https://www.ddu.ac.in/ce/seed1",
+                "scholar_id": "AbCdEf123456",
+                "orcid": "0000-0002-1825-0097",
+                "openalex_id": "https://openalex.org/a5023888391",
+            }
+        ]
+        # Dry-run -> zero DB writes
+        dry_summary, raw_out = self._run_import(records, dry_run=True)
+        self.assertEqual(dry_summary["created"], 1)
+        self.assertFalse(User.objects.exists())
+        self.assertFalse(FacultyProfile.objects.exists())
+        self.assertNotIn("1234567890", raw_out)
+
+        # Actual import
+        summary, raw_out = self._run_import(records)
+        self.assertEqual(summary["created"], 1)
+        self.assertNotIn("1234567890", raw_out)
+
+        user = User.objects.get(email="seed.one@ddu.ac.in")
+        self.assertEqual(user.role, UserRole.FACULTY)
+        self.assertIsNone(user.department_id)
+        self.assertTrue(user.check_password("1234567890"))
+        self.assertNotEqual(user.password, "1234567890")
+
+        profile = FacultyProfile.objects.get(user=user)
+        self.assertEqual(profile.department_id, self.dept_ce.id)
+        self.assertEqual(profile.openalex_id, "A5023888391")
+        self.assertEqual(profile.orcid, "0000-0002-1825-0097")
+
+    def test_idempotency_preserves_password_role_dept_and_fills_missing_metadata(self):
+        existing_user = User.objects.create_user(
+            email="existing@ddu.ac.in",
+            password="CustomPassword!99",
+            role=UserRole.FACULTY,
+        )
+        existing_profile = FacultyProfile.objects.create(
+            user=existing_user,
+            department=self.dept_ce,
+            full_name="Dr. Existing",
+            designation="Professor",
+            institutional_email="existing@ddu.ac.in",
+            orcid=None,
+        )
+
+        # Re-import with missing optional openalex_id/orcid + different password
+        summary, _ = self._run_import(
+            [
+                {
+                    "full_name": "Dr. Attempted Rename",
+                    "designation": "Dean",
+                    "department": "CE",
+                    "institutional_email": "existing@ddu.ac.in",
+                    "orcid": "0000-0002-1825-0097",
+                    "openalex_id": "A5023888391",
+                }
+            ]
+        )
+        self.assertEqual(summary["updated_missing_metadata"], 1)
+        self.assertEqual(User.objects.filter(email="existing@ddu.ac.in").count(), 1)
+        existing_user.refresh_from_db()
+        existing_profile.refresh_from_db()
+        self.assertTrue(existing_user.check_password("CustomPassword!99"))
+        self.assertEqual(existing_user.role, UserRole.FACULTY)
+        self.assertEqual(existing_profile.department_id, self.dept_ce.id)
+        self.assertEqual(existing_profile.full_name, "Dr. Existing")
+        self.assertEqual(existing_profile.orcid, "0000-0002-1825-0097")
+        self.assertEqual(existing_profile.openalex_id, "A5023888391")
+
+        # Second re-import with same data -> existing_preserved
+        summary2, _ = self._run_import(
+            [
+                {
+                    "full_name": "Dr. Existing",
+                    "designation": "Professor",
+                    "department": "CE",
+                    "institutional_email": "existing@ddu.ac.in",
+                    "orcid": "0000-0002-1825-0097",
+                    "openalex_id": "A5023888391",
+                }
+            ]
+        )
+        self.assertEqual(summary2["existing_preserved"], 1)
+
+        # Department conflict is skipped without changing department
+        summary_conflict, _ = self._run_import(
+            [
+                {
+                    "full_name": "Dr. Existing",
+                    "designation": "Professor",
+                    "department": "IT",
+                    "institutional_email": "existing@ddu.ac.in",
+                }
+            ]
+        )
+        self.assertEqual(summary_conflict["skipped"], 1)
+        existing_profile.refresh_from_db()
+        self.assertEqual(existing_profile.department_id, self.dept_ce.id)
+
+    def test_invalid_records_rollback_and_batch_isolation(self):
+        records = [
+            {
+                "full_name": "Dr. Valid Batch",
+                "designation": "Assistant Professor",
+                "department": "CE",
+                "institutional_email": "valid.batch@ddu.ac.in",
+            },
+            {
+                "full_name": "Dr. Bad Email",
+                "designation": "Professor",
+                "department": "CE",
+                "institutional_email": "not-an-email",
+            },
+            {
+                "full_name": "Dr. Missing Dept",
+                "designation": "Professor",
+                "department": "NONEXISTENT",
+                "institutional_email": "missing.dept@ddu.ac.in",
+            },
+            {
+                "full_name": "",
+                "designation": "Professor",
+                "department": "CE",
+                "institutional_email": "missing.name@ddu.ac.in",
+            },
+        ]
+        summary, _ = self._run_import(records)
+        self.assertEqual(summary["created"], 1)
+        self.assertEqual(summary["invalid"], 3)
+        self.assertTrue(User.objects.filter(email="valid.batch@ddu.ac.in").exists())
+
+        # Simulated FacultyProfile creation failure rolls back User creation
+        with patch(
+            "faculty.management.commands.import_faculty.FacultyProfile.objects.create",
+            side_effect=RuntimeError("Profile DB failure"),
+        ):
+            fail_summary, _ = self._run_import(
+                [
+                    {
+                        "full_name": "Dr. Rollback Seed",
+                        "designation": "Professor",
+                        "department": "CE",
+                        "institutional_email": "rollback.seed@ddu.ac.in",
+                    }
+                ]
+            )
+            self.assertEqual(fail_summary["failed"], 1)
+            self.assertFalse(User.objects.filter(email="rollback.seed@ddu.ac.in").exists())
+
+
+class ResearcherIdentityAndVerificationTests(TestCase):
+    def setUp(self):
+        self.dept_ce = Department.objects.create(code="CE", name="Computer Engineering")
+        self.user = User.objects.create_user(
+            email="id.fac@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.profile = FacultyProfile.objects.create(
+            user=self.user,
+            department=self.dept_ce,
+            full_name="Dr. Alice Sharma",
+            designation="Professor",
+        )
+        self.admin = User.objects.create_user(
+            email="id.admin@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.DEPT_ADMIN,
+            department=self.dept_ce,
+        )
+        self.client = APIClient()
+
+    def test_identifier_normalization_and_validation(self):
+        from rest_framework.exceptions import ValidationError as DrfValidationError
+
+        from faculty.identifiers import (
+            normalize_openalex_id,
+            normalize_orcid,
+            normalize_scholar_id,
+        )
+
+        self.assertEqual(
+            normalize_orcid("https://orcid.org/0000-0002-1825-0097"),
+            "0000-0002-1825-0097",
+        )
+        with self.assertRaises(DrfValidationError):
+            normalize_orcid("0000-0002-1825-0098")  # invalid checksum
+
+        self.assertEqual(
+            normalize_openalex_id("https://openalex.org/a5023888391"),
+            "A5023888391",
+        )
+        with self.assertRaises(DrfValidationError):
+            normalize_openalex_id("not-openalex")
+
+        self.assertEqual(
+            normalize_scholar_id("https://scholar.google.com/citations?user=AbCdEf123456&hl=en"),
+            "AbCdEf123456",
+        )
+        with self.assertRaises(DrfValidationError):
+            normalize_scholar_id("https://scholar.google.com/citations?hl=en")
+
+    def test_faculty_and_admin_identifier_update_permissions(self):
+        self.client.force_authenticate(user=self.user)
+        res = self.client.patch(
+            "/api/v1/faculty/me/",
+            {
+                "orcid": "https://orcid.org/0000-0002-1825-0097",
+                "openalex_id": "a5023888391",
+                "scholar_id": "https://scholar.google.com/citations?user=AbCdEf123456",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.orcid, "0000-0002-1825-0097")
+        self.assertEqual(self.profile.openalex_id, "A5023888391")
+        self.assertEqual(self.profile.scholar_id, "AbCdEf123456")
+
+        # Invalid ORCID checksum rejected
+        self.assertEqual(
+            self.client.patch(
+                "/api/v1/faculty/me/",
+                {"orcid": "0000-0002-1825-0098"},
+                format="json",
+            ).status_code,
+            400,
+        )
+
+        # Protected fields still rejected
+        self.assertEqual(
+            self.client.patch(
+                "/api/v1/faculty/me/",
+                {"full_name": "Hacked", "openalex_id": "A123"},
+                format="json",
+            ).status_code,
+            400,
+        )
+
+        # Admin can update openalex_id
+        self.client.force_authenticate(user=self.admin)
+        admin_res = self.client.patch(
+            f"/api/v1/admin/faculty/{self.profile.id}/",
+            {"openalex_id": "https://openalex.org/A9999999"},
+            format="json",
+        )
+        self.assertEqual(admin_res.status_code, 200)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.openalex_id, "A9999999")
+
+    def test_external_identifier_verification_mocked_and_non_mutating(self):
+        self.client.force_authenticate(user=self.user)
+
+        def _mock_cm(fake_get):
+            fake_client = MagicMock()
+            fake_client.get.side_effect = fake_get
+            cm = MagicMock()
+            cm.__enter__.return_value = fake_client
+            cm.__exit__.return_value = False
+            return patch("faculty.identifiers.httpx.Client", return_value=cm)
+
+        # 1. OpenAlex VERIFIED_MATCH
+        def oa_verified(url, params=None):
+            r = MagicMock(status_code=200)
+            r.json.return_value = {
+                "id": "https://openalex.org/A5023888391",
+                "display_name": "Alice Sharma",
+                "last_known_institutions": [{"display_name": "Dharmsinh Desai University"}],
+            }
+            return r
+
+        with _mock_cm(oa_verified):
+            res_v = self.client.post(
+                "/api/v1/faculty/me/identifiers/verify/",
+                {"provider": "OPENALEX", "identifier": "a5023888391"},
+                format="json",
+            )
+        self.assertEqual(res_v.status_code, 200)
+        self.assertEqual(res_v.data["status"], "VERIFIED_MATCH")
+        # Never auto-overwrites profile
+        self.profile.refresh_from_db()
+        self.assertIsNone(self.profile.openalex_id)
+
+        # 2. ORCID UNCERTAIN_MATCH (different name/affiliation)
+        def orcid_uncertain(url, params=None):
+            r = MagicMock(status_code=200)
+            r.json.return_value = {
+                "person": {"name": {"credit-name": {"value": "Completely Different Person"}}},
+                "activities-summary": {},
+            }
+            return r
+
+        with _mock_cm(orcid_uncertain):
+            res_u = self.client.post(
+                "/api/v1/faculty/me/identifiers/verify/",
+                {"provider": "ORCID", "identifier": "0000-0002-1825-0097"},
+                format="json",
+            )
+        self.assertEqual(res_u.status_code, 200)
+        self.assertEqual(res_u.data["status"], "UNCERTAIN_MATCH")
+
+        # 3. NOT_FOUND (404) & Timeout / HTTP 500 handled gracefully
+        def oa_404(url, params=None):
+            return MagicMock(status_code=404)
+
+        with _mock_cm(oa_404):
+            res_404 = self.client.post(
+                "/api/v1/faculty/me/identifiers/verify/",
+                {"provider": "OPENALEX", "identifier": "A111111"},
+                format="json",
+            )
+        self.assertEqual(res_404.status_code, 200)
+        self.assertEqual(res_404.data["status"], "NOT_FOUND")
+
+        def oa_timeout(url, params=None):
+            raise httpx.TimeoutException("timed out")
+
+        with _mock_cm(oa_timeout):
+            res_to = self.client.post(
+                "/api/v1/faculty/me/identifiers/verify/",
+                {"provider": "OPENALEX", "identifier": "A111111"},
+                format="json",
+            )
+        self.assertEqual(res_to.status_code, 200)
+        self.assertEqual(res_to.data["status"], "NOT_FOUND")
+        self.assertIsNotNone(res_to.data["warning"])
+
+        # Admin cannot access faculty-only self-service verify endpoint
+        self.client.force_authenticate(user=self.admin)
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/faculty/me/identifiers/verify/",
+                {"provider": "OPENALEX", "identifier": "A111111"},
+                format="json",
+            ).status_code,
+            403,
+        )
 

@@ -2,7 +2,7 @@
 
 ## Current phase
 
-**Modules 1–7 complete — Core ResearchLens MVP ready.**
+**Modules 1–7 + Batch 1 (Phases 0–3: Faculty Scraper, Idempotent Seeding, Researcher Identity) complete — Ready for Batch 2.**
 
 This status reflects the current repository progress reported on 2026-12-10. Update this file whenever implementation work is completed.
 
@@ -43,10 +43,15 @@ This status reflects the current repository progress reported on 2026-12-10. Upd
   - Publication repository search (`GET /api/v1/publications/`): service-layer filtering via `filter_public_publications_queryset()` supporting `q` (`title`, `normalized_title`, `doi`, `normalized_doi`, `authors__author_name`), `year`, `year_from`, `year_to` (with HTTP `400` validation for invalid/conflicting year combinations), `venue_type` (validated against `VenueType`), `department` (UUID or code, requiring `APPROVED`, `is_removed=False`, active faculty/user/department), and `faculty` (validated UUID with same visibility/active enforcement).
   - Faculty directory search (`GET /api/v1/faculty/`): `q` partial search across `full_name`, `designation`, and `research_interests`, combined with `?department=` and active faculty/user/department exclusions.
   - React + Vite + Tailwind frontend (`frontend/src/`): centralized API client (`api/client.js` with `VITE_API_BASE_URL || VITE_API_URL` and single-flight JWT refresh), `AuthContext`, role-aware `Layout` & `ProtectedRoute`, Public Faculty Directory (`/`), Faculty Profile (`/faculty/:id`), Publications Repository (`/publications`), Publication Detail (`/publications/:id`), Login (`/login`), Faculty Workspace (`/faculty-workspace` for association actions, shared metadata editing, profile settings, Crossref/OpenAlex enrichment, manual submission, and BibTeX/JSON discovery preview & import), and Admin Workspace (`/admin` for `DEPT_ADMIN` and `SUPER_ADMIN`).
-- [x] **Validation:** `manage.py check`, `makemigrations --check --dry-run`, `54/54` backend tests (`accounts`, `departments`, `faculty`, `publications`), and `frontend` `npm run build` (`vite build`) passed.
+- [x] **Batch 1 — Phases 0–3 (Faculty Scraper, Initial Seeding & Researcher Identity):**
+  - **Phase 0 (Audit):** Verified `core-backend/` structure (`accounts`, `departments`, `faculty`, `publications`, `config`), five-table schema, `UserManager`, and absence of `openalex_id` on `FacultyProfile`.
+  - **Phase 1 (`scripts/faculty_scraper/`):** Implemented standalone DDU faculty scraper (`scraper.py`, `extractors.py`, `normalizers.py`, `validators.py`, `exporters.py`, `README.md`) exporting `faculty_seed.json`, `faculty_seed.csv`, and `faculty_seed_report.json` with zero DB writes and `6/6` offline `pytest` tests passing.
+  - **Phase 2 (`faculty/management/commands/import_faculty.py`):** Implemented idempotent seeding command with `--dry-run`, `--default-password` (default `1234567890`), per-record `transaction.atomic()`, `UserManager.create_user()` hashing, password/role/department preservation on re-import, and safe optional metadata backfill.
+  - **Phase 3 (`faculty/models.py`, `faculty/identifiers.py`, `faculty/serializers.py`, `faculty/views.py`, `faculty/urls.py`):** Added `FacultyProfile.openalex_id` via migration `faculty.0002_facultyprofile_openalex_id`, ORCID (ISO 7064 MOD 11-2 checksum), OpenAlex (`A<digits>`), and Google Scholar (`?user=`) normalizers/validators, self-service & admin identifier updates, and non-mutating `POST /api/v1/faculty/me/identifiers/verify/` (`VERIFIED_MATCH`, `UNCERTAIN_MATCH`, `NOT_FOUND`) for OpenAlex and ORCID.
+- [x] **Validation:** `manage.py check`, `makemigrations --check --dry-run`, `manage.py migrate`, `66/66` backend tests (`accounts`, `departments`, `faculty`, `publications`), and `6/6` offline `pytest` scraper tests passed.
 
 ## Upcoming modules
-- None — Modules 1–7 core implementation complete.
+- Batch 2 — Automated Publication Discovery, Author Matching & Deduplication (planned).
 
 ## Explicitly deferred
 
