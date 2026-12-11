@@ -42,6 +42,10 @@ class FacultyProfile(models.Model):
         ]
 
     def clean(self):
+        if self.full_name:
+            self.full_name = " ".join(self.full_name.split())
+        if self.designation:
+            self.designation = " ".join(self.designation.split())
         if self.institutional_email is not None:
             self.institutional_email = self.institutional_email.strip().lower() or None
         for field_name in (

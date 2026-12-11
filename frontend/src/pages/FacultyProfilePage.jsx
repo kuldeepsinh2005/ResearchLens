@@ -91,7 +91,8 @@ export default function FacultyProfilePage() {
         {(profile.official_profile_url ||
           profile.scholar_profile_url ||
           profile.scholar_id ||
-          profile.orcid) && (
+          profile.orcid ||
+          profile.openalex_id) && (
           <div className="flex flex-wrap gap-3 pt-2 border-t border-slate-100 text-xs">
             {profile.official_profile_url && (
               <a
@@ -121,6 +122,11 @@ export default function FacultyProfilePage() {
             {profile.orcid && (
               <span className="px-3 py-1.5 rounded-md bg-slate-100 text-slate-600">
                 ORCID: {profile.orcid}
+              </span>
+            )}
+            {profile.openalex_id && (
+              <span className="px-3 py-1.5 rounded-md bg-slate-100 text-slate-600">
+                OpenAlex ID: {profile.openalex_id}
               </span>
             )}
           </div>

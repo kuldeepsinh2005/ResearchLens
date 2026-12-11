@@ -54,6 +54,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         source_url = args.url
         source_urls = [args.url]
+        input_file = None
     else:
         html_path = Path(args.input_html)
         if not html_path.is_file():
@@ -61,7 +62,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         html = html_path.read_text(encoding="utf-8")
         source_url = args.base_url
-        source_urls = [str(html_path)]
+        source_urls = [args.base_url] if args.base_url else []
+        input_file = str(html_path)
 
     records = extract_faculty_from_html(
         html,
@@ -82,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         department=dept_code,
         source_urls=source_urls,
         output_dir=args.output_dir,
+        input_file=input_file,
     )
     print(
         f"Extracted {len(records)} records ({len(validation_summary['valid_records'])} valid) -> {paths['json']}"

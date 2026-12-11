@@ -33,11 +33,15 @@ export default function AdminWorkspacePage() {
     institutional_email: "",
     scholar_id: "",
     orcid: "",
+    openalex_id: "",
   });
 
   // Faculty edit form
   const [editingFacultyId, setEditingFacultyId] = useState(null);
   const [editFacultyForm, setEditFacultyForm] = useState({});
+  const [verifyingFacProvider, setVerifyingFacProvider] = useState("");
+  const [verifyFacResult, setVerifyFacResult] = useState(null);
+  const [verifyFacErr, setVerifyFacErr] = useState("");
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -148,6 +152,7 @@ export default function AdminWorkspacePage() {
         institutional_email: onboardForm.institutional_email.trim() || null,
         scholar_id: onboardForm.scholar_id.trim() || null,
         orcid: onboardForm.orcid.trim() || null,
+        openalex_id: onboardForm.openalex_id.trim() || null,
       };
       if (onboardForm.password.trim()) {
         payload.password = onboardForm.password;
@@ -165,6 +170,7 @@ export default function AdminWorkspacePage() {
         institutional_email: "",
         scholar_id: "",
         orcid: "",
+        openalex_id: "",
       });
       setSuccess("Faculty account and profile onboarded.");
       await loadData();
@@ -175,6 +181,8 @@ export default function AdminWorkspacePage() {
 
   const openFacultyEditor = (fac) => {
     setEditingFacultyId(fac.id);
+    setVerifyFacResult(null);
+    setVerifyFacErr("");
     setEditFacultyForm({
       full_name: fac.full_name || "",
       designation: fac.designation || "",
@@ -184,7 +192,29 @@ export default function AdminWorkspacePage() {
       scholar_profile_url: fac.scholar_profile_url || "",
       scholar_id: fac.scholar_id || "",
       orcid: fac.orcid || "",
+      openalex_id: fac.openalex_id || "",
     });
+  };
+
+  const handleVerifyFacultyIdentifier = async (facId, provider, identifier) => {
+    setVerifyFacErr("");
+    setVerifyFacResult(null);
+    if (!identifier || !identifier.trim()) {
+      setVerifyFacErr(`Enter an ${provider} identifier before verifying.`);
+      return;
+    }
+    setVerifyingFacProvider(provider);
+    try {
+      const res = await adminFacultyApi.verifyIdentifier(facId, {
+        provider,
+        identifier: identifier.trim(),
+      });
+      setVerifyFacResult(res);
+    } catch (err) {
+      setVerifyFacErr(err.message || "Identifier verification failed.");
+    } finally {
+      setVerifyingFacProvider("");
+    }
   };
 
   const handleSaveFaculty = async (e, facId) => {
@@ -200,6 +230,7 @@ export default function AdminWorkspacePage() {
         scholar_profile_url: editFacultyForm.scholar_profile_url.trim() || null,
         scholar_id: editFacultyForm.scholar_id.trim() || null,
         orcid: editFacultyForm.orcid.trim() || null,
+        openalex_id: editFacultyForm.openalex_id.trim() || null,
       };
       if (isSuperAdmin && editFacultyForm.department) {
         payload.department = editFacultyForm.department;
@@ -481,6 +512,16 @@ export default function AdminWorkspacePage() {
               className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
             />
           </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">OpenAlex ID</label>
+            <input
+              type="text"
+              value={onboardForm.openalex_id}
+              onChange={(e) => setOnboardForm((f) => ({ ...f, openalex_id: e.target.value }))}
+              placeholder="A5023888391"
+              className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+            />
+          </div>
           <div className="flex items-end">
             <button
               type="submit"
@@ -673,15 +714,103 @@ export default function AdminWorkspacePage() {
                       <label className="block text-xs font-medium text-slate-600 mb-1">
                         ORCID
                       </label>
-                      <input
-                        type="text"
-                        value={editFacultyForm.orcid}
-                        onChange={(e) =>
-                          setEditFacultyForm((f) => ({ ...f, orcid: e.target.value }))
-                        }
-                        className="w-full rounded border border-slate-300 px-2.5 py-1.5"
-                      />
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={editFacultyForm.orcid}
+                          onChange={(e) =>
+                            setEditFacultyForm((f) => ({ ...f, orcid: e.target.value }))
+                          }
+                          className="w-full rounded border border-slate-300 px-2.5 py-1.5"
+                        />
+                        <button
+                          type="button"
+                          disabled={Boolean(verifyingFacProvider)}
+                          onClick={() =>
+                            handleVerifyFacultyIdentifier(fac.id, "ORCID", editFacultyForm.orcid)
+                          }
+                          className="shrink-0 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                        >
+                          {verifyingFacProvider === "ORCID" ? "..." : "Verify"}
+                        </button>
+                      </div>
                     </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        OpenAlex ID
+                      </label>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={editFacultyForm.openalex_id}
+                          onChange={(e) =>
+                            setEditFacultyForm((f) => ({ ...f, openalex_id: e.target.value }))
+                          }
+                          className="w-full rounded border border-slate-300 px-2.5 py-1.5"
+                        />
+                        <button
+                          type="button"
+                          disabled={Boolean(verifyingFacProvider)}
+                          onClick={() =>
+                            handleVerifyFacultyIdentifier(
+                              fac.id,
+                              "OPENALEX",
+                              editFacultyForm.openalex_id
+                            )
+                          }
+                          className="shrink-0 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                        >
+                          {verifyingFacProvider === "OPENALEX" ? "..." : "Verify"}
+                        </button>
+                      </div>
+                    </div>
+                    {(verifyFacErr || verifyFacResult) && (
+                      <div className="md:col-span-3 rounded border border-slate-200 bg-white p-2.5 text-xs space-y-1">
+                        {verifyFacErr && <p className="text-rose-700">{verifyFacErr}</p>}
+                        {verifyFacResult && (
+                          <>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-slate-800">
+                                {verifyFacResult.provider}: {verifyFacResult.normalized_identifier}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded font-medium ${
+                                  verifyFacResult.status === "VERIFIED_MATCH"
+                                    ? "bg-emerald-100 text-emerald-800"
+                                    : verifyFacResult.status === "UNCERTAIN_MATCH"
+                                    ? "bg-amber-100 text-amber-800"
+                                    : "bg-rose-100 text-rose-800"
+                                }`}
+                              >
+                                {verifyFacResult.status}
+                              </span>
+                            </div>
+                            {verifyFacResult.warning && (
+                              <p className="text-rose-700">{verifyFacResult.warning}</p>
+                            )}
+                            {verifyFacResult.comparison?.external_name && (
+                              <div className="text-slate-700">
+                                External Name:{" "}
+                                <strong>{verifyFacResult.comparison.external_name}</strong>
+                              </div>
+                            )}
+                            {verifyFacResult.comparison?.external_affiliations?.length > 0 && (
+                              <div className="text-slate-600">
+                                Affiliations:{" "}
+                                {verifyFacResult.comparison.external_affiliations.join("; ")}
+                              </div>
+                            )}
+                            {verifyFacResult.comparison?.reasons?.length > 0 && (
+                              <ul className="list-disc pl-4 text-slate-600">
+                                {verifyFacResult.comparison.reasons.map((r, idx) => (
+                                  <li key={idx}>{r}</li>
+                                ))}
+                              </ul>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
                     <div className="md:col-span-3 flex justify-end gap-2">
                       <button
                         type="submit"

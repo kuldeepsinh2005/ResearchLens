@@ -206,6 +206,8 @@ export const facultyApi = {
     apiRequest("/faculty/me/", { method: "PATCH", body: payload, auth: true }),
   getMyPublications: (params = {}) =>
     apiRequest(`/faculty/me/publications/${toQueryString(params)}`, { auth: true }),
+  verifyIdentifier: (payload) =>
+    apiRequest("/faculty/me/identifiers/verify/", { method: "POST", body: payload, auth: true }),
 };
 
 export const publicationsApi = {
@@ -253,4 +255,6 @@ export const adminFacultyApi = {
     apiRequest(`/admin/faculty/${id}/deactivate/`, { method: "POST", auth: true }),
   reactivate: (id) =>
     apiRequest(`/admin/faculty/${id}/reactivate/`, { method: "POST", auth: true }),
+  verifyIdentifier: (id, payload) =>
+    apiRequest(`/admin/faculty/${id}/verify-identifier/`, { method: "POST", body: payload, auth: true }),
 };

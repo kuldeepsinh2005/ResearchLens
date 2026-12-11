@@ -155,6 +155,59 @@ def test_cli_offline_fixture_and_exports(tmp_path: Path):
     assert report["extracted_count"] == 3
     assert report["valid_count"] == 2
     assert report["records_with_missing_fields"] == 1
+    assert report["source_urls"] == ["https://www.ddu.ac.in/ce-faculty"]
+    assert report["input_file"] == str(fixture)
+
+
+def test_cli_offline_without_base_url_traceability(tmp_path: Path):
+    html = """
+    <div class="faculty-card">
+      <h3 class="faculty-name">Dr. Offline Only</h3>
+      <span class="designation">Professor</span>
+      <a href="mailto:offline@ddu.ac.in">offline@ddu.ac.in</a>
+      <a class="profile-link" href="https://www.ddu.ac.in/faculty/offline">Profile</a>
+    </div>
+    """
+    fixture = tmp_path / "offline.html"
+    fixture.write_text(html, encoding="utf-8")
+    out_dir = tmp_path / "out_no_base"
+
+    assert main(["--department", "CE", "--input-html", str(fixture), "--output-dir", str(out_dir)]) == 0
+    report = json.loads((out_dir / "faculty_seed_report.json").read_text(encoding="utf-8"))
+    assert report["source_urls"] == []
+    assert report["input_file"] == str(fixture)
+
+
+def test_profile_url_classification_email_boundaries_and_orcid_checksum():
+    tricky_html = """
+    <html><body>
+      <div class="faculty-card">
+        <h3 class="faculty-name">Dr. Boundary Test</h3>
+        <span class="designation">Associate Professor</span>
+        <a href="#bio">Bio Anchor</a>
+        <a href="javascript:void(0)">JS Link</a>
+        <a href="/downloads/cv.pdf">Download CV</a>
+        <a href="/departments/ce">CE Breadcrumb</a>
+        <a href="/faculty/boundary-test">Faculty Page</a>
+        <a href="https://scholar.google.com/citations?user=XyZ123456789">Scholar</a>
+        <a href="https://orcid.org/0000-0002-1825-0098">Invalid Checksum ORCID</a>
+        <p>Invalid plain ORCID 0000-0001-2345-6780 and valid 0000-0002-1694-233X</p>
+        <p>Contact: john@ddu.ac.inPhone: 123</p>
+        <p>Actual: Jane.Doe@DDU.AC.IN.</p>
+      </div>
+    </body></html>
+    """
+    records = extract_faculty_from_html(
+        tricky_html,
+        department="CE",
+        source_url="https://www.ddu.ac.in/ce-faculty",
+    )
+    assert len(records) == 1
+    rec = records[0]
+    assert rec["official_profile_url"] == "https://www.ddu.ac.in/faculty/boundary-test"
+    assert rec["scholar_id"] == "XyZ123456789"
+    assert rec["orcid"] == "0000-0002-1694-233X"
+    assert rec["institutional_email"] == "jane.doe@ddu.ac.in"
 
 
 def test_cli_errors_and_http_failure(tmp_path: Path):

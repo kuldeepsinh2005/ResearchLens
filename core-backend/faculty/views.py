@@ -87,6 +87,19 @@ class AdminFacultyViewSet(viewsets.ModelViewSet):
             profile.user.save(update_fields=["is_active", "updated_at"])
         return Response(AdminFacultyReadSerializer(profile).data)
 
+    @action(detail=True, methods=["post"], url_path="verify-identifier")
+    def verify_identifier(self, request, pk=None):
+        """Verify an external OpenAlex or ORCID identifier against the target faculty profile (read-only)."""
+        profile = self.get_object()
+        serializer = IdentifierVerifySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result = verify_researcher_identifier(
+            faculty_profile=profile,
+            provider=serializer.validated_data["provider"],
+            identifier=serializer.validated_data["identifier"],
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
 
 class FacultySelfServiceView(APIView):
     """Retrieve and update permitted fields on the authenticated faculty member's own profile."""

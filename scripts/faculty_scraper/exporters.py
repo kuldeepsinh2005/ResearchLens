@@ -28,6 +28,7 @@ def export_faculty_seed(
     department: str,
     source_urls: list[str],
     output_dir: str | Path,
+    input_file: str | None = None,
 ) -> dict[str, Path]:
     """Write faculty_seed.json, faculty_seed.csv, and faculty_seed_report.json."""
     out_path = Path(output_dir)
@@ -48,6 +49,7 @@ def export_faculty_seed(
     report = {
         "extracted_at": datetime.now(timezone.utc).isoformat(),
         "source_urls": source_urls,
+        "input_file": input_file,
         "department": department,
         "extracted_count": len(records),
         "valid_count": len(validation_summary["valid_records"]),

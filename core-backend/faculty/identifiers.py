@@ -17,6 +17,7 @@ _ORCID_RAW_RE = re.compile(r"^(?:https?://orcid\.org/)?(\d{4}-\d{4}-\d{4}-\d{3}[
 _ORCID_COMPACT_RE = re.compile(r"^(\d{15}[\dX])$", re.I)
 _OPENALEX_RE = re.compile(r"^(?:https?://openalex\.org/(?:authors/)?)?(A\d+)$", re.I)
 _SCHOLAR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,32}$")
+_SCHOLAR_HOST_RE = re.compile(r"^scholar\.google\.(?:com|co\.[a-z]{2}|[a-z]{2,3})$")
 
 
 def validate_orcid_checksum(orcid_digits: str) -> bool:
@@ -77,8 +78,14 @@ def normalize_scholar_id(value: str | None) -> str | None:
     if not cleaned:
         return None
 
-    if "scholar.google." in cleaned.lower() or cleaned.lower().startswith(("http://", "https://")):
+    lowered = cleaned.lower()
+    if lowered.startswith(("http://", "https://")) or "://" in cleaned or "/" in cleaned or "?" in cleaned:
         parsed = urlparse(cleaned)
+        hostname = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() not in ("http", "https") or not _SCHOLAR_HOST_RE.match(hostname):
+            raise ValidationError("Google Scholar URL must use an official scholar.google.* host.")
+        if parsed.path.rstrip("/") != "/citations":
+            raise ValidationError("Google Scholar URL must point to the /citations profile path.")
         qs = parse_qs(parsed.query)
         user_vals = qs.get("user")
         if not user_vals or not user_vals[0].strip():
@@ -171,6 +178,8 @@ def lookup_openalex_author(openalex_id: str) -> tuple[dict[str, Any] | None, str
 
     if resp.status_code == 404:
         return None, None
+    if resp.status_code == 429:
+        return None, "OpenAlex rate limit exceeded (HTTP 429)."
     if resp.status_code >= 400:
         return None, f"OpenAlex returned HTTP {resp.status_code}."
 
@@ -228,6 +237,8 @@ def lookup_orcid_person(orcid: str) -> tuple[dict[str, Any] | None, str | None]:
 
     if resp.status_code == 404:
         return None, None
+    if resp.status_code == 429:
+        return None, "ORCID rate limit exceeded (HTTP 429)."
     if resp.status_code >= 400:
         return None, f"ORCID returned HTTP {resp.status_code}."
 
@@ -305,7 +316,7 @@ def verify_researcher_identifier(
         return {
             "provider": provider_upper,
             "normalized_identifier": norm_id,
-            "status": "NOT_FOUND",
+            "status": "LOOKUP_FAILED",
             "warning": warning,
             "comparison": None,
         }

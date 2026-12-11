@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 from django.core.management import call_command
+from django.core.management.base import CommandError
 
 from django.db import IntegrityError
 from django.test import TestCase
@@ -761,6 +762,67 @@ class ImportFacultyCommandTests(TestCase):
             self.assertEqual(fail_summary["failed"], 1)
             self.assertFalse(User.objects.filter(email="rollback.seed@ddu.ac.in").exists())
 
+    def test_inactive_department_rejected_and_default_password_validated(self):
+        Department.objects.create(code="MECH", name="Mechanical Engineering", is_active=False)
+
+        # Empty or short --default-password raises CommandError before any writes
+        for bad_pw in ("", "   ", "short"):
+            with self.assertRaises(CommandError):
+                self._run_import(
+                    [
+                        {
+                            "full_name": "Dr. Valid User",
+                            "designation": "Professor",
+                            "department": "CE",
+                            "institutional_email": "valid.pw@ddu.ac.in",
+                        }
+                    ],
+                    default_password=bad_pw,
+                )
+        self.assertFalse(User.objects.filter(email="valid.pw@ddu.ac.in").exists())
+
+        # Inactive department is rejected as invalid
+        summary, _ = self._run_import(
+            [
+                {
+                    "full_name": "Dr. Inactive Dept",
+                    "designation": "Professor",
+                    "department": "MECH",
+                    "institutional_email": "inactive.dept@ddu.ac.in",
+                }
+            ]
+        )
+        self.assertEqual(summary["invalid"], 1)
+        self.assertEqual(summary["created"], 0)
+        self.assertFalse(User.objects.filter(email="inactive.dept@ddu.ac.in").exists())
+
+    def test_duplicate_normalized_email_within_seed_file_excludes_conflicting_records(self):
+        records = [
+            {
+                "full_name": "Dr. Dup One",
+                "designation": "Professor",
+                "department": "CE",
+                "institutional_email": "Dup.User@DDU.AC.IN",
+            },
+            {
+                "full_name": "Dr. Dup Two",
+                "designation": "Associate Professor",
+                "department": "IT",
+                "institutional_email": "dup.user@ddu.ac.in",
+            },
+            {
+                "full_name": "Dr. Unique User",
+                "designation": "Assistant Professor",
+                "department": "CE",
+                "institutional_email": "unique.user@ddu.ac.in",
+            },
+        ]
+        summary, _ = self._run_import(records)
+        self.assertEqual(summary["created"], 1)
+        self.assertEqual(summary["skipped"], 2)
+        self.assertFalse(User.objects.filter(email="dup.user@ddu.ac.in").exists())
+        self.assertTrue(User.objects.filter(email="unique.user@ddu.ac.in").exists())
+
 
 class ResearcherIdentityAndVerificationTests(TestCase):
     def setUp(self):
@@ -809,8 +871,34 @@ class ResearcherIdentityAndVerificationTests(TestCase):
             normalize_scholar_id("https://scholar.google.com/citations?user=AbCdEf123456&hl=en"),
             "AbCdEf123456",
         )
+        self.assertEqual(
+            normalize_scholar_id("https://scholar.google.co.in/citations?user=AbCdEf123456"),
+            "AbCdEf123456",
+        )
         with self.assertRaises(DrfValidationError):
             normalize_scholar_id("https://scholar.google.com/citations?hl=en")
+        with self.assertRaises(DrfValidationError):
+            normalize_scholar_id("https://example.com/profile?user=AbCdEf123456")
+        with self.assertRaises(DrfValidationError):
+            normalize_scholar_id("https://scholar.google.com.evil.example/citations?user=AbCdEf123456")
+        with self.assertRaises(DrfValidationError):
+            normalize_scholar_id("https://scholar.google.com/scholar?user=AbCdEf123456")
+        with self.assertRaises(DrfValidationError):
+            normalize_scholar_id("bad")
+
+    def test_faculty_profile_clean_normalizes_full_name_and_designation_whitespace(self):
+        user = User.objects.create_user(
+            email="ws.fac@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        profile = FacultyProfile.objects.create(
+            user=user,
+            department=self.dept_ce,
+            full_name="  Dr.   Alice   Sharma  ",
+            designation="  Associate\t\n Professor ",
+        )
+        profile.refresh_from_db()
+        self.assertEqual(profile.full_name, "Dr. Alice Sharma")
+        self.assertEqual(profile.designation, "Associate Professor")
 
     def test_faculty_and_admin_identifier_update_permissions(self):
         self.client.force_authenticate(user=self.user)
@@ -934,7 +1022,7 @@ class ResearcherIdentityAndVerificationTests(TestCase):
                 format="json",
             )
         self.assertEqual(res_to.status_code, 200)
-        self.assertEqual(res_to.data["status"], "NOT_FOUND")
+        self.assertEqual(res_to.data["status"], "LOOKUP_FAILED")
         self.assertIsNotNone(res_to.data["warning"])
 
         # Admin cannot access faculty-only self-service verify endpoint
@@ -947,4 +1035,122 @@ class ResearcherIdentityAndVerificationTests(TestCase):
             ).status_code,
             403,
         )
+
+    def test_external_lookup_failed_distinguished_from_not_found(self):
+        self.client.force_authenticate(user=self.user)
+
+        def _mock_cm(fake_get):
+            fake_client = MagicMock()
+            fake_client.get.side_effect = fake_get
+            cm = MagicMock()
+            cm.__enter__.return_value = fake_client
+            cm.__exit__.return_value = False
+            return patch("faculty.identifiers.httpx.Client", return_value=cm)
+
+        # HTTP 429, 500, malformed JSON, and unexpected structure -> LOOKUP_FAILED
+        scenarios = [
+            ("OPENALEX", "A111111", lambda url, params=None: MagicMock(status_code=429)),
+            ("OPENALEX", "A111111", lambda url, params=None: MagicMock(status_code=503)),
+            (
+                "OPENALEX",
+                "A111111",
+                lambda url, params=None: MagicMock(
+                    status_code=200, json=MagicMock(side_effect=ValueError("bad json"))
+                ),
+            ),
+            (
+                "OPENALEX",
+                "A111111",
+                lambda url, params=None: MagicMock(status_code=200, json=MagicMock(return_value={})),
+            ),
+            ("ORCID", "0000-0002-1825-0097", lambda url, params=None: MagicMock(status_code=429)),
+            (
+                "ORCID",
+                "0000-0002-1825-0097",
+                lambda url, params=None: MagicMock(
+                    status_code=200, json=MagicMock(side_effect=ValueError("bad json"))
+                ),
+            ),
+        ]
+        for provider, identifier, fake_get in scenarios:
+            with _mock_cm(fake_get):
+                res = self.client.post(
+                    "/api/v1/faculty/me/identifiers/verify/",
+                    {"provider": provider, "identifier": identifier},
+                    format="json",
+                )
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.data["status"], "LOOKUP_FAILED")
+            self.assertTrue(bool(res.data["warning"]))
+
+    def test_admin_verify_identifier_endpoint_scoping_and_read_only(self):
+        dept_it = Department.objects.create(code="IT", name="Information Technology")
+        it_user = User.objects.create_user(
+            email="it.fac@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        it_profile = FacultyProfile.objects.create(
+            user=it_user,
+            department=dept_it,
+            full_name="Dr. IT Prof",
+            designation="Professor",
+        )
+        super_admin = User.objects.create_user(
+            email="super.verify@ddu.ac.in", password="Password123!", role=UserRole.SUPER_ADMIN
+        )
+
+        fake_client = MagicMock()
+        resp_200 = MagicMock(status_code=200)
+        resp_200.json.return_value = {
+            "id": "https://openalex.org/A5023888391",
+            "display_name": "Alice Sharma",
+            "last_known_institutions": [{"display_name": "Dharmsinh Desai University"}],
+        }
+        fake_client.get.return_value = resp_200
+        cm = MagicMock()
+        cm.__enter__.return_value = fake_client
+        cm.__exit__.return_value = False
+
+        # FACULTY -> 403
+        self.client.force_authenticate(user=self.user)
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/admin/faculty/{self.profile.id}/verify-identifier/",
+                {"provider": "OPENALEX", "identifier": "A5023888391"},
+                format="json",
+            ).status_code,
+            403,
+        )
+
+        # DEPT_ADMIN own department -> 200 and read-only
+        self.client.force_authenticate(user=self.admin)
+        with patch("faculty.identifiers.httpx.Client", return_value=cm):
+            res_own = self.client.post(
+                f"/api/v1/admin/faculty/{self.profile.id}/verify-identifier/",
+                {"provider": "OPENALEX", "identifier": "a5023888391"},
+                format="json",
+            )
+        self.assertEqual(res_own.status_code, 200)
+        self.assertEqual(res_own.data["status"], "VERIFIED_MATCH")
+        self.profile.refresh_from_db()
+        self.assertIsNone(self.profile.openalex_id)
+
+        # DEPT_ADMIN cross-department -> 404
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/admin/faculty/{it_profile.id}/verify-identifier/",
+                {"provider": "OPENALEX", "identifier": "A5023888391"},
+                format="json",
+            ).status_code,
+            404,
+        )
+
+        # SUPER_ADMIN any department -> 200
+        self.client.force_authenticate(user=super_admin)
+        with patch("faculty.identifiers.httpx.Client", return_value=cm):
+            res_super = self.client.post(
+                f"/api/v1/admin/faculty/{it_profile.id}/verify-identifier/",
+                {"provider": "OPENALEX", "identifier": "A5023888391"},
+                format="json",
+            )
+        self.assertEqual(res_super.status_code, 200)
 

@@ -61,6 +61,9 @@ class Command(BaseCommand):
         dry_run: bool = options["dry_run"]
         default_password: str = options["default_password"]
 
+        if not default_password or not default_password.strip() or len(default_password) < 8:
+            raise CommandError("Default password must be at least 8 non-empty characters.")
+
         if not seed_path.is_file():
             raise CommandError(f"Seed file not found: {seed_path}")
 
@@ -83,6 +86,16 @@ class Command(BaseCommand):
             "issues": [],
         }
         url_validator = URLValidator(schemes=["http", "https"])
+
+        # Identify duplicate normalized institutional emails across the entire seed file first.
+        email_counts: dict[str, int] = {}
+        for entry in raw_data:
+            if isinstance(entry, dict):
+                raw_em = _clean_str(entry.get("institutional_email"))
+                if raw_em:
+                    norm_em = raw_em.lower()
+                    email_counts[norm_em] = email_counts.get(norm_em, 0) + 1
+        duplicate_emails = {em for em, cnt in email_counts.items() if cnt > 1}
 
         for idx, entry in enumerate(raw_data):
             if not isinstance(entry, dict):
@@ -110,6 +123,8 @@ class Command(BaseCommand):
                     validation_errors.append("institutional_email is not a valid email address.")
             if department is None:
                 validation_errors.append("Valid existing department (code or name) is required.")
+            elif not department.is_active:
+                validation_errors.append(f"Department '{department.code}' is inactive.")
 
             optional_urls: dict[str, str | None] = {}
             for url_field in ("official_profile_url", "scholar_profile_url"):
@@ -154,6 +169,17 @@ class Command(BaseCommand):
                         "index": idx,
                         "email": email,
                         "reason": "; ".join(validation_errors),
+                    }
+                )
+                continue
+
+            if email in duplicate_emails:
+                summary["skipped"] += 1
+                summary["issues"].append(
+                    {
+                        "index": idx,
+                        "email": email,
+                        "reason": "Duplicate institutional_email within seed file; conflicting records excluded.",
                     }
                 )
                 continue

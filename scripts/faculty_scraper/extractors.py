@@ -28,10 +28,36 @@ from .normalizers import (
 DEFAULT_USER_AGENT = (
     "ResearchLensFacultySeedBot/1.0 (+https://www.ddu.ac.in; academic-repository-seeding)"
 )
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_ORCID_RE = re.compile(r"(?:https?://orcid\.org/)?(\d{4}-\d{4}-\d{4}-\d{3}[\dX])", re.I)
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,6})(?![A-Za-z0-9]|\.[A-Za-z0-9])"
+)
+_ORCID_RE = re.compile(r"(?:https?://orcid\.org/)?(\d{4}-\d{4}-\d{4}-\d{3}[\dX])\b", re.I)
+_IGNORED_EXTENSIONS = (
+    ".pdf",
+    ".doc",
+    ".docx",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".gif",
+    ".zip",
+)
 
 _LAST_FETCH_TS = 0.0
+
+
+def _is_valid_orcid_checksum(orcid_hyphenated: str) -> bool:
+    """Validate 16-digit ORCID (with hyphens) via ISO 7064 MOD 11-2."""
+    compact = orcid_hyphenated.replace("-", "")
+    if len(compact) != 16 or not compact[:15].isdigit():
+        return False
+    total = 0
+    for ch in compact[:15]:
+        total = (total + int(ch)) * 2
+    remainder = total % 11
+    result = (12 - remainder) % 11
+    expected = "X" if result == 10 else str(result)
+    return compact[15].upper() == expected
 
 
 class ScraperFetchError(Exception):
@@ -129,27 +155,52 @@ def _extract_from_container(
 
     for link in container.select("a[href]"):
         href = clean_whitespace(link.get("href"))
-        if not href or href.lower().startswith("mailto:"):
+        if not href or href.startswith("#"):
             continue
+        lower_href = href.lower()
+        if lower_href.startswith(("mailto:", "javascript:", "tel:", "data:")):
+            continue
+
         abs_url = urljoin(source_url, href) if source_url else href
-        lower_url = abs_url.lower()
-        if "scholar.google." in lower_url and not scholar_profile_url:
-            scholar_profile_url = normalize_url(abs_url)
-        elif "orcid.org/" in lower_url and not orcid:
-            m = _ORCID_RE.search(abs_url)
-            if m:
-                orcid = m.group(1).upper()
-        elif (
-            "profile" in " ".join(link.get("class", [])).lower()
-            or "profile" in link.get_text(" ", strip=True).lower()
-            or (source_url and urlparse(abs_url).netloc == urlparse(source_url).netloc)
-        ) and not official_profile_url:
-            official_profile_url = normalize_url(abs_url)
+        parsed_abs = urlparse(abs_url)
+        if parsed_abs.scheme.lower() not in ("http", "https") or not parsed_abs.netloc:
+            continue
+
+        path_lower = parsed_abs.path.lower()
+        if path_lower.endswith(_IGNORED_EXTENSIONS):
+            continue
+
+        host_lower = parsed_abs.netloc.lower()
+        if "scholar.google." in host_lower:
+            if not scholar_profile_url:
+                scholar_profile_url = normalize_url(abs_url)
+            continue
+        if host_lower == "orcid.org" or host_lower.endswith(".orcid.org"):
+            if not orcid:
+                m = _ORCID_RE.search(abs_url)
+                if m and _is_valid_orcid_checksum(m.group(1)):
+                    orcid = m.group(1).upper()
+            continue
+
+        if not official_profile_url:
+            if source_url and abs_url.rstrip("/") == source_url.rstrip("/"):
+                continue
+            link_classes = " ".join(link.get("class", [])).lower()
+            link_text = link.get_text(" ", strip=True).lower()
+            is_profile_hint = (
+                "profile" in link_classes
+                or "profile" in link_text
+                or "faculty" in path_lower
+                or "profile" in path_lower
+            )
+            if is_profile_hint:
+                official_profile_url = normalize_url(abs_url)
 
     if not orcid:
-        m = _ORCID_RE.search(container.get_text(" ", strip=True))
-        if m:
-            orcid = m.group(1).upper()
+        for m in _ORCID_RE.finditer(container.get_text(" ", strip=True)):
+            if _is_valid_orcid_checksum(m.group(1)):
+                orcid = m.group(1).upper()
+                break
 
     scholar_id = _extract_scholar_id(scholar_profile_url)
 
