@@ -194,15 +194,6 @@ class FacultyIdentifierVerifyView(APIView):
         )
         return Response(result, status=status.HTTP_200_OK)
 
-    @action(detail=True, methods=["post"], url_path="discover-works")
-    def discover_works(self, request, pk=None):
-        """Initiate or retry read-only publication discovery for an authorized faculty profile."""
-        from publications.discovery import preview_faculty_works_discovery
-
-        profile = self.get_object()
-        result = preview_faculty_works_discovery(profile)
-        return Response(result, status=status.HTTP_200_OK)
-
 
 def _active_public_faculty_queryset():
     return (

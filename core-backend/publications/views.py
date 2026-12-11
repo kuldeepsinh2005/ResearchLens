@@ -285,6 +285,7 @@ class FacultyWorksDiscoveryImportView(APIView):
             faculty_profile=faculty_profile,
             user=request.user,
             confirmed_matches=serializer.validated_data.get("confirmed_matches"),
+            confirmed_new_indices=serializer.validated_data.get("confirmed_new_indices"),
             author_positions=serializer.validated_data.get("author_positions"),
         )
         return Response(result, status=status.HTTP_200_OK)

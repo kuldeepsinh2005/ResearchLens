@@ -421,6 +421,11 @@ class FacultyWorksDiscoveryImportSerializer(serializers.Serializer):
         required=False,
         default=dict,
     )
+    confirmed_new_indices = serializers.ListField(
+        child=serializers.IntegerField(min_value=0),
+        required=False,
+        default=list,
+    )
     author_positions = serializers.DictField(
         child=serializers.IntegerField(min_value=1),
         required=False,
@@ -455,8 +460,56 @@ class FacultyWorksDiscoveryImportSerializer(serializers.Serializer):
             for k, v in self._normalize_index_map(value, "confirmed_matches").items()
         }
 
+    def validate_confirmed_new_indices(self, value):
+        raw_list = (
+            self.initial_data.get("confirmed_new_indices")
+            if isinstance(self.initial_data, dict)
+            else None
+        )
+        if isinstance(raw_list, list):
+            for raw_item in raw_list:
+                if isinstance(raw_item, bool) or not isinstance(raw_item, int):
+                    raise serializers.ValidationError(
+                        "confirmed_new_indices must contain non-negative integers only."
+                    )
+        total = len(self.initial_data.get("candidates") or []) if isinstance(self.initial_data, dict) else 0
+        deduped: list[int] = []
+        for idx_int in value:
+            if idx_int < 0 or idx_int >= total:
+                raise serializers.ValidationError(
+                    f"Index '{idx_int}' is out of range for candidates."
+                )
+            if idx_int not in deduped:
+                deduped.append(idx_int)
+        return deduped
+
     def validate_author_positions(self, value):
+        raw_map = (
+            self.initial_data.get("author_positions")
+            if isinstance(self.initial_data, dict)
+            else None
+        )
+        if isinstance(raw_map, dict):
+            for raw_k, raw_v in raw_map.items():
+                if isinstance(raw_v, bool) or not isinstance(raw_v, int):
+                    raise serializers.ValidationError(
+                        f"Position for key '{raw_k}' must be a positive integer."
+                    )
         return self._normalize_index_map(value, "author_positions")
+
+    def validate(self, attrs):
+        matches = attrs.get("confirmed_matches") or {}
+        new_indices = {str(i) for i in (attrs.get("confirmed_new_indices") or [])}
+        overlap = set(matches.keys()) & new_indices
+        if overlap:
+            raise serializers.ValidationError(
+                {
+                    "confirmed_new_indices": (
+                        f"Indices {sorted(overlap)} cannot be in both confirmed_matches and confirmed_new_indices."
+                    )
+                }
+            )
+        return attrs
 
 
 class PublicationMergeSerializer(serializers.Serializer):

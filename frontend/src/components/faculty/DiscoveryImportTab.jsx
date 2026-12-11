@@ -16,6 +16,7 @@ export default function DiscoveryImportTab({ onImported }) {
   // Phase 9 automatic OpenAlex + Crossref historical works discovery
   const [autoData, setAutoData] = useState(null);
   const [autoSelected, setAutoSelected] = useState({});
+  const [autoConfirmedMatches, setAutoConfirmedMatches] = useState({});
   const [autoPositions, setAutoPositions] = useState({});
   const [autoImportRes, setAutoImportRes] = useState(null);
   const [autoLoading, setAutoLoading] = useState(false);
@@ -29,6 +30,7 @@ export default function DiscoveryImportTab({ onImported }) {
       const res = await discoveryApi.facultyWorksPreview({});
       setAutoData(res);
       setAutoSelected({});
+      setAutoConfirmedMatches({});
       setAutoPositions({});
     } catch (err) {
       setAutoError(err.message || "Automatic works discovery failed.");
@@ -46,18 +48,40 @@ export default function DiscoveryImportTab({ onImported }) {
       setAutoError("Select at least one discovered publication to import.");
       return;
     }
+
+    const confirmedMatchesMap = {};
+    const confirmedNewIndices = [];
+    const posMap = {};
+    for (let newIdx = 0; newIdx < selectedIndices.length; newIdx += 1) {
+      const origIdx = selectedIndices[newIdx];
+      const item = autoData.candidates[origIdx];
+      if (item?.deduplication?.classification === "FUZZY_DUPLICATE_CANDIDATE") {
+        const choice = autoConfirmedMatches[origIdx];
+        if (!choice) {
+          setAutoError(
+            `Select a matching publication or "Import as new publication" for "${item.candidate?.title || `Candidate #${origIdx + 1}`}".`
+          );
+          return;
+        }
+        if (choice === "__NEW__") {
+          confirmedNewIndices.push(newIdx);
+        } else {
+          confirmedMatchesMap[String(newIdx)] = choice;
+        }
+      }
+      if (autoPositions[origIdx]) {
+        posMap[String(newIdx)] = Number(autoPositions[origIdx]);
+      }
+    }
+
     setAutoError("");
     setAutoLoading(true);
     try {
       const selectedCandidates = selectedIndices.map((i) => autoData.candidates[i].candidate);
-      const posMap = {};
-      selectedIndices.forEach((origIdx, newIdx) => {
-        if (autoPositions[origIdx]) {
-          posMap[String(newIdx)] = Number(autoPositions[origIdx]);
-        }
-      });
       const res = await discoveryApi.facultyWorksImport({
         candidates: selectedCandidates,
+        confirmed_matches: confirmedMatchesMap,
+        confirmed_new_indices: confirmedNewIndices,
         author_positions: posMap,
       });
       setAutoImportRes(res);
@@ -248,6 +272,41 @@ export default function DiscoveryImportTab({ onImported }) {
                             </div>
                           </div>
                         </label>
+                        {dedup?.classification === "FUZZY_DUPLICATE_CANDIDATE" && (
+                          <div className="ml-6 rounded bg-amber-50 border border-amber-200 p-2.5 space-y-1.5">
+                            <div className="font-medium text-amber-900">
+                              Potential duplicate found. Choose an action:
+                            </div>
+                            {(dedup.candidates || []).map((cand) => (
+                              <label key={cand.id} className="flex items-start gap-2 cursor-pointer text-slate-800">
+                                <input
+                                  type="radio"
+                                  name={`auto-match-${idx}`}
+                                  checked={autoConfirmedMatches[idx] === cand.id}
+                                  onChange={() =>
+                                    setAutoConfirmedMatches((m) => ({ ...m, [idx]: cand.id }))
+                                  }
+                                />
+                                <span>
+                                  Reuse: <strong>{cand.title}</strong> ({cand.publication_year})
+                                  {cand.venue_name ? ` — ${cand.venue_name}` : ""}
+                                  {cand.doi ? ` — DOI: ${cand.doi}` : ""}
+                                </span>
+                              </label>
+                            ))}
+                            <label className="flex items-start gap-2 cursor-pointer text-slate-800">
+                              <input
+                                type="radio"
+                                name={`auto-match-${idx}`}
+                                checked={autoConfirmedMatches[idx] === "__NEW__"}
+                                onChange={() =>
+                                  setAutoConfirmedMatches((m) => ({ ...m, [idx]: "__NEW__" }))
+                                }
+                              />
+                              <span>Import as new publication (distinct work)</span>
+                            </label>
+                          </div>
+                        )}
                         {Array.isArray(c.authors) && c.authors.length > 0 && (
                           <div className="pl-6 flex flex-wrap items-center gap-2">
                             <span className="text-slate-500">Your position:</span>
@@ -274,11 +333,28 @@ export default function DiscoveryImportTab({ onImported }) {
               </>
             )}
             {autoImportRes && (
-              <div className="p-3 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800">
-                Imported: Created {autoImportRes.summary?.created_publications ?? 0}, Reused{" "}
-                {autoImportRes.summary?.reused_publications ?? 0}, Associations Created{" "}
-                {autoImportRes.summary?.created_associations ?? 0}, Preserved{" "}
-                {autoImportRes.summary?.preserved_existing_associations ?? 0}.
+              <div className="space-y-2">
+                <div className="p-3 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800">
+                  Imported: Created {autoImportRes.summary?.created_publications ?? 0}, Reused{" "}
+                  {autoImportRes.summary?.reused_publications ?? 0}, Associations Created{" "}
+                  {autoImportRes.summary?.created_associations ?? 0}, Preserved{" "}
+                  {autoImportRes.summary?.preserved_existing_associations ?? 0}, Errors{" "}
+                  {autoImportRes.summary?.errors ?? 0}.
+                </div>
+                {(autoImportRes.results || []).map((it) => (
+                  <div
+                    key={it.index}
+                    className={`p-2 rounded border ${
+                      it.action === "ERROR"
+                        ? "border-rose-200 bg-rose-50 text-rose-800"
+                        : "border-slate-200 bg-slate-50 text-slate-700"
+                    }`}
+                  >
+                    Item #{it.index + 1}: <strong>{it.action}</strong>
+                    {it.errors?.length ? ` — ${it.errors.join(", ")}` : ""}
+                    {it.warnings?.length ? ` — ${it.warnings.join(", ")}` : ""}
+                  </div>
+                ))}
               </div>
             )}
           </div>

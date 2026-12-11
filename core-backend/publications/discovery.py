@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 import bibtexparser
 from bibtexparser.bparser import BibTexParser
 from django.db import IntegrityError, transaction
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 
 from faculty.identifiers import verify_researcher_identifier
 from faculty.models import FacultyProfile
@@ -1148,196 +1148,59 @@ def import_discovered_records(
                 )
                 continue
 
-            # Reject if a different faculty_profile_id was supplied at caller's confirmed_pos.
-            confirmed_author_entry = authors[confirmed_pos - 1]
-            entry_fid = confirmed_author_entry.get("faculty_profile_id")
-            if entry_fid is not None and str(entry_fid) != str(faculty_profile.id):
-                counts["errors"] += 1
-                results.append(
-                    {
-                        "index": idx,
-                        "classification": classification,
-                        "action": "ERROR",
-                        "errors": [
-                            "Conflicting faculty_profile_id at your confirmed author position."
-                        ],
-                    }
-                )
-                continue
-
-            explicit_fac_ids = [
-                str(a["faculty_profile_id"])
-                for a in authors
-                if a.get("faculty_profile_id") is not None
-            ]
-            if len(set(explicit_fac_ids)) != len(explicit_fac_ids):
-                counts["errors"] += 1
-                results.append(
-                    {
-                        "index": idx,
-                        "classification": classification,
-                        "action": "ERROR",
-                        "errors": [f"Duplicate faculty_profile_id in item {idx}."],
-                    }
-                )
-                continue
-
-            faculty_map = {
-                str(fp.id): fp
-                for fp in FacultyProfile.objects.filter(id__in=explicit_fac_ids)
-            }
-            if len(faculty_map) != len(set(explicit_fac_ids)):
-                counts["errors"] += 1
-                results.append(
-                    {
-                        "index": idx,
-                        "classification": classification,
-                        "action": "ERROR",
-                        "errors": [
-                            f"One or more faculty_profile_id values in item {idx} do not exist."
-                        ],
-                    }
-                )
-                continue
+            from .ingestion import ingest_publication_candidate
 
             try:
-                with transaction.atomic():
-                    pub = Publication.objects.create(
-                        title=record["title"],
-                        doi=record["doi"],
-                        abstract=record["abstract"],
-                        publication_year=record["publication_year"],
-                        venue_name=record["venue_name"],
-                        venue_type=record["venue_type"],
-                        publisher=record["publisher"],
-                        keywords=record["keywords"],
-                        paper_url=record["paper_url"],
-                        source_url=record["source_url"],
-                        metadata_source=MetadataSource.GOOGLE_SCHOLAR,
-                        last_updated_by=user,
-                    )
-                    pending_created = 0
-                    for a in authors:
-                        pos = a["author_position"]
-                        fid = a.get("faculty_profile_id")
-                        if pos == confirmed_pos:
-                            fac_obj = faculty_profile
-                            status = ApprovalStatus.PENDING
-                            pending_created += 1
-                        elif fid is not None:
-                            fac_obj = faculty_map[str(fid)]
-                            status = ApprovalStatus.PENDING
-                            pending_created += 1
-                        else:
-                            fac_obj = None
-                            status = None
+                outcome = ingest_publication_candidate(
+                    candidate=record,
+                    actor_faculty=faculty_profile,
+                    actor_user=user,
+                    ingestion_mode="DISCOVERY_IMPORT",
+                    allow_fuzzy_as_new=True,
+                    actor_author_position=confirmed_pos,
+                    fill_missing_metadata_on_reuse=True,
+                )
+            except ValidationError as exc:
+                counts["errors"] += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "classification": classification,
+                        "action": "ERROR",
+                        "errors": _format_validation_error(exc),
+                    }
+                )
+                continue
 
-                        PublicationAuthor.objects.create(
-                            publication=pub,
-                            faculty=fac_obj,
-                            author_name=a["author_name"],
-                            author_position=pos,
-                            approval_status=status,
-                            is_removed=False,
-                        )
+            if outcome["action"] == "CREATED":
                 counts["created_publications"] += 1
-                counts["created_pending_associations"] += pending_created
+                counts["created_pending_associations"] += len(
+                    outcome.get("created_associations") or []
+                )
                 results.append(
                     {
                         "index": idx,
                         "classification": classification,
                         "action": "CREATED",
-                        "publication_id": str(pub.id),
+                        "publication_id": outcome["publication_id"],
                     }
                 )
-            except IntegrityError as exc:
-                constraint = _get_constraint_name(exc)
-                if constraint == "uq_publication_normalized_doi":
-                    norm_doi = normalize_doi(record.get("doi"))
-                    existing_pub = (
-                        Publication.objects.filter(normalized_doi=norm_doi).first()
-                        if norm_doi
-                        else None
-                    )
-                    if existing_pub is not None:
-                        try:
-                            with transaction.atomic():
-                                locked_pub = Publication.objects.select_for_update().get(
-                                    pk=existing_pub.id
-                                )
-                                outcome = _reuse_publication_preserving_state(
-                                    pub=locked_pub,
-                                    faculty_profile=faculty_profile,
-                                    confirmed_pos=confirmed_pos,
-                                    reused_action="REUSED_EXACT_DOI",
-                                )
-                        except ValidationError as reuse_val_exc:
-                            counts["errors"] += 1
-                            results.append(
-                                {
-                                    "index": idx,
-                                    "classification": "EXACT_DOI_MATCH",
-                                    "action": "ERROR",
-                                    "errors": _format_validation_error(reuse_val_exc),
-                                }
-                            )
-                            continue
-                        except IntegrityError as reuse_exc:
-                            reuse_constraint = _get_constraint_name(reuse_exc)
-                            if reuse_constraint in (
-                                "uq_pub_author_faculty",
-                                "uq_pub_author_position",
-                            ):
-                                counts["errors"] += 1
-                                results.append(
-                                    {
-                                        "index": idx,
-                                        "classification": "EXACT_DOI_MATCH",
-                                        "action": "ERROR",
-                                        "errors": ["Concurrent author association conflict."],
-                                    }
-                                )
-                                continue
-                            raise
-                        if outcome["action"] == "PRESERVED_EXISTING_ASSOCIATION":
-                            counts["reused_publications"] += 1
-                            counts["preserved_existing_associations"] += 1
-                        elif outcome["action"] == "SKIPPED":
-                            counts["skipped_unconfirmed_candidates"] += 1
-                        else:
-                            counts["reused_publications"] += 1
-                            counts["created_pending_associations"] += outcome.get(
-                                "created_pending_count", 0
-                            )
-                        results.append(
-                            {
-                                "index": idx,
-                                "classification": "EXACT_DOI_MATCH",
-                                **outcome,
-                            }
-                        )
-                        continue
-                    counts["errors"] += 1
-                    results.append(
-                        {
-                            "index": idx,
-                            "classification": classification,
-                            "action": "ERROR",
-                            "errors": ["DOI uniqueness constraint collision."],
-                        }
-                    )
-                elif constraint in ("uq_pub_author_faculty", "uq_pub_author_position"):
-                    counts["errors"] += 1
-                    results.append(
-                        {
-                            "index": idx,
-                            "classification": classification,
-                            "action": "ERROR",
-                            "errors": ["Author association uniqueness constraint collision."],
-                        }
-                    )
-                else:
-                    raise
+            else:
+                counts["reused_publications"] += 1
+                counts["created_pending_associations"] += len(
+                    outcome.get("created_associations") or []
+                )
+                counts["preserved_existing_associations"] += len(
+                    outcome.get("preserved_associations") or []
+                )
+                results.append(
+                    {
+                        "index": idx,
+                        "classification": "EXACT_DOI_MATCH",
+                        "action": "REUSED_EXACT_DOI",
+                        "publication_id": outcome["publication_id"],
+                    }
+                )
             continue
 
         # EXACT_DOI_MATCH or confirmed TITLE_YEAR_CANDIDATE
@@ -1351,91 +1214,231 @@ def import_discovered_records(
             if classification == "EXACT_DOI_MATCH"
             else "REUSED_CONFIRMED_TITLE_YEAR"
         )
-        try:
-            with transaction.atomic():
-                pub = Publication.objects.select_for_update().get(pk=target_pub_id)
-                outcome = _reuse_publication_preserving_state(
-                    pub=pub,
-                    faculty_profile=faculty_profile,
-                    confirmed_pos=confirmed_pos,
-                    reused_action=reused_action,
+        if confirmed_pos is None:
+            existing_assoc = PublicationAuthor.objects.filter(
+                publication_id=target_pub_id,
+                faculty=faculty_profile,
+            ).first()
+            if existing_assoc is not None:
+                counts["reused_publications"] += 1
+                counts["preserved_existing_associations"] += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "classification": classification,
+                        "action": "PRESERVED_EXISTING_ASSOCIATION",
+                        "publication_id": str(target_pub_id),
+                        "association_id": str(existing_assoc.id),
+                        "approval_status": existing_assoc.approval_status,
+                        "is_removed": existing_assoc.is_removed,
+                        "errors": [],
+                    }
                 )
-        except ValidationError as val_exc:
+            else:
+                counts["skipped_unconfirmed_candidates"] += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "classification": classification,
+                        "action": "SKIPPED",
+                        "publication_id": str(target_pub_id),
+                        "reason": "Author position confirmation is required to create your PENDING association.",
+                        "errors": [],
+                    }
+                )
+            continue
+
+        from .ingestion import ingest_publication_candidate
+
+        try:
+            existing_before = PublicationAuthor.objects.filter(
+                publication_id=target_pub_id,
+                faculty=faculty_profile,
+            ).first()
+            outcome = ingest_publication_candidate(
+                candidate=record,
+                actor_faculty=faculty_profile,
+                actor_user=user,
+                ingestion_mode="DISCOVERY_IMPORT",
+                confirmed_publication_id=target_pub_id,
+                actor_author_position=confirmed_pos,
+                fill_missing_metadata_on_reuse=True,
+            )
+            actor_link = PublicationAuthor.objects.filter(
+                publication_id=target_pub_id,
+                faculty=faculty_profile,
+            ).first()
+            if existing_before is not None:
+                counts["reused_publications"] += 1
+                counts["preserved_existing_associations"] += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "classification": classification,
+                        "action": "PRESERVED_EXISTING_ASSOCIATION",
+                        "publication_id": str(target_pub_id),
+                        "association_id": str(actor_link.id) if actor_link else None,
+                        "approval_status": actor_link.approval_status if actor_link else None,
+                        "is_removed": actor_link.is_removed if actor_link else None,
+                        "errors": [],
+                    }
+                )
+            else:
+                counts["reused_publications"] += 1
+                counts["created_pending_associations"] += len(
+                    outcome.get("created_associations") or []
+                )
+                results.append(
+                    {
+                        "index": idx,
+                        "classification": classification,
+                        "action": reused_action,
+                        "publication_id": str(target_pub_id),
+                        "association_id": str(actor_link.id) if actor_link else None,
+                        "approval_status": actor_link.approval_status if actor_link else None,
+                        "is_removed": actor_link.is_removed if actor_link else None,
+                        "created_pending_count": len(outcome.get("created_associations") or []),
+                        "errors": [],
+                    }
+                )
+        except ValidationError as exc:
+            detail = exc.detail
+            if isinstance(detail, dict) and "author_position" in detail:
+                err_list = [str(detail["author_position"])]
+            else:
+                err_list = _format_validation_error(exc)
             counts["errors"] += 1
             results.append(
                 {
                     "index": idx,
                     "classification": classification,
                     "action": "ERROR",
-                    "errors": _format_validation_error(val_exc),
+                    "errors": err_list,
                 }
             )
-            continue
-        except IntegrityError as exc:
-            constraint = _get_constraint_name(exc)
-            if constraint == "uq_pub_author_faculty":
-                existing = PublicationAuthor.objects.filter(
-                    publication_id=target_pub_id,
-                    faculty=faculty_profile,
-                ).first()
-                if existing is not None:
-                    counts["reused_publications"] += 1
-                    counts["preserved_existing_associations"] += 1
-                    results.append(
-                        {
-                            "index": idx,
-                            "classification": classification,
-                            "action": "PRESERVED_EXISTING_ASSOCIATION",
-                            "publication_id": str(target_pub_id),
-                            "association_id": str(existing.id),
-                            "approval_status": existing.approval_status,
-                            "is_removed": existing.is_removed,
-                            "errors": [],
-                        }
-                    )
-                    continue
-                counts["errors"] += 1
-                results.append(
-                    {
-                        "index": idx,
-                        "classification": classification,
-                        "action": "ERROR",
-                        "errors": ["Faculty association already exists."],
-                    }
-                )
-                continue
-            if constraint == "uq_pub_author_position":
-                counts["errors"] += 1
-                results.append(
-                    {
-                        "index": idx,
-                        "classification": classification,
-                        "action": "ERROR",
-                        "errors": ["Author position concurrently claimed."],
-                    }
-                )
-                continue
-            raise
 
-        if outcome["action"] == "PRESERVED_EXISTING_ASSOCIATION":
-            counts["reused_publications"] += 1
-            counts["preserved_existing_associations"] += 1
-        elif outcome["action"] == "SKIPPED":
-            counts["skipped_unconfirmed_candidates"] += 1
+    return {**counts, "items": results}
+
+
+def _sanitize_works_candidate(raw_cand: dict[str, Any]) -> dict[str, Any]:
+    """Validate candidate schema/lengths and strip any client-supplied faculty_profile_id."""
+    if not isinstance(raw_cand, dict):
+        raise ValidationError({"candidates": "Each candidate must be an object."})
+
+    raw_title = raw_cand.get("title")
+    title = _WHITESPACE_RE.sub(" ", raw_title).strip() if isinstance(raw_title, str) else ""
+    if not title:
+        raise ValidationError({"title": "title is required."})
+
+    pub_year = raw_cand.get("publication_year")
+    if isinstance(pub_year, bool) or not isinstance(pub_year, int) or pub_year < 1:
+        raise ValidationError({"publication_year": "publication_year must be an integer >= 1."})
+
+    doi = raw_cand.get("doi")
+    if doi is not None:
+        if not isinstance(doi, str):
+            raise ValidationError({"doi": "doi must be a string."})
+        doi = doi.strip() or None
+
+    venue_name = raw_cand.get("venue_name")
+    if venue_name is not None:
+        if not isinstance(venue_name, str):
+            raise ValidationError({"venue_name": "venue_name must be a string."})
+        venue_name = _WHITESPACE_RE.sub(" ", venue_name).strip() or None
+
+    venue_type = raw_cand.get("venue_type")
+    if venue_type is not None and venue_type not in VenueType.values:
+        raise ValidationError({"venue_type": f"Invalid venue_type '{venue_type}'."})
+
+    publisher = raw_cand.get("publisher")
+    if publisher is not None:
+        if not isinstance(publisher, str):
+            raise ValidationError({"publisher": "publisher must be a string."})
+        publisher = _WHITESPACE_RE.sub(" ", publisher).strip() or None
+
+    paper_url = raw_cand.get("paper_url")
+    if paper_url is not None:
+        if not isinstance(paper_url, str):
+            raise ValidationError({"paper_url": "paper_url must be a string."})
+        paper_url = paper_url.strip() or None
+        if paper_url and not _is_valid_url(paper_url):
+            raise ValidationError({"paper_url": "Invalid URL format for paper_url."})
+
+    source_url = raw_cand.get("source_url") or ""
+    if not isinstance(source_url, str):
+        raise ValidationError({"source_url": "source_url must be a string."})
+    source_url = source_url.strip()
+    if source_url and not _is_valid_url(source_url):
+        raise ValidationError({"source_url": "Invalid URL format for source_url."})
+
+    metadata_source = raw_cand.get("metadata_source") or MetadataSource.OPENALEX
+    if metadata_source not in MetadataSource.values:
+        raise ValidationError({"metadata_source": f"Invalid metadata_source '{metadata_source}'."})
+
+    raw_authors = raw_cand.get("authors")
+    if not isinstance(raw_authors, list) or not raw_authors:
+        raise ValidationError({"authors": "At least one author is required."})
+
+    sanitized_authors: list[dict[str, Any]] = []
+    for idx_a, a in enumerate(raw_authors, start=1):
+        if isinstance(a, str):
+            a_name = _WHITESPACE_RE.sub(" ", a).strip()
+            a_pos = idx_a
+            a_oa = None
+            a_orcid = None
+        elif isinstance(a, dict):
+            raw_name = a.get("author_name") or a.get("name")
+            a_name = _WHITESPACE_RE.sub(" ", raw_name).strip() if isinstance(raw_name, str) else ""
+            a_pos = a.get("author_position", idx_a)
+            if isinstance(a_pos, bool) or not isinstance(a_pos, int) or a_pos < 1:
+                raise ValidationError({"authors": f"Invalid author_position at index {idx_a}."})
+            a_oa = a.get("author_openalex_id")
+            a_orcid = a.get("author_orcid")
         else:
-            counts["reused_publications"] += 1
-            counts["created_pending_associations"] += outcome.get(
-                "created_pending_count", 0
-            )
-        results.append(
+            raise ValidationError({"authors": "Each author must be an object or string."})
+        if not a_name:
+            raise ValidationError({"authors": f"Author name at position {a_pos} cannot be blank."})
+        sanitized_authors.append(
             {
-                "index": idx,
-                "classification": classification,
-                **outcome,
+                "name": a_name,
+                "author_name": a_name,
+                "author_position": a_pos,
+                "author_openalex_id": a_oa,
+                "author_orcid": a_orcid,
+                # Never trust client-supplied faculty_profile_id on discovery import
+                "faculty_profile_id": None,
             }
         )
 
-    return {**counts, "items": results}
+    length_errors: list[str] = []
+    _validate_common_field_lengths(
+        title=title,
+        doi=doi,
+        venue_name=venue_name,
+        publisher=publisher,
+        paper_url=paper_url,
+        source_url=source_url,
+        authors=sanitized_authors,
+        errors=length_errors,
+    )
+    if length_errors:
+        raise ValidationError({"candidates": length_errors})
+
+    return {
+        "title": title,
+        "doi": doi,
+        "abstract": raw_cand.get("abstract") if isinstance(raw_cand.get("abstract"), str) else None,
+        "publication_year": pub_year,
+        "publication_date": raw_cand.get("publication_date"),
+        "venue_name": venue_name,
+        "venue_type": venue_type,
+        "publisher": publisher,
+        "keywords": _parse_keywords(raw_cand.get("keywords")),
+        "paper_url": paper_url,
+        "source_url": source_url,
+        "metadata_source": metadata_source,
+        "authors": sanitized_authors,
+    }
 
 
 def import_faculty_works_candidates(
@@ -1444,13 +1447,50 @@ def import_faculty_works_candidates(
     faculty_profile: FacultyProfile,
     user,
     confirmed_matches: dict[str, str] | None = None,
+    confirmed_new_indices: list[int] | None = None,
     author_positions: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Import selected Phase 4/9 discovered publication candidates via Phase 7 unified ingestion."""
     from .ingestion import ingest_publication_candidate
 
     confirmed_matches = confirmed_matches or {}
+    confirmed_new_set = set(confirmed_new_indices or [])
     author_positions = author_positions or {}
+
+    # Pre-validate confirmed_matches against server-side deduplication before any DB writes.
+    sanitized_by_idx: dict[int, dict[str, Any]] = {}
+    pre_errors_by_idx: dict[int, list[str]] = {}
+    for idx, raw_cand in enumerate(candidates):
+        try:
+            sanitized = _sanitize_works_candidate(raw_cand)
+            sanitized_by_idx[idx] = sanitized
+        except ValidationError as exc:
+            pre_errors_by_idx[idx] = _format_validation_error(exc)
+
+    for idx_key, selected_pub_id in confirmed_matches.items():
+        idx_int = int(idx_key)
+        if idx_int in pre_errors_by_idx:
+            raise ValidationError(
+                {"confirmed_matches": f"Item {idx_key} has invalid candidate metadata."}
+            )
+        cand = sanitized_by_idx[idx_int]
+        dedup = classify_publication_candidate(cand)
+        if str(selected_pub_id) not in dedup["candidate_publication_ids"]:
+            raise ValidationError(
+                {
+                    "confirmed_matches": (
+                        f"Selected publication {selected_pub_id} is not a valid matching candidate for item {idx_key}."
+                    )
+                }
+            )
+        if not Publication.objects.filter(pk=selected_pub_id).exists():
+            raise ValidationError(
+                {
+                    "confirmed_matches": (
+                        f"Selected publication {selected_pub_id} does not exist."
+                    )
+                }
+            )
 
     results: list[dict[str, Any]] = []
     counts = {
@@ -1462,8 +1502,20 @@ def import_faculty_works_candidates(
         "errors": 0,
     }
 
-    for idx, cand in enumerate(candidates):
+    for idx in range(len(candidates)):
+        if idx in pre_errors_by_idx:
+            counts["errors"] += 1
+            results.append(
+                {
+                    "index": idx,
+                    "action": "ERROR",
+                    "errors": pre_errors_by_idx[idx],
+                }
+            )
+            continue
+
         idx_key = str(idx)
+        cand = sanitized_by_idx[idx]
         confirmed_pub_id = confirmed_matches.get(idx_key)
         actor_pos = author_positions.get(idx_key)
         try:
@@ -1473,6 +1525,7 @@ def import_faculty_works_candidates(
                 actor_user=user,
                 ingestion_mode="DISCOVERY_IMPORT",
                 confirmed_publication_id=confirmed_pub_id,
+                allow_fuzzy_as_new=(idx in confirmed_new_set),
                 actor_author_position=actor_pos,
                 fill_missing_metadata_on_reuse=True,
             )
@@ -1488,13 +1541,18 @@ def import_faculty_works_candidates(
                 outcome.get("preserved_associations") or []
             )
             results.append({"index": idx, **outcome})
-        except ValidationError as exc:
+        except (ValidationError, NotFound) as exc:
             counts["errors"] += 1
+            err_msgs = (
+                _format_validation_error(exc)
+                if isinstance(exc, ValidationError)
+                else [str(exc)]
+            )
             results.append(
                 {
                     "index": idx,
                     "action": "ERROR",
-                    "errors": _format_validation_error(exc),
+                    "errors": err_msgs,
                 }
             )
 

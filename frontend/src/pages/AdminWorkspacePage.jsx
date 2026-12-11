@@ -42,6 +42,8 @@ export default function AdminWorkspacePage() {
   const [verifyingFacProvider, setVerifyingFacProvider] = useState("");
   const [verifyFacResult, setVerifyFacResult] = useState(null);
   const [verifyFacErr, setVerifyFacErr] = useState("");
+  const [discoveringFacultyId, setDiscoveringFacultyId] = useState(null);
+  const [facultyDiscoveryState, setFacultyDiscoveryState] = useState({});
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -272,6 +274,25 @@ export default function AdminWorkspacePage() {
       await loadData();
     } catch (err) {
       setError(err.message || "Failed to toggle faculty status.");
+    }
+  };
+
+  const handleAdminDiscoverWorks = async (facId) => {
+    if (discoveringFacultyId === facId) return;
+    setDiscoveringFacultyId(facId);
+    try {
+      const res = await adminFacultyApi.discoverWorks(facId);
+      setFacultyDiscoveryState((prev) => ({
+        ...prev,
+        [facId]: { data: res, error: "" },
+      }));
+    } catch (err) {
+      setFacultyDiscoveryState((prev) => ({
+        ...prev,
+        [facId]: { data: null, error: err.message || "Discovery request failed." },
+      }));
+    } finally {
+      setDiscoveringFacultyId(null);
     }
   };
 
@@ -581,7 +602,19 @@ export default function AdminWorkspacePage() {
                       {fac.designation} • {fac.department_code} • {fac.email}
                     </div>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={discoveringFacultyId === fac.id}
+                      onClick={() => handleAdminDiscoverWorks(fac.id)}
+                      className="px-3 py-1 rounded border border-indigo-200 text-indigo-700 text-xs hover:bg-indigo-50 disabled:opacity-50"
+                    >
+                      {discoveringFacultyId === fac.id
+                        ? "Discovering..."
+                        : facultyDiscoveryState[fac.id]?.data || facultyDiscoveryState[fac.id]?.error
+                        ? "Retry Discovery"
+                        : "Discover Works"}
+                    </button>
                     <button
                       type="button"
                       onClick={() =>
@@ -602,6 +635,31 @@ export default function AdminWorkspacePage() {
                     </button>
                   </div>
                 </div>
+
+                {facultyDiscoveryState[fac.id] && (
+                  <div className="rounded border border-slate-200 bg-slate-50 p-2.5 text-xs space-y-1">
+                    {facultyDiscoveryState[fac.id].error ? (
+                      <p className="text-rose-700">{facultyDiscoveryState[fac.id].error}</p>
+                    ) : (
+                      <>
+                        <div className="font-medium text-slate-800">
+                          Discovery Status: {facultyDiscoveryState[fac.id].data?.status}
+                          {facultyDiscoveryState[fac.id].data?.summary
+                            ? ` — ${facultyDiscoveryState[fac.id].data.summary.total ?? 0} candidate(s)`
+                            : ""}
+                        </div>
+                        {facultyDiscoveryState[fac.id].data?.message && (
+                          <p className="text-slate-600">{facultyDiscoveryState[fac.id].data.message}</p>
+                        )}
+                        {(facultyDiscoveryState[fac.id].data?.warnings || []).map((w, idx) => (
+                          <p key={idx} className="text-amber-700">
+                            {w.provider}: {w.message}
+                          </p>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                )}
 
                 {editingFacultyId === fac.id && (
                   <form

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from django.db import IntegrityError, transaction
@@ -9,10 +10,110 @@ from rest_framework.exceptions import NotFound, ValidationError
 
 from faculty.models import FacultyProfile
 
-from .author_matching import get_active_faculty_profiles, match_authors_to_faculty
+from .author_matching import get_active_faculty_profiles, match_authors_to_faculty, normalize_person_name
 from .deduplication import classify_publication_candidate
 from .models import ApprovalStatus, MetadataSource, Publication, PublicationAuthor
-from .services import _get_constraint_name, normalize_doi, normalize_title
+from .services import _get_constraint_name, normalize_doi
+
+
+def _validate_and_normalize_authors(
+    *,
+    raw_authors: Any,
+    actor_faculty: FacultyProfile,
+    actor_author_position: int | None,
+    ingestion_mode: str,
+) -> list[dict[str, Any]]:
+    """Validate ordered authors, non-boolean sequential 1..N positions, and importer identity."""
+    if not isinstance(raw_authors, list) or not raw_authors:
+        raise ValidationError({"authors": "At least one author is required."})
+
+    if actor_author_position is not None:
+        if (
+            isinstance(actor_author_position, bool)
+            or not isinstance(actor_author_position, int)
+            or actor_author_position < 1
+            or actor_author_position > len(raw_authors)
+        ):
+            raise ValidationError(
+                {
+                    "author_position": (
+                        f"Selected author_position {actor_author_position} must be an integer between 1 and {len(raw_authors)}."
+                    )
+                }
+            )
+
+    normalized: list[dict[str, Any]] = []
+    seen_positions: set[int] = set()
+    seen_faculty_ids: set[str] = set()
+    actor_positions_in_list: list[int] = []
+
+    for idx, entry in enumerate(raw_authors, start=1):
+        if not isinstance(entry, dict):
+            raise ValidationError({"authors": f"Author entry #{idx} must be an object."})
+
+        name = (entry.get("author_name") or entry.get("name") or "").strip()
+        if not name:
+            raise ValidationError({"authors": f"Author name at position {idx} cannot be blank."})
+        if len(name) > 200:
+            raise ValidationError({"authors": f"Author name at position {idx} exceeds 200 characters."})
+
+        pos = entry.get("author_position", idx)
+        if isinstance(pos, bool) or not isinstance(pos, int) or pos < 1:
+            raise ValidationError({"authors": f"author_position at index {idx} must be an integer >= 1."})
+        if pos in seen_positions:
+            raise ValidationError({"authors": f"Duplicate author_position {pos} in author list."})
+        seen_positions.add(pos)
+
+        raw_fid = entry.get("faculty_profile_id")
+        norm_fid: str | None = None
+        if raw_fid is not None:
+            try:
+                norm_fid = str(uuid.UUID(str(raw_fid).strip()))
+            except (ValueError, AttributeError) as exc:
+                raise ValidationError(
+                    {"authors": f"Invalid UUID for faculty_profile_id at position {pos}."}
+                ) from exc
+            if norm_fid in seen_faculty_ids:
+                raise ValidationError({"authors": f"Duplicate faculty_profile_id '{norm_fid}' in author list."})
+            seen_faculty_ids.add(norm_fid)
+            if norm_fid == str(actor_faculty.id):
+                actor_positions_in_list.append(pos)
+
+        normalized.append(
+            {
+                **entry,
+                "name": name,
+                "author_name": name,
+                "author_position": pos,
+                "faculty_profile_id": norm_fid,
+            }
+        )
+
+    if sorted(seen_positions) != list(range(1, len(normalized) + 1)):
+        raise ValidationError({"authors": "Author positions must be sequential starting from 1."})
+
+    if len(actor_positions_in_list) > 1:
+        raise ValidationError({"authors": "Importing faculty member cannot be linked to multiple author positions."})
+
+    normalized.sort(key=lambda a: a["author_position"])
+
+    if actor_author_position is not None:
+        entry_at_pos = normalized[actor_author_position - 1]
+        entry_fid = entry_at_pos.get("faculty_profile_id")
+        if entry_fid is not None and entry_fid != str(actor_faculty.id):
+            raise ValidationError(
+                {"authors": "Conflicting faculty_profile_id at your confirmed author position."}
+            )
+        if actor_positions_in_list and actor_positions_in_list[0] != actor_author_position:
+            raise ValidationError(
+                {"authors": "Conflicting author_position confirmations for importing faculty member."}
+            )
+    elif ingestion_mode == "MANUAL_CREATE" and not actor_positions_in_list:
+        raise ValidationError(
+            {"authors": "Submitting faculty member must be linked to an author position."}
+        )
+
+    return normalized
 
 
 def _fill_missing_publication_metadata(
@@ -27,7 +128,12 @@ def _fill_missing_publication_metadata(
     raw_doi = (candidate.get("doi") or "").strip() or None
     if not publication.doi and raw_doi:
         norm_doi_val = normalize_doi(raw_doi)
-        if norm_doi_val and not Publication.objects.filter(normalized_doi=norm_doi_val).exclude(pk=publication.pk).exists():
+        if (
+            norm_doi_val
+            and not Publication.objects.filter(normalized_doi=norm_doi_val)
+            .exclude(pk=publication.pk)
+            .exists()
+        ):
             publication.doi = raw_doi
             publication.normalized_doi = norm_doi_val
             updated_fields.extend(["doi", "normalized_doi"])
@@ -110,6 +216,81 @@ def _link_or_preserve_faculty_on_reused_pub(
     return pos_row, True
 
 
+def _reconcile_coauthors_on_reused_pub(
+    *,
+    publication: Publication,
+    authors: list[dict[str, Any]],
+    actor_faculty: FacultyProfile,
+    verified_orcids: set[str] | None,
+    verified_openalex_ids: set[str] | None,
+) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+    """Link confidently matched co-authors onto matching unlinked slots without altering existing states."""
+    active_profiles = get_active_faculty_profiles()
+    profile_by_id = {str(p.id): p for p in active_profiles}
+
+    existing_rows = list(
+        PublicationAuthor.objects.select_for_update()
+        .filter(publication=publication)
+        .order_by("author_position")
+    )
+    row_by_pos = {r.author_position: r for r in existing_rows}
+    used_faculty_ids = {str(r.faculty_id) for r in existing_rows if r.faculty_id is not None}
+
+    match_results = match_authors_to_faculty(
+        authors,
+        faculty_profiles=active_profiles,
+        verified_orcids=verified_orcids,
+        verified_openalex_ids=verified_openalex_ids,
+    )
+
+    created_ids: list[str] = []
+    preserved_ids: list[str] = []
+    ambiguous_authors: list[dict[str, Any]] = []
+
+    for entry, match_res in zip(authors, match_results):
+        pos = entry["author_position"]
+        explicit_fid = entry.get("faculty_profile_id")
+        target_fid: str | None = None
+
+        if explicit_fid and explicit_fid != str(actor_faculty.id):
+            target_fid = explicit_fid
+        elif match_res["outcome"] == "CONFIDENT_MATCH":
+            target_fid = match_res["matched_faculty_profile_id"]
+        elif match_res["outcome"] == "AMBIGUOUS_MATCH":
+            ambiguous_authors.append(match_res)
+
+        if not target_fid or target_fid == str(actor_faculty.id):
+            continue
+
+        if target_fid in used_faculty_ids:
+            existing_co = next((r for r in existing_rows if str(r.faculty_id) == target_fid), None)
+            if existing_co is not None:
+                preserved_ids.append(str(existing_co.id))
+            continue
+
+        pos_row = row_by_pos.get(pos)
+        if pos_row is None or pos_row.faculty_id is not None:
+            continue
+
+        if normalize_person_name(pos_row.author_name) != normalize_person_name(entry["author_name"]):
+            continue
+
+        fac_obj = profile_by_id.get(target_fid)
+        if fac_obj is None:
+            fac_obj = FacultyProfile.objects.filter(pk=target_fid).first()
+        if fac_obj is None:
+            continue
+
+        pos_row.faculty = fac_obj
+        pos_row.approval_status = ApprovalStatus.PENDING
+        pos_row.is_removed = False
+        pos_row.save(update_fields=["faculty", "approval_status", "is_removed", "updated_at"])
+        used_faculty_ids.add(target_fid)
+        created_ids.append(str(pos_row.id))
+
+    return created_ids, preserved_ids, ambiguous_authors
+
+
 def _resolve_author_links_for_new_publication(
     *,
     authors: list[dict[str, Any]],
@@ -123,7 +304,6 @@ def _resolve_author_links_for_new_publication(
     active_profiles = get_active_faculty_profiles()
     profile_by_id = {str(p.id): p for p in active_profiles}
 
-    # Include inactive referenced profiles only if explicitly supplied & validated
     explicit_ids = {
         str(a["faculty_profile_id"])
         for a in authors
@@ -133,7 +313,8 @@ def _resolve_author_links_for_new_publication(
     if missing_from_active:
         for fp in FacultyProfile.objects.filter(id__in=missing_from_active).select_related("department"):
             profile_by_id[str(fp.id)] = fp
-        if len(profile_by_id) < len(explicit_ids):
+        missing_still = explicit_ids - set(profile_by_id.keys())
+        if missing_still:
             raise ValidationError(
                 {"authors": "One or more referenced faculty_profile_id values do not exist."}
             )
@@ -149,18 +330,17 @@ def _resolve_author_links_for_new_publication(
     ambiguous_authors: list[dict[str, Any]] = []
     used_faculty_ids: set[str] = set()
 
-    # Reserve explicit faculty IDs first so confident auto-matches never collide with explicit slots
-    for pos_idx, entry in enumerate(authors, start=1):
-        pos = entry.get("author_position", pos_idx)
+    for entry in authors:
+        pos = entry["author_position"]
         explicit_fid = entry.get("faculty_profile_id")
         if actor_author_position is not None and pos == actor_author_position:
             used_faculty_ids.add(str(actor_faculty.id))
         elif explicit_fid is not None:
             used_faculty_ids.add(str(explicit_fid))
 
-    for pos_idx, (entry, match_res) in enumerate(zip(authors, match_results), start=1):
-        pos = entry.get("author_position", pos_idx)
-        name = (entry.get("author_name") or entry.get("name") or "").strip()
+    for entry, match_res in zip(authors, match_results):
+        pos = entry["author_position"]
+        name = entry["author_name"]
         explicit_fid = entry.get("faculty_profile_id")
 
         if actor_author_position is not None and pos == actor_author_position:
@@ -233,6 +413,7 @@ def ingest_publication_candidate(
     actor_user,
     ingestion_mode: str = "DISCOVERY_IMPORT",
     confirmed_publication_id=None,
+    allow_fuzzy_as_new: bool = False,
     actor_author_position: int | None = None,
     verified_orcids: set[str] | None = None,
     verified_openalex_ids: set[str] | None = None,
@@ -246,9 +427,12 @@ def ingest_publication_candidate(
     if isinstance(pub_year, bool) or not isinstance(pub_year, int) or pub_year < 1:
         raise ValidationError({"publication_year": "publication_year must be an integer >= 1."})
 
-    raw_authors = candidate.get("authors") or []
-    if not raw_authors:
-        raise ValidationError({"authors": "At least one author is required."})
+    normalized_authors = _validate_and_normalize_authors(
+        raw_authors=candidate.get("authors"),
+        actor_faculty=actor_faculty,
+        actor_author_position=actor_author_position,
+        ingestion_mode=ingestion_mode,
+    )
 
     actor_approval_status = (
         ApprovalStatus.APPROVED
@@ -260,11 +444,13 @@ def ingest_publication_candidate(
     dedup = (
         None
         if confirmed_publication_id is not None
-        else classify_publication_candidate(candidate)
+        else classify_publication_candidate(
+            {**candidate, "authors": normalized_authors}
+        )
     )
 
     if dedup is not None and dedup["classification"] == "FUZZY_DUPLICATE_CANDIDATE":
-        if ingestion_mode != "MANUAL_CREATE":
+        if ingestion_mode != "MANUAL_CREATE" and not allow_fuzzy_as_new:
             return {
                 "action": "CONFIRMATION_REQUIRED",
                 "classification": "FUZZY_DUPLICATE_CANDIDATE",
@@ -311,6 +497,13 @@ def ingest_publication_candidate(
                     author_position=actor_author_position,
                     new_approval_status=actor_approval_status,
                 )
+                co_created, co_preserved, ambiguous_authors = _reconcile_coauthors_on_reused_pub(
+                    publication=pub,
+                    authors=normalized_authors,
+                    actor_faculty=actor_faculty,
+                    verified_orcids=verified_orcids,
+                    verified_openalex_ids=verified_openalex_ids,
+                )
         except IntegrityError as exc:
             constraint = _get_constraint_name(exc)
             if constraint == "uq_pub_author_faculty":
@@ -319,6 +512,7 @@ def ingest_publication_candidate(
                     faculty=actor_faculty,
                 ).first()
                 created = False
+                co_created, co_preserved, ambiguous_authors = [], [], []
             elif constraint == "uq_pub_author_position":
                 raise ValidationError(
                     {"author_position": "Selected author position is already taken."}
@@ -326,8 +520,8 @@ def ingest_publication_candidate(
             else:
                 raise
 
-        created_assocs = [str(assoc.id)] if assoc is not None and created else []
-        preserved_assocs = [str(assoc.id)] if assoc is not None and not created else []
+        created_assocs = ([str(assoc.id)] if assoc is not None and created else []) + co_created
+        preserved_assocs = ([str(assoc.id)] if assoc is not None and not created else []) + co_preserved
         return {
             "action": "REUSED",
             "classification": classification_label,
@@ -335,14 +529,14 @@ def ingest_publication_candidate(
             "requires_confirmation": False,
             "created_associations": created_assocs,
             "preserved_associations": preserved_assocs,
-            "ambiguous_authors": [],
+            "ambiguous_authors": ambiguous_authors,
             "external_authors": [],
             "warnings": [],
         }
 
     # Create new canonical Publication + ordered PublicationAuthor rows
     resolved_rows, ambiguous_authors = _resolve_author_links_for_new_publication(
-        authors=raw_authors,
+        authors=normalized_authors,
         actor_faculty=actor_faculty,
         actor_author_position=actor_author_position,
         actor_approval_status=actor_approval_status,
