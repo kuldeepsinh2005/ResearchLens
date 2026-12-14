@@ -251,7 +251,7 @@ class Module4PublicationAndAssociationAPITests(TestCase):
             detail.data["source_url"],
             "https://scholar.google.com/citations?view_op=view_citation",
         )
-        self.assertNotIn("metadata_source", detail.data)
+        self.assertEqual(detail.data["metadata_source"], MetadataSource.GOOGLE_SCHOLAR)
         authors = detail.data["authors"]
         self.assertEqual([a["author_position"] for a in authors], [1, 2, 3, 4])
         self.assertEqual([a["author_name"] for a in authors], ["Dr. A", "External Collaborator", "Dr. B", "Dr. C"])

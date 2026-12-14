@@ -3,6 +3,8 @@
 from django.urls import path
 
 from .views import (
+    AdminPublicationDetailView,
+    AdminPublicationListView,
     EnrichmentSearchView,
     ExtractTopicsView,
     ManualPublicationSubmitView,
@@ -19,6 +21,8 @@ app_name = "publications"
 
 urlpatterns = [
     path("", PublicationListView.as_view(), name="publication-list"),
+    path("admin/", AdminPublicationListView.as_view(), name="publication-admin-list"),
+    path("admin/<uuid:pk>/", AdminPublicationDetailView.as_view(), name="publication-admin-detail"),
     path("enrichment/search/", EnrichmentSearchView.as_view(), name="publication-enrichment-search"),
     path("extract-topics/", ExtractTopicsView.as_view(), name="publication-extract-topics"),
     path("manual-submit/", ManualPublicationSubmitView.as_view(), name="publication-manual-submit"),

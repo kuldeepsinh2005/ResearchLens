@@ -21,6 +21,7 @@ export default function DuplicateMergePanel({ onMerged }) {
   const [targetPub, setTargetPub] = useState(null);
   const [sourceIdInput, setSourceIdInput] = useState("");
   const [targetIdInput, setTargetIdInput] = useState("");
+  const [loadingSlot, setLoadingSlot] = useState("");
   const [confirmMerge, setConfirmMerge] = useState(false);
 
   const [merging, setMerging] = useState(false);
@@ -32,10 +33,10 @@ export default function DuplicateMergePanel({ onMerged }) {
     setSearching(true);
     setError("");
     try {
-      const res = await publicationsApi.listPublic({ q: searchQ.trim() });
+      const res = await publicationsApi.listAdmin({ q: searchQ.trim() });
       setSearchResults(Array.isArray(res?.results) ? res.results : []);
     } catch (err) {
-      setError(err.message || "Failed to search publications.");
+      setError(err.message || "Failed to search canonical publications.");
     } finally {
       setSearching(false);
     }
@@ -44,9 +45,12 @@ export default function DuplicateMergePanel({ onMerged }) {
   const loadById = async (pubId, slot) => {
     const trimmed = pubId.trim();
     if (!trimmed) return;
+    setLoadingSlot(slot);
     setError("");
+    setSuccess("");
+    setConfirmMerge(false);
     try {
-      const pub = await publicationsApi.getPublicDetail(trimmed);
+      const pub = await publicationsApi.getAdminDetail(trimmed);
       if (slot === "source") {
         setSourcePub(pub);
         setSourceIdInput(pub.id);
@@ -54,17 +58,40 @@ export default function DuplicateMergePanel({ onMerged }) {
         setTargetPub(pub);
         setTargetIdInput(pub.id);
       }
-      setConfirmMerge(false);
     } catch (err) {
+      if (slot === "source") {
+        setSourcePub(null);
+      } else {
+        setTargetPub(null);
+      }
       setError(err.message || `Could not load ${slot} publication (${trimmed}).`);
+    } finally {
+      setLoadingSlot("");
     }
   };
 
-  const handleMerge = async () => {
-    const srcId = sourcePub?.id || sourceIdInput.trim();
-    const tgtId = targetPub?.id || targetIdInput.trim();
-    if (!srcId || !tgtId || !confirmMerge) return;
+  const srcDoi = normalizeDoiClient(sourcePub?.doi);
+  const tgtDoi = normalizeDoiClient(targetPub?.doi);
+  const hasDoiConflict = Boolean(srcDoi && tgtDoi && srcDoi !== tgtDoi);
 
+  const sourceMatchesInput = Boolean(sourcePub?.id && sourcePub.id === sourceIdInput.trim());
+  const targetMatchesInput = Boolean(targetPub?.id && targetPub.id === targetIdInput.trim());
+  const bothLoadedAndMatched = sourceMatchesInput && targetMatchesInput;
+  const sameSelection = bothLoadedAndMatched && sourcePub.id === targetPub.id;
+
+  const canSubmitMerge =
+    !merging &&
+    !loadingSlot &&
+    bothLoadedAndMatched &&
+    !sameSelection &&
+    !hasDoiConflict &&
+    confirmMerge;
+
+  const handleMerge = async () => {
+    if (!canSubmitMerge) return;
+
+    const srcId = sourcePub.id;
+    const tgtId = targetPub.id;
     setMerging(true);
     setError("");
     setSuccess("");
@@ -79,6 +106,7 @@ export default function DuplicateMergePanel({ onMerged }) {
       setSourcePub(null);
       setSourceIdInput("");
       setTargetPub(res.target_publication || null);
+      setTargetIdInput(res.target_publication?.id || tgtId);
       setConfirmMerge(false);
       setSearchResults((prev) => prev.filter((item) => item.id !== srcId));
       if (onMerged) {
@@ -91,13 +119,6 @@ export default function DuplicateMergePanel({ onMerged }) {
     }
   };
 
-  const srcDoi = normalizeDoiClient(sourcePub?.doi);
-  const tgtDoi = normalizeDoiClient(targetPub?.doi);
-  const hasDoiConflict = Boolean(srcDoi && tgtDoi && srcDoi !== tgtDoi);
-  const sameSelection =
-    Boolean(sourcePub?.id && targetPub?.id && sourcePub.id === targetPub.id) ||
-    Boolean(sourceIdInput.trim() && sourceIdInput.trim() === targetIdInput.trim());
-
   const compareFields = [
     { label: "Title", key: "title" },
     { label: "Year", key: "publication_year" },
@@ -106,6 +127,7 @@ export default function DuplicateMergePanel({ onMerged }) {
     { label: "Venue Type", key: "venue_type" },
     { label: "Publisher", key: "publisher" },
     { label: "Paper URL", key: "paper_url" },
+    { label: "Metadata Source", key: "metadata_source" },
   ];
 
   return (
@@ -116,8 +138,9 @@ export default function DuplicateMergePanel({ onMerged }) {
         </h2>
         <p className="text-xs text-slate-600 mt-1">
           Select a duplicate <strong>Source</strong> publication to merge into the canonical{" "}
-          <strong>Target</strong> publication. The target record remains canonical and preserves
-          existing faculty associations; the source record is deleted after reconciliation.
+          <strong>Target</strong> publication. Both records must be loaded and verified before
+          merging. The target record remains canonical and preserves existing faculty associations;
+          the source record is deleted after reconciliation.
         </p>
       </div>
 
@@ -133,7 +156,7 @@ export default function DuplicateMergePanel({ onMerged }) {
           type="text"
           value={searchQ}
           onChange={(e) => setSearchQ(e.target.value)}
-          placeholder="Search public publications by title, DOI, or author..."
+          placeholder="Search all canonical publications by title, DOI, or author..."
           className="flex-1 min-w-[240px] px-3 py-2 rounded-lg border border-slate-300 text-sm"
         />
         <button
@@ -165,6 +188,7 @@ export default function DuplicateMergePanel({ onMerged }) {
                     setSourcePub(pub);
                     setSourceIdInput(pub.id);
                     setConfirmMerge(false);
+                    setError("");
                   }}
                   className="px-2.5 py-1 rounded border border-amber-300 text-amber-800 hover:bg-amber-50"
                 >
@@ -176,6 +200,7 @@ export default function DuplicateMergePanel({ onMerged }) {
                     setTargetPub(pub);
                     setTargetIdInput(pub.id);
                     setConfirmMerge(false);
+                    setError("");
                   }}
                   className="px-2.5 py-1 rounded border border-indigo-300 text-indigo-800 hover:bg-indigo-50"
                 >
@@ -198,19 +223,28 @@ export default function DuplicateMergePanel({ onMerged }) {
               value={sourceIdInput}
               onChange={(e) => {
                 setSourceIdInput(e.target.value);
+                setSourcePub(null);
                 setConfirmMerge(false);
+                setError("");
+                setSuccess("");
               }}
               placeholder="Source Publication UUID"
               className="flex-1 px-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs"
             />
             <button
               type="button"
+              disabled={!sourceIdInput.trim() || loadingSlot === "source"}
               onClick={() => loadById(sourceIdInput, "source")}
-              className="px-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs font-medium hover:bg-slate-50"
+              className="px-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs font-medium hover:bg-slate-50 disabled:opacity-50"
             >
-              Load
+              {loadingSlot === "source" ? "Loading..." : "Load"}
             </button>
           </div>
+          {sourceIdInput.trim() && !sourceMatchesInput && (
+            <div className="text-[11px] text-amber-800">
+              Click Load to fetch and verify this source publication.
+            </div>
+          )}
         </div>
 
         <div className="rounded-lg border border-indigo-200 bg-indigo-50/40 p-3 space-y-2">
@@ -223,19 +257,28 @@ export default function DuplicateMergePanel({ onMerged }) {
               value={targetIdInput}
               onChange={(e) => {
                 setTargetIdInput(e.target.value);
+                setTargetPub(null);
                 setConfirmMerge(false);
+                setError("");
+                setSuccess("");
               }}
               placeholder="Target Publication UUID"
               className="flex-1 px-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs"
             />
             <button
               type="button"
+              disabled={!targetIdInput.trim() || loadingSlot === "target"}
               onClick={() => loadById(targetIdInput, "target")}
-              className="px-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs font-medium hover:bg-slate-50"
+              className="px-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs font-medium hover:bg-slate-50 disabled:opacity-50"
             >
-              Load
+              {loadingSlot === "target" ? "Loading..." : "Load"}
             </button>
           </div>
+          {targetIdInput.trim() && !targetMatchesInput && (
+            <div className="text-[11px] text-indigo-800">
+              Click Load to fetch and verify this target publication.
+            </div>
+          )}
         </div>
       </div>
 
@@ -272,10 +315,14 @@ export default function DuplicateMergePanel({ onMerged }) {
               <tr>
                 <td className="px-3 py-2 font-medium text-slate-700">Authors</td>
                 <td className="px-3 py-2 text-slate-800">
-                  {(sourcePub?.authors || []).map((a) => `${a.author_position}. ${a.author_name}`).join(", ") || "—"}
+                  {(sourcePub?.authors || [])
+                    .map((a) => `${a.author_position}. ${a.author_name}`)
+                    .join(", ") || "—"}
                 </td>
                 <td className="px-3 py-2 text-slate-800">
-                  {(targetPub?.authors || []).map((a) => `${a.author_position}. ${a.author_name}`).join(", ") || "—"}
+                  {(targetPub?.authors || [])
+                    .map((a) => `${a.author_position}. ${a.author_name}`)
+                    .join(", ") || "—"}
                 </td>
               </tr>
             </tbody>
@@ -286,7 +333,7 @@ export default function DuplicateMergePanel({ onMerged }) {
       {hasDoiConflict && (
         <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800 font-medium">
           Conflicting normalized DOIs detected ({srcDoi} vs {tgtDoi}). Merging conflicting DOIs is
-          not permitted and will be rejected by the backend.
+          not permitted.
         </div>
       )}
 
@@ -301,6 +348,7 @@ export default function DuplicateMergePanel({ onMerged }) {
           <input
             type="checkbox"
             checked={confirmMerge}
+            disabled={!bothLoadedAndMatched || sameSelection || hasDoiConflict}
             onChange={(e) => setConfirmMerge(e.target.checked)}
           />
           <span>
@@ -310,13 +358,7 @@ export default function DuplicateMergePanel({ onMerged }) {
         </label>
         <button
           type="button"
-          disabled={
-            merging ||
-            !confirmMerge ||
-            sameSelection ||
-            !(sourcePub?.id || sourceIdInput.trim()) ||
-            !(targetPub?.id || targetIdInput.trim())
-          }
+          disabled={!canSubmitMerge}
           onClick={handleMerge}
           className="px-4 py-2 rounded-lg bg-rose-600 text-white text-xs font-medium hover:bg-rose-700 disabled:opacity-50"
         >

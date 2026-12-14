@@ -21,22 +21,25 @@ export default function PublicationDetailPage() {
     setLoading(true);
     setError("");
     try {
-      const detail = await publicationsApi.getPublicDetail(id);
-      setPublication(detail);
-
       if (isFaculty) {
-        let found = null;
-        let page = 1;
-        let hasMore = true;
-        while (hasMore && !found) {
-          const res = await facultyApi.getMyPublications({ page });
-          const items = Array.isArray(res?.results) ? res.results : [];
-          found = items.find((item) => item.publication?.id === id) || null;
-          hasMore = Boolean(res?.next) && !found;
-          page += 1;
+        const [publicDetail, ownAssociation] = await Promise.all([
+          publicationsApi.getPublicDetail(id).catch(() => null),
+          facultyApi.getMyPublicationDetail(id).catch(() => null),
+        ]);
+        if (publicDetail) {
+          setPublication(publicDetail);
+          setMyAssociation(ownAssociation);
+        } else if (ownAssociation?.publication) {
+          setPublication(ownAssociation.publication);
+          setMyAssociation(ownAssociation);
+        } else {
+          setPublication(null);
+          setMyAssociation(null);
+          setError("Publication not found.");
         }
-        setMyAssociation(found);
       } else {
+        const detail = await publicationsApi.getPublicDetail(id);
+        setPublication(detail);
         setMyAssociation(null);
       }
     } catch (err) {
@@ -90,6 +93,21 @@ export default function PublicationDetailPage() {
   if (!publication.abstract) missingFields.push("Abstract");
   if (!publication.paper_url) missingFields.push("Paper URL");
 
+  const canApprove =
+    myAssociation &&
+    (myAssociation.approval_status === "PENDING" ||
+      myAssociation.approval_status === "REJECTED") &&
+    !myAssociation.is_removed;
+  const canReject =
+    myAssociation &&
+    myAssociation.approval_status === "PENDING" &&
+    !myAssociation.is_removed;
+  const canRemove =
+    myAssociation &&
+    myAssociation.approval_status === "APPROVED" &&
+    !myAssociation.is_removed;
+  const canRestore = myAssociation && Boolean(myAssociation.is_removed);
+
   return (
     <div className="space-y-6">
       <Link
@@ -108,6 +126,11 @@ export default function PublicationDetailPage() {
             {publication.venue_type && (
               <span className="px-2.5 py-0.5 rounded text-xs font-semibold bg-indigo-50 text-indigo-700">
                 {publication.venue_type}
+              </span>
+            )}
+            {publication.metadata_source && (
+              <span className="px-2.5 py-0.5 rounded text-xs font-semibold bg-slate-100 text-slate-700">
+                {publication.metadata_source}
               </span>
             )}
           </div>
@@ -188,31 +211,31 @@ export default function PublicationDetailPage() {
             )}
 
             <div className="flex flex-wrap gap-2">
-              {myAssociation.approval_status === "PENDING" && !myAssociation.is_removed && (
-                <>
-                  <button
-                    type="button"
-                    disabled={actionBusy}
-                    onClick={() =>
-                      handleAssociationAction(publicationsApi.approveAssociation, "Association approved.")
-                    }
-                    className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700 disabled:opacity-50"
-                  >
-                    Approve
-                  </button>
-                  <button
-                    type="button"
-                    disabled={actionBusy}
-                    onClick={() =>
-                      handleAssociationAction(publicationsApi.rejectAssociation, "Association rejected.")
-                    }
-                    className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-medium hover:bg-rose-700 disabled:opacity-50"
-                  >
-                    Reject
-                  </button>
-                </>
+              {canApprove && (
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() =>
+                    handleAssociationAction(publicationsApi.approveAssociation, "Association approved.")
+                  }
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  Approve
+                </button>
               )}
-              {myAssociation.approval_status === "APPROVED" && !myAssociation.is_removed && (
+              {canReject && (
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() =>
+                    handleAssociationAction(publicationsApi.rejectAssociation, "Association rejected.")
+                  }
+                  className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-medium hover:bg-rose-700 disabled:opacity-50"
+                >
+                  Reject
+                </button>
+              )}
+              {canRemove && (
                 <button
                   type="button"
                   disabled={actionBusy}
@@ -227,7 +250,7 @@ export default function PublicationDetailPage() {
                   Remove from My Profile
                 </button>
               )}
-              {myAssociation.is_removed && (
+              {canRestore && (
                 <button
                   type="button"
                   disabled={actionBusy}
@@ -280,6 +303,12 @@ export default function PublicationDetailPage() {
             <span className="text-slate-500">Publication Date:</span>{" "}
             <span className="font-medium text-slate-900">
               {publication.publication_date || "Not specified"}
+            </span>
+          </div>
+          <div>
+            <span className="text-slate-500">Metadata Source:</span>{" "}
+            <span className="font-medium text-slate-900">
+              {publication.metadata_source || "Not specified"}
             </span>
           </div>
         </div>

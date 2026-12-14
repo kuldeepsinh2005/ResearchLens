@@ -39,7 +39,12 @@ def get_canonical_publications_queryset():
     from .models import Publication, PublicationAuthor
 
     return Publication.objects.prefetch_related(
-        Prefetch("authors", queryset=PublicationAuthor.objects.order_by("author_position"))
+        Prefetch(
+            "authors",
+            queryset=PublicationAuthor.objects.select_related(
+                "faculty", "faculty__user", "faculty__department"
+            ).order_by("author_position"),
+        )
     ).order_by("-publication_year", "-created_at")
 
 

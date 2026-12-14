@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 import httpx
@@ -93,6 +94,7 @@ def suggest_author_matches(
         return _failure_author_match("NLP service returned malformed candidate structure.")
 
     validated_candidates: list[dict[str, Any]] = []
+    allowed_ids = {c["faculty_profile_id"] for c in payload["candidates"]}
     for item in ranked:
         if not isinstance(item, dict):
             return _failure_author_match("NLP service returned malformed candidate entry.")
@@ -102,9 +104,11 @@ def suggest_author_matches(
         signals = item.get("supporting_signals")
         if (
             not isinstance(fid, str)
+            or fid not in allowed_ids
             or not isinstance(full_name, str)
             or isinstance(score, bool)
             or not isinstance(score, (int, float))
+            or not math.isfinite(score)
             or score < 0.0
             or score > 1.0
             or not isinstance(signals, list)

@@ -266,3 +266,19 @@ class FacultyOwnPublicationsListView(generics.ListAPIView):
             raise NotFound("Faculty profile not found for this user.") from exc
         status_param = self.request.query_params.get("status")
         return get_faculty_associations_queryset(profile, status=status_param)
+
+
+class FacultyOwnPublicationDetailView(generics.RetrieveAPIView):
+    """Retrieve the authenticated faculty member's own association for a publication."""
+
+    permission_classes = [IsFaculty]
+    serializer_class = FacultyAssociationSerializer
+    lookup_field = "publication_id"
+    lookup_url_kwarg = "publication_id"
+
+    def get_queryset(self):
+        try:
+            profile = FacultyProfile.objects.select_related("department").get(user=self.request.user)
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+        return get_faculty_associations_queryset(profile)

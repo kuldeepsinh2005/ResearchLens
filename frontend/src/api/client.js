@@ -206,6 +206,8 @@ export const facultyApi = {
     apiRequest("/faculty/me/", { method: "PATCH", body: payload, auth: true }),
   getMyPublications: (params = {}) =>
     apiRequest(`/faculty/me/publications/${toQueryString(params)}`, { auth: true }),
+  getMyPublicationDetail: (publicationId) =>
+    apiRequest(`/faculty/me/publications/${publicationId}/`, { auth: true }),
   verifyIdentifier: (payload) =>
     apiRequest("/faculty/me/identifiers/verify/", { method: "POST", body: payload, auth: true }),
 };
@@ -213,6 +215,8 @@ export const facultyApi = {
 export const publicationsApi = {
   listPublic: (params = {}) => apiRequest(`/publications/${toQueryString(params)}`),
   getPublicDetail: (id) => apiRequest(`/publications/${id}/`),
+  listAdmin: (params = {}) => apiRequest(`/publications/admin/${toQueryString(params)}`, { auth: true }),
+  getAdminDetail: (id) => apiRequest(`/publications/admin/${id}/`, { auth: true }),
   updateMetadata: (id, payload) =>
     apiRequest(`/publications/${id}/`, { method: "PATCH", body: payload, auth: true }),
   approveAssociation: (id) =>

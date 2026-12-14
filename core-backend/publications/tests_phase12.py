@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient
 
@@ -82,6 +84,7 @@ class Phase12RichDetailAndMetadataPreservationTests(TestCase):
 
         res = self.client.get(f"/api/v1/publications/{pub.id}/")
         self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["metadata_source"], MetadataSource.MANUAL)
         self.assertEqual(len(res.data["authors"]), 5)
         self.assertEqual(len(res.data["associated_faculty"]), 1)
         self.assertEqual(res.data["associated_faculty"][0]["faculty_profile_id"], str(self.fac_app.id))
@@ -171,3 +174,147 @@ class Phase12RichDetailAndMetadataPreservationTests(TestCase):
                 actor_author_position=1,
                 ingestion_mode="DISCOVERY",
             )
+
+    def test_faculty_own_non_public_association_detail_restore_and_reapprove(self):
+        pub_pend = Publication.objects.create(
+            title="Pending Only Faculty Paper",
+            doi="10.1000/p12.pending.2025",
+            abstract="Detailed abstract for non-public paper.",
+            publication_year=2025,
+            publication_date="2025-04-15",
+            venue_name="Journal of Testing",
+            venue_type="JOURNAL",
+            publisher="Test Publisher",
+            keywords=["testing", "security"],
+            paper_url="https://example.org/pending-paper",
+            source_url="https://scholar.google.com/pending-paper",
+            metadata_source=MetadataSource.GOOGLE_SCHOLAR,
+        )
+        PublicationAuthor.objects.create(
+            publication=pub_pend,
+            faculty=self.fac_pend,
+            author_name="Dr. Pending Author",
+            author_position=1,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=False,
+        )
+        # Public detail is 404
+        self.assertEqual(self.client.get(f"/api/v1/publications/{pub_pend.id}/").status_code, 404)
+
+        # Unrelated faculty cannot view private association (404)
+        self.client.force_authenticate(user=self.user_app)
+        self.assertEqual(
+            self.client.get(f"/api/v1/faculty/me/publications/{pub_pend.id}/").status_code,
+            404,
+        )
+
+        # Associated faculty retrieves own pending association with complete publication detail
+        self.client.force_authenticate(user=self.user_pend)
+        own_res = self.client.get(f"/api/v1/faculty/me/publications/{pub_pend.id}/")
+        self.assertEqual(own_res.status_code, 200)
+        self.assertEqual(own_res.data["approval_status"], ApprovalStatus.PENDING)
+        pub_data = own_res.data["publication"]
+        self.assertEqual(pub_data["id"], str(pub_pend.id))
+        self.assertEqual(pub_data["title"], "Pending Only Faculty Paper")
+        self.assertEqual(pub_data["doi"], "10.1000/p12.pending.2025")
+        self.assertEqual(pub_data["abstract"], "Detailed abstract for non-public paper.")
+        self.assertEqual(pub_data["publication_year"], 2025)
+        self.assertEqual(pub_data["publication_date"], "2025-04-15")
+        self.assertEqual(pub_data["venue_name"], "Journal of Testing")
+        self.assertEqual(pub_data["venue_type"], "JOURNAL")
+        self.assertEqual(pub_data["publisher"], "Test Publisher")
+        self.assertEqual(pub_data["keywords"], ["testing", "security"])
+        self.assertEqual(pub_data["paper_url"], "https://example.org/pending-paper")
+        self.assertEqual(pub_data["source_url"], "https://scholar.google.com/pending-paper")
+        self.assertEqual(pub_data["metadata_source"], MetadataSource.GOOGLE_SCHOLAR)
+        self.assertEqual(
+            pub_data["authors"],
+            [{"author_name": "Dr. Pending Author", "author_position": 1}],
+        )
+        self.assertEqual(pub_data["associated_faculty"], [])
+
+        self.assertEqual(
+            self.client.post(f"/api/v1/publications/{pub_pend.id}/association/reject/").status_code,
+            200,
+        )
+        # Rejected association can be approved again
+        reapprove_res = self.client.post(f"/api/v1/publications/{pub_pend.id}/association/approve/")
+        self.assertEqual(reapprove_res.status_code, 200)
+        self.assertEqual(reapprove_res.data["approval_status"], ApprovalStatus.APPROVED)
+
+        # Remove last approved association -> public detail is 404, own detail still accessible & restorable
+        self.assertEqual(
+            self.client.post(f"/api/v1/publications/{pub_pend.id}/association/remove/").status_code,
+            200,
+        )
+        self.assertEqual(self.client.get(f"/api/v1/publications/{pub_pend.id}/").status_code, 404)
+        own_rem = self.client.get(f"/api/v1/faculty/me/publications/{pub_pend.id}/")
+        self.assertEqual(own_rem.status_code, 200)
+        self.assertTrue(own_rem.data["is_removed"])
+        restore_res = self.client.post(f"/api/v1/publications/{pub_pend.id}/association/restore/")
+        self.assertEqual(restore_res.status_code, 200)
+        self.assertFalse(restore_res.data["is_removed"])
+
+    def test_super_admin_can_search_and_inspect_non_public_publications_only(self):
+        super_admin = User.objects.create_user(
+            email="p12.super@ddu.ac.in", password="Password123!", role=UserRole.SUPER_ADMIN
+        )
+        dept_admin = User.objects.create_user(
+            email="p12.dadmin@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.DEPT_ADMIN,
+            department=self.dept_active,
+        )
+        hidden_pub = Publication.objects.create(
+            title="Non-Public Merge Candidate",
+            publication_year=2025,
+            metadata_source=MetadataSource.OPENALEX,
+        )
+        PublicationAuthor.objects.create(
+            publication=hidden_pub,
+            faculty=self.fac_pend,
+            author_name="Dr. Pending Author",
+            author_position=1,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=False,
+        )
+
+        # Unauthenticated -> 401; FACULTY & DEPT_ADMIN -> 403
+        self.assertEqual(self.client.get("/api/v1/publications/admin/").status_code, 401)
+        for non_super in (self.user_app, dept_admin):
+            self.client.force_authenticate(user=non_super)
+            self.assertEqual(self.client.get("/api/v1/publications/admin/").status_code, 403)
+            self.assertEqual(
+                self.client.get(f"/api/v1/publications/admin/{hidden_pub.id}/").status_code,
+                403,
+            )
+
+        # SUPER_ADMIN can search and inspect non-public canonical publication
+        self.client.force_authenticate(user=super_admin)
+        list_res = self.client.get("/api/v1/publications/admin/?q=Merge Candidate")
+        self.assertEqual(list_res.status_code, 200)
+        self.assertEqual([item["id"] for item in list_res.data["results"]], [str(hidden_pub.id)])
+
+        detail_res = self.client.get(f"/api/v1/publications/admin/{hidden_pub.id}/")
+        self.assertEqual(detail_res.status_code, 200)
+        self.assertEqual(detail_res.data["id"], str(hidden_pub.id))
+        self.assertEqual(detail_res.data["metadata_source"], MetadataSource.OPENALEX)
+
+    def test_public_publication_list_avoids_n_plus_one_queries(self):
+        for idx in range(5):
+            p = Publication.objects.create(title=f"Prefetch Paper {idx}", publication_year=2025)
+            PublicationAuthor.objects.create(
+                publication=p,
+                faculty=self.fac_app,
+                author_name="Dr. Approved Author",
+                author_position=1,
+                approval_status=ApprovalStatus.APPROVED,
+                is_removed=False,
+            )
+
+        with CaptureQueriesContext(connection) as ctx:
+            res = self.client.get("/api/v1/publications/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.data["results"]), 5)
+        # Constant query count (count + publications + prefetched authors with select_related)
+        self.assertLessEqual(len(ctx), 5)

@@ -222,7 +222,8 @@ export default function MyPublicationsTab() {
 
                   <div className="flex flex-wrap gap-2 shrink-0">
                     {(assoc.approval_status === "PENDING" ||
-                      assoc.approval_status === "REJECTED") && (
+                      assoc.approval_status === "REJECTED") &&
+                      !assoc.is_removed && (
                       <button
                         type="button"
                         disabled={isBusy}
@@ -234,7 +235,7 @@ export default function MyPublicationsTab() {
                         Approve
                       </button>
                     )}
-                    {assoc.approval_status === "PENDING" && (
+                    {assoc.approval_status === "PENDING" && !assoc.is_removed && (
                       <button
                         type="button"
                         disabled={isBusy}

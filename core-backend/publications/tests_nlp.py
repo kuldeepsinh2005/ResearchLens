@@ -104,10 +104,54 @@ class NlpClientFailureIsolationTests(TestCase):
             res = suggest_author_matches(author_name="A. Sharma", candidates=candidates)
         self.assertFalse(res["available"])
 
-        # Malformed response (out-of-range score / wrong types)
+        # Malformed response (unknown candidate ID / NaN / Inf / out-of-range score / wrong types)
         for bad_payload in (
             ["not-a-dict"],
             {"ranked_candidates": "not-a-list", "ambiguous": True},
+            {
+                "ranked_candidates": [
+                    {
+                        "faculty_profile_id": "unknown-id",
+                        "full_name": "Alice Sharma",
+                        "similarity_score": 0.9,
+                        "supporting_signals": [],
+                    }
+                ],
+                "ambiguous": False,
+            },
+            {
+                "ranked_candidates": [
+                    {
+                        "faculty_profile_id": "fac-1",
+                        "full_name": "Alice Sharma",
+                        "similarity_score": float("nan"),
+                        "supporting_signals": [],
+                    }
+                ],
+                "ambiguous": False,
+            },
+            {
+                "ranked_candidates": [
+                    {
+                        "faculty_profile_id": "fac-1",
+                        "full_name": "Alice Sharma",
+                        "similarity_score": float("inf"),
+                        "supporting_signals": [],
+                    }
+                ],
+                "ambiguous": False,
+            },
+            {
+                "ranked_candidates": [
+                    {
+                        "faculty_profile_id": "fac-1",
+                        "full_name": "Alice Sharma",
+                        "similarity_score": float("-inf"),
+                        "supporting_signals": [],
+                    }
+                ],
+                "ambiguous": False,
+            },
             {
                 "ranked_candidates": [
                     {
@@ -193,6 +237,27 @@ class AuthorMatchingNlpIntegrationAndExtractTopicsTests(TestCase):
         self.assertIsNone(online_res[0]["matched_faculty_profile_id"])
         self.assertTrue(online_res[0]["nlp_assistance"]["available"])
         self.assertEqual(online_res[0]["nlp_assistance"]["ranked_candidates"][0]["similarity_score"], 0.92)
+
+    def test_author_matching_bounds_sequential_nlp_calls_per_operation(self):
+        authors = [
+            {"name": "A. Sharma", "author_position": 1},
+            {"name": "Alice S.", "author_position": 2},
+            {"name": "A Sharma", "author_position": 3},
+        ]
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {
+            "author_name": "A. Sharma",
+            "ranked_candidates": [],
+            "ambiguous": True,
+            "advisory_only": True,
+        }
+        cm = MagicMock()
+        cm.__enter__.return_value.post.return_value = resp
+        with patch("publications.nlp_client.httpx.Client", return_value=cm) as mock_client:
+            res = match_authors_to_faculty(authors, faculty_profiles=[self.fac])
+        self.assertEqual(len(res), 3)
+        self.assertEqual(mock_client.call_count, 1)
 
     def test_extract_topics_endpoint_permissions_success_and_graceful_failure(self):
         # Unauthenticated -> 401

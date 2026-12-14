@@ -146,6 +146,7 @@ def match_authors_to_faculty(
         profile_norm_names.append((profile, p_norm))
 
     results: list[dict[str, Any]] = []
+    nlp_calls_used = 0
     for idx, author in enumerate(authors, start=1):
         raw_name = (author.get("name") or author.get("author_name") or "").strip()
         norm_name = normalize_person_name(raw_name)
@@ -391,7 +392,8 @@ def match_authors_to_faculty(
                 "evidence_type": "NAME_VARIANT",
                 "reason": "Compatible name variant or high similarity; human review required.",
             }
-            if use_nlp_assistance:
+            if use_nlp_assistance and nlp_calls_used < 1:
+                nlp_calls_used += 1
                 nlp_candidates = [
                     {
                         "faculty_profile_id": str(p.id),

@@ -36,6 +36,7 @@ class PublicPublicationSerializer(serializers.ModelSerializer):
             "keywords",
             "paper_url",
             "source_url",
+            "metadata_source",
             "authors",
             "associated_faculty",
             "created_at",
@@ -45,18 +46,7 @@ class PublicPublicationSerializer(serializers.ModelSerializer):
 
     def get_associated_faculty(self, obj: Publication) -> list[dict]:
         """Return only approved, non-removed associations for active faculty/users/departments."""
-        qs = (
-            obj.authors.filter(
-                approval_status=ApprovalStatus.APPROVED,
-                is_removed=False,
-                faculty__isnull=False,
-                faculty__is_active=True,
-                faculty__user__is_active=True,
-                faculty__department__is_active=True,
-            )
-            .select_related("faculty", "faculty__department")
-            .order_by("author_position")
-        )
+        links = sorted(obj.authors.all(), key=lambda link: link.author_position)
         return [
             {
                 "faculty_profile_id": str(link.faculty_id),
@@ -65,7 +55,15 @@ class PublicPublicationSerializer(serializers.ModelSerializer):
                 "department_code": link.faculty.department.code,
                 "author_position": link.author_position,
             }
-            for link in qs
+            for link in links
+            if (
+                link.approval_status == ApprovalStatus.APPROVED
+                and not link.is_removed
+                and link.faculty_id is not None
+                and link.faculty.is_active
+                and link.faculty.user.is_active
+                and link.faculty.department.is_active
+            )
         ]
 
 

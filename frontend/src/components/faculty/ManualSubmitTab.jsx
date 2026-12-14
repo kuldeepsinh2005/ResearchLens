@@ -59,6 +59,8 @@ export default function ManualSubmitTab({ onSubmitted }) {
   });
 
   const [submitting, setSubmitting] = useState(false);
+  const [suggestingKeywords, setSuggestingKeywords] = useState(false);
+  const [keywordWarning, setKeywordWarning] = useState("");
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
 
@@ -173,6 +175,52 @@ export default function ManualSubmitTab({ onSubmitted }) {
       );
     }
     setSuccess("Candidate metadata loaded into form. Confirm which author entry represents you before submitting.");
+  };
+
+  const handleSuggestKeywords = async () => {
+    const trimmedTitle = (form.title || "").trim();
+    if (!trimmedTitle || suggestingKeywords) return;
+    setSuggestingKeywords(true);
+    setKeywordWarning("");
+    try {
+      const res = await publicationsApi.extractTopics({
+        title: trimmedTitle,
+        abstract: form.abstract || "",
+      });
+      if (res?.available === false) {
+        setKeywordWarning(
+          res.warning || "Keyword suggestion service is currently unavailable. You can still enter keywords manually."
+        );
+        return;
+      }
+      const suggested = Array.isArray(res?.topics) ? res.topics : [];
+      if (suggested.length === 0) {
+        setKeywordWarning("No additional keywords suggested for this title/abstract.");
+        return;
+      }
+      setForm((prev) => {
+        const existing = prev.keywords
+          .split(",")
+          .map((k) => k.trim())
+          .filter(Boolean);
+        const seen = new Set(existing.map((k) => k.toLowerCase()));
+        const merged = [...existing];
+        for (const topic of suggested) {
+          const clean = String(topic || "").trim();
+          if (clean && !seen.has(clean.toLowerCase())) {
+            seen.add(clean.toLowerCase());
+            merged.push(clean);
+          }
+        }
+        return { ...prev, keywords: merged.join(", ") };
+      });
+    } catch (err) {
+      setKeywordWarning(
+        err.message || "Could not fetch keyword suggestions. You can still submit manually."
+      );
+    } finally {
+      setSuggestingKeywords(false);
+    }
   };
 
   const handleCreateSubmit = async (e) => {
@@ -639,15 +687,28 @@ export default function ManualSubmitTab({ onSubmitted }) {
                 />
               </div>
               <div className="md:col-span-2">
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Keywords (comma-separated)
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-medium text-slate-600">
+                    Keywords (comma-separated)
+                  </label>
+                  <button
+                    type="button"
+                    disabled={!form.title.trim() || suggestingKeywords}
+                    onClick={handleSuggestKeywords}
+                    className="px-2.5 py-1 rounded border border-indigo-300 bg-indigo-50 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+                  >
+                    {suggestingKeywords ? "Suggesting..." : "Suggest Keywords"}
+                  </button>
+                </div>
                 <input
                   type="text"
                   value={form.keywords}
                   onChange={(e) => setForm((f) => ({ ...f, keywords: e.target.value }))}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2"
                 />
+                {keywordWarning && (
+                  <p className="mt-1 text-xs text-amber-700">{keywordWarning}</p>
+                )}
               </div>
               <div className="md:col-span-2">
                 <label className="block text-xs font-medium text-slate-600 mb-1">

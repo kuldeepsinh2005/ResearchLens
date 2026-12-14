@@ -68,12 +68,16 @@ class FacultyCandidateInput(BaseModel):
     faculty_profile_id: str
     full_name: str
     department_code: str | None = None
+    # Accepted for contract compatibility; intentionally unused so research interests
+    # alone never fabricate or inflate author-identity similarity.
     research_interests: str | None = None
 
 
 class AuthorMatchRequest(BaseModel):
     author_name: str = ""
     affiliation: str | None = None
+    # Accepted for contract compatibility; intentionally unused because co-author
+    # strings alone are not treated as an independent identity signal here.
     coauthors: list[str] = Field(default_factory=list)
     candidates: list[FacultyCandidateInput] = Field(default_factory=list)
 

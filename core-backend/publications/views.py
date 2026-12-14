@@ -65,6 +65,29 @@ class PublicationListView(generics.ListAPIView):
         )
 
 
+class AdminPublicationListView(generics.ListAPIView):
+    """Super-Admin-only canonical publication listing (includes non-public records for merge review)."""
+
+    permission_classes = [IsSuperAdmin]
+    serializer_class = PublicPublicationSerializer
+
+    def get_queryset(self):
+        return filter_public_publications_queryset(
+            get_canonical_publications_queryset(),
+            self.request.query_params,
+        )
+
+
+class AdminPublicationDetailView(generics.RetrieveAPIView):
+    """Super-Admin-only canonical publication detail (includes non-public records for merge review)."""
+
+    permission_classes = [IsSuperAdmin]
+    serializer_class = PublicPublicationSerializer
+
+    def get_queryset(self):
+        return get_canonical_publications_queryset()
+
+
 class PublicationDetailUpdateView(generics.RetrieveUpdateAPIView):
     """Public read-only detail (GET) and associated-faculty shared metadata edit (PATCH)."""
 
