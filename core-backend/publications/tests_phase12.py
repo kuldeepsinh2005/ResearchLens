@@ -318,3 +318,72 @@ class Phase12RichDetailAndMetadataPreservationTests(TestCase):
         self.assertEqual(len(res.data["results"]), 5)
         # Constant query count (count + publications + prefetched authors with select_related)
         self.assertLessEqual(len(ctx), 5)
+
+    def test_removed_association_rejects_approve_and_reject_until_restored(self):
+        pub_pend = Publication.objects.create(title="Removed Pending Paper", publication_year=2025)
+        link_pend = PublicationAuthor.objects.create(
+            publication=pub_pend,
+            faculty=self.fac_pend,
+            author_name="Dr. Pending Author",
+            author_position=1,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=True,
+        )
+        pub_rej = Publication.objects.create(title="Removed Rejected Paper", publication_year=2025)
+        link_rej = PublicationAuthor.objects.create(
+            publication=pub_rej,
+            faculty=self.fac_pend,
+            author_name="Dr. Pending Author",
+            author_position=1,
+            approval_status=ApprovalStatus.REJECTED,
+            is_removed=True,
+        )
+
+        # Unrelated faculty cannot restore, approve, or reject
+        self.client.force_authenticate(user=self.user_app)
+        for action in ("restore", "approve", "reject"):
+            self.assertEqual(
+                self.client.post(f"/api/v1/publications/{pub_pend.id}/association/{action}/").status_code,
+                404,
+            )
+
+        # Owner cannot approve or reject while is_removed=True
+        self.client.force_authenticate(user=self.user_pend)
+        app_blocked = self.client.post(f"/api/v1/publications/{pub_pend.id}/association/approve/")
+        self.assertEqual(app_blocked.status_code, 400)
+        rej_blocked = self.client.post(f"/api/v1/publications/{pub_pend.id}/association/reject/")
+        self.assertEqual(rej_blocked.status_code, 400)
+        link_pend.refresh_from_db()
+        self.assertEqual(link_pend.approval_status, ApprovalStatus.PENDING)
+        self.assertTrue(link_pend.is_removed)
+
+        app_rej_blocked = self.client.post(f"/api/v1/publications/{pub_rej.id}/association/approve/")
+        self.assertEqual(app_rej_blocked.status_code, 400)
+        link_rej.refresh_from_db()
+        self.assertEqual(link_rej.approval_status, ApprovalStatus.REJECTED)
+        self.assertTrue(link_rej.is_removed)
+
+        # After owner restores, normal reject and approve work
+        self.assertEqual(
+            self.client.post(f"/api/v1/publications/{pub_pend.id}/association/restore/").status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/v1/publications/{pub_pend.id}/association/reject/").status_code,
+            200,
+        )
+        link_pend.refresh_from_db()
+        self.assertEqual(link_pend.approval_status, ApprovalStatus.REJECTED)
+        self.assertFalse(link_pend.is_removed)
+
+        self.assertEqual(
+            self.client.post(f"/api/v1/publications/{pub_rej.id}/association/restore/").status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/v1/publications/{pub_rej.id}/association/approve/").status_code,
+            200,
+        )
+        link_rej.refresh_from_db()
+        self.assertEqual(link_rej.approval_status, ApprovalStatus.APPROVED)
+        self.assertFalse(link_rej.is_removed)

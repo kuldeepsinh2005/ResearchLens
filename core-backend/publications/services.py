@@ -216,6 +216,8 @@ def approve_faculty_association(publication, faculty_profile):
     from .models import ApprovalStatus
 
     link = _get_locked_association(publication, faculty_profile)
+    if link.is_removed:
+        raise ValidationError({"is_removed": "Removed associations must be restored before approval."})
     if link.approval_status not in {ApprovalStatus.PENDING, ApprovalStatus.REJECTED}:
         raise ValidationError({"approval_status": "Only PENDING or REJECTED associations can be approved."})
     link.approval_status = ApprovalStatus.APPROVED
@@ -229,6 +231,8 @@ def reject_faculty_association(publication, faculty_profile):
     from .models import ApprovalStatus
 
     link = _get_locked_association(publication, faculty_profile)
+    if link.is_removed:
+        raise ValidationError({"is_removed": "Removed associations must be restored before rejection."})
     if link.approval_status != ApprovalStatus.PENDING:
         raise ValidationError({"approval_status": "Only PENDING associations can be rejected."})
     link.approval_status = ApprovalStatus.REJECTED
