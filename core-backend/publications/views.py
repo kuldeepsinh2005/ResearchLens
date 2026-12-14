@@ -22,10 +22,12 @@ from .discovery import (
 )
 from .models import Publication
 from .providers import search_enrichment_candidates
+from .nlp_client import extract_topics
 from .serializers import (
     DiscoveryImportSerializer,
     DiscoveryPreviewSerializer,
     EnrichmentSearchSerializer,
+    ExtractTopicsSerializer,
     FacultyAssociationSerializer,
     FacultyWorksDiscoveryImportSerializer,
     FacultyWorksDiscoverySerializer,
@@ -317,3 +319,18 @@ class PublicationMergeView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+class ExtractTopicsView(APIView):
+    """Suggest candidate topic keywords via optional NLP service without DB writes."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request):
+        serializer = ExtractTopicsSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result = extract_topics(
+            title=serializer.validated_data["title"],
+            abstract=serializer.validated_data.get("abstract"),
+        )
+        return Response(result, status=status.HTTP_200_OK)

@@ -139,3 +139,4 @@ SIMPLE_JWT = {
 
 OPENALEX_MAILTO = os.getenv("OPENALEX_MAILTO", "researchlens-dev@ddu.ac.in")
 CROSSREF_MAILTO = os.getenv("CROSSREF_MAILTO", "researchlens-dev@ddu.ac.in")
+NLP_SERVICE_URL = os.getenv("NLP_SERVICE_URL", "http://nlp:8001")

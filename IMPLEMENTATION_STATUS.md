@@ -2,9 +2,9 @@
 
 ## Current phase
 
-**Modules 1–7 + Batch 1 (Phases 0–3) + Batch 2 (Phases 4–6) + Batch 3 (Phases 7–10: Unified Ingestion, Pending Co-author Requests, Legacy Discovery & Onboarding Trigger) complete.**
+**Modules 1–7 + Batch 1 (Phases 0–3) + Batch 2 (Phases 4–6) + Batch 3 (Phases 7–10) + Batch 4 (Phases 11–13: FastAPI NLP Assistance, Publication Quality & Merge Review, End-to-End Acceptance) complete.**
 
-This status reflects the current repository progress reported on 2026-12-11. Update this file whenever implementation work is completed.
+This status reflects the current repository progress reported on 2026-12-13. Update this file whenever implementation work is completed.
 
 ## Completed
 
@@ -67,18 +67,22 @@ This status reflects the current repository progress reported on 2026-12-11. Upd
     - **Required onboarding password (`faculty/serializers.py`, `frontend/src/pages/AdminWorkspacePage.jsx`):** Made `AdminFacultyOnboardSerializer.password` required (`allow_blank=False`, `trim_whitespace=False`, `min_length=8`, rejecting whitespace-only or `< 8` trimmed characters) and updated `AdminWorkspacePage.jsx` onboarding form with `required` and `minLength={8}`.
     - **Verification:** `manage.py check` (0 issues), `makemigrations --check --dry-run` (no changes), `114/114` backend tests, `frontend npm run build` (`50 modules transformed`), and `git diff --check` passed.
   - **Known limitations:** Under the 5-table schema without background workers (`Redis`/`Celery`) or `DiscoveryJob`/`Notification`/`PreviewSession` tables, onboarding discovery runs synchronously in the `transaction.on_commit()` post-commit hook, notifications are in-app pending requests, rejected historical discovery candidates are skipped without persistent rejection history, and `POST /api/v1/discovery/faculty-works/import/` validates submitted candidate fields/lengths/confirmations server-side without cryptographic proof of preview origin.
+- [x] **Batch 4 — Phases 11–13 (FastAPI NLP Assistance, Publication Quality & End-to-End Acceptance):**
+  - **Phase 11 (`IMPLEMENTED & AUTOMATED TESTS PASSED`):** Created stateless FastAPI NLP assistance service (`nlp-service/app/main.py`, `Dockerfile`, `requirements.txt`, `pytest.ini`, `tests/test_nlp.py`) exposing `GET /health/`, `POST /nlp/author-match/`, and `POST /nlp/extract-topics/` on internal port `8001` with zero PostgreSQL credentials or canonical DB writes; wired `nlp` service into `docker-compose.yml`, `.env.example`, and `NLP_SERVICE_URL` in `config/settings.py`. Implemented fault-tolerant `publications/nlp_client.py` (`timeout=3.0s`), integrated advisory NLP suggestions into `author_matching.py` for uncertain `NAME_VARIANT` candidates without altering deterministic outcomes, and added `IsFaculty`-protected `POST /api/v1/publications/extract-topics/` (`ExtractTopicsSerializer`, `ExtractTopicsView`). Passed `6/6` `pytest` tests in `nlp-service/tests/test_nlp.py` and `4/4` tests in `publications/tests_nlp.py`.
+  - **Phase 12 (`IMPLEMENTED & AUTOMATED TESTS PASSED`):** Added `associated_faculty` (strictly `APPROVED`, `is_removed=False`, active faculty/user/department) to `PublicPublicationSerializer`, hardened `_fill_missing_publication_metadata()` in `publications/ingestion.py` against whitespace-only strings/keywords, enhanced `frontend/src/pages/PublicationDetailPage.jsx` (associated DDU faculty links, missing-metadata indicators, and authenticated `FACULTY` self-association status & valid transition actions), and added `SUPER_ADMIN`-only `DuplicateMergePanel` (`frontend/src/components/admin/DuplicateMergePanel.jsx`) in `frontend/src/pages/AdminWorkspacePage.jsx` calling `POST /api/v1/publications/merge/`. Passed `2/2` tests in `publications/tests_phase12.py` and `frontend npm run build` (`51 modules transformed`).
+  - **Phase 13 (`IMPLEMENTED & AUTOMATED TESTS PASSED`):** Added `publications/tests_e2e.py` covering Scenarios 1–7 (onboarding + provider failure isolation, discovery + NLP assistance & fallback, canonical deduplication across ingestion paths, independent co-author workflows, re-import & curated metadata preservation, `SUPER_ADMIN` merge + DOI conflict rollback, and public visibility regression). Passed `6/6` tests in `publications/tests_e2e.py` and `126/126` total Django backend tests.
 
 ## Upcoming modules
-- Deferred beyond initial 5-table scope (e.g., Phase 11 FastAPI NLP, background job queue) — requires explicit approval.
+- Deferred beyond current 5-table + stateless NLP scope (LLM Q&A, RAG, conversational assistant, background job queue) — requires explicit approval.
 
 ## Explicitly deferred
 
 - Orphaned-publication cleanup (leave orphaned central records untouched; retain publications with no active/visible faculty associations).
 - Any automatic restoration of a faculty-removed association (discovery must preserve `is_removed = TRUE`; only the faculty member can restore).
 - Automatic merging of uncertain or fuzzy publication duplicates (Batch 2 provides read-only 4-tier classification and explicit `SUPER_ADMIN`-confirmed merging only).
-- FastAPI or a separate AI/NLP service.
+- LLM-based research Q&A, conversational research assistant, and Retrieval-Augmented Generation (RAG).
 - Redis, Celery, background workers.
-- `pgvector`, `pg_trgm`, embeddings, semantic search, and LLM question answering.
+- `pgvector`, `pg_trgm`, embeddings, semantic search, and multi-GB ML models.
 - Citation counts, H-index, analytics dashboards, and advanced research insights.
 - `PublicationChangeRequest`, `AuditLog`, `LEGACY_IMPORTED`, source-provenance/history tables, and other extra workflow tables.
 

@@ -2,7 +2,7 @@
 
 from rest_framework import serializers
 
-from .models import MetadataSource, Publication, PublicationAuthor, VenueType
+from .models import ApprovalStatus, MetadataSource, Publication, PublicationAuthor, VenueType
 from .services import normalize_doi, normalize_title
 
 
@@ -19,6 +19,7 @@ class PublicPublicationSerializer(serializers.ModelSerializer):
     """Public canonical publication metadata with ordered author names."""
 
     authors = PublicAuthorSerializer(many=True, read_only=True)
+    associated_faculty = serializers.SerializerMethodField()
 
     class Meta:
         model = Publication
@@ -36,10 +37,36 @@ class PublicPublicationSerializer(serializers.ModelSerializer):
             "paper_url",
             "source_url",
             "authors",
+            "associated_faculty",
             "created_at",
             "updated_at",
         )
         read_only_fields = fields
+
+    def get_associated_faculty(self, obj: Publication) -> list[dict]:
+        """Return only approved, non-removed associations for active faculty/users/departments."""
+        qs = (
+            obj.authors.filter(
+                approval_status=ApprovalStatus.APPROVED,
+                is_removed=False,
+                faculty__isnull=False,
+                faculty__is_active=True,
+                faculty__user__is_active=True,
+                faculty__department__is_active=True,
+            )
+            .select_related("faculty", "faculty__department")
+            .order_by("author_position")
+        )
+        return [
+            {
+                "faculty_profile_id": str(link.faculty_id),
+                "full_name": link.faculty.full_name,
+                "designation": link.faculty.designation,
+                "department_code": link.faculty.department.code,
+                "author_position": link.author_position,
+            }
+            for link in qs
+        ]
 
 
 class PublicationMetadataUpdateSerializer(serializers.ModelSerializer):
@@ -524,3 +551,16 @@ class PublicationMergeSerializer(serializers.Serializer):
                 {"target_publication_id": "Source and target publications must be different."}
             )
         return attrs
+
+
+class ExtractTopicsSerializer(serializers.Serializer):
+    """Input serializer for optional NLP topic suggestion."""
+
+    title = serializers.CharField(required=True, allow_blank=False, max_length=1000)
+    abstract = serializers.CharField(required=False, allow_blank=True, allow_null=True, default=None)
+
+    def validate_title(self, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("Title cannot be blank.")
+        return cleaned

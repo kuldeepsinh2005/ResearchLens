@@ -235,6 +235,18 @@ export const publicationsApi = {
       body: payload,
       auth: true,
     }),
+  merge: (payload) =>
+    apiRequest("/publications/merge/", {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }),
+  extractTopics: (payload) =>
+    apiRequest("/publications/extract-topics/", {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }),
 };
 
 export const discoveryApi = {

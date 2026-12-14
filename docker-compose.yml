@@ -35,6 +35,7 @@ services:
       JWT_REFRESH_TOKEN_DAYS: ${JWT_REFRESH_TOKEN_DAYS:-7}
       OPENALEX_MAILTO: ${OPENALEX_MAILTO:-researchlens-dev@ddu.ac.in}
       CROSSREF_MAILTO: ${CROSSREF_MAILTO:-researchlens-dev@ddu.ac.in}
+      NLP_SERVICE_URL: ${NLP_SERVICE_URL:-http://nlp:8001}
     volumes:
       - ./core-backend:/app
     ports:
@@ -42,6 +43,19 @@ services:
     depends_on:
       db:
         condition: service_healthy
+
+  nlp:
+    build: ./nlp-service
+    container_name: researchlens-nlp
+    expose:
+      - "8001"
+    volumes:
+      - ./nlp-service:/app
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health/', timeout=2)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   frontend:
     build: ./frontend

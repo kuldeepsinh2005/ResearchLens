@@ -1,33 +1,69 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { publicationsApi } from "../api/client.js";
+import { facultyApi, publicationsApi } from "../api/client.js";
 import AlertBanner from "../components/AlertBanner.jsx";
+import { useAuth } from "../context/AuthContext.jsx";
 
 export default function PublicationDetailPage() {
   const { id } = useParams();
+  const { user } = useAuth();
+  const isFaculty = user?.role === "FACULTY";
+
   const [publication, setPublication] = useState(null);
+  const [myAssociation, setMyAssociation] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionMsg, setActionMsg] = useState("");
+  const [actionErr, setActionErr] = useState("");
 
-  useEffect(() => {
-    let active = true;
+  const loadDetailAndAssociation = useCallback(async () => {
     setLoading(true);
     setError("");
-    publicationsApi
-      .getPublicDetail(id)
-      .then((res) => {
-        if (active) setPublication(res);
-      })
-      .catch((err) => {
-        if (active) setError(err.message || "Publication not found.");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [id]);
+    try {
+      const detail = await publicationsApi.getPublicDetail(id);
+      setPublication(detail);
+
+      if (isFaculty) {
+        let found = null;
+        let page = 1;
+        let hasMore = true;
+        while (hasMore && !found) {
+          const res = await facultyApi.getMyPublications({ page });
+          const items = Array.isArray(res?.results) ? res.results : [];
+          found = items.find((item) => item.publication?.id === id) || null;
+          hasMore = Boolean(res?.next) && !found;
+          page += 1;
+        }
+        setMyAssociation(found);
+      } else {
+        setMyAssociation(null);
+      }
+    } catch (err) {
+      setError(err.message || "Publication not found.");
+    } finally {
+      setLoading(false);
+    }
+  }, [id, isFaculty]);
+
+  useEffect(() => {
+    loadDetailAndAssociation();
+  }, [loadDetailAndAssociation]);
+
+  const handleAssociationAction = async (actionFn, label) => {
+    setActionBusy(true);
+    setActionMsg("");
+    setActionErr("");
+    try {
+      await actionFn(id);
+      setActionMsg(label);
+      await loadDetailAndAssociation();
+    } catch (err) {
+      setActionErr(err.message || "Association action failed.");
+    } finally {
+      setActionBusy(false);
+    }
+  };
 
   if (loading) {
     return (
@@ -47,6 +83,12 @@ export default function PublicationDetailPage() {
       </div>
     );
   }
+
+  const missingFields = [];
+  if (!publication.doi) missingFields.push("DOI");
+  if (!publication.venue_name) missingFields.push("Venue");
+  if (!publication.abstract) missingFields.push("Abstract");
+  if (!publication.paper_url) missingFields.push("Paper URL");
 
   return (
     <div className="space-y-6">
@@ -72,6 +114,13 @@ export default function PublicationDetailPage() {
           <h1 className="text-2xl font-bold text-slate-900">{publication.title}</h1>
         </div>
 
+        {missingFields.length > 0 && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+            <span className="font-semibold">Incomplete metadata:</span> Missing{" "}
+            {missingFields.join(", ")}.
+          </div>
+        )}
+
         <div>
           <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
             Authors (Ordered)
@@ -87,6 +136,115 @@ export default function PublicationDetailPage() {
             ))}
           </ol>
         </div>
+
+        {Array.isArray(publication.associated_faculty) && publication.associated_faculty.length > 0 && (
+          <div>
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
+              Associated DDU Faculty
+            </h2>
+            <div className="flex flex-wrap gap-2">
+              {publication.associated_faculty.map((fac) => (
+                <Link
+                  key={`${fac.faculty_profile_id}-${fac.author_position}`}
+                  to={`/faculty/${fac.faculty_profile_id}`}
+                  className="px-3 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-xs font-medium text-indigo-800 hover:bg-indigo-100"
+                >
+                  {fac.full_name} ({fac.department_code})
+                </Link>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {isFaculty && myAssociation && (
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs">
+                <span className="font-semibold uppercase tracking-wider text-slate-600">
+                  Your Association:
+                </span>
+                <span className="px-2 py-0.5 rounded font-semibold bg-white border border-slate-200 text-slate-800">
+                  {myAssociation.approval_status}
+                </span>
+                {myAssociation.is_removed && (
+                  <span className="px-2 py-0.5 rounded font-semibold bg-rose-100 text-rose-800">
+                    Removed from your profile
+                  </span>
+                )}
+              </div>
+              <Link
+                to="/faculty-workspace"
+                className="text-xs font-medium text-indigo-600 hover:underline"
+              >
+                Manage / Edit in Faculty Workspace &rarr;
+              </Link>
+            </div>
+
+            <AlertBanner message={actionErr} onDismiss={() => setActionErr("")} />
+            {actionMsg && (
+              <div className="text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-3 py-1.5">
+                {actionMsg}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2">
+              {myAssociation.approval_status === "PENDING" && !myAssociation.is_removed && (
+                <>
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() =>
+                      handleAssociationAction(publicationsApi.approveAssociation, "Association approved.")
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() =>
+                      handleAssociationAction(publicationsApi.rejectAssociation, "Association rejected.")
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-medium hover:bg-rose-700 disabled:opacity-50"
+                  >
+                    Reject
+                  </button>
+                </>
+              )}
+              {myAssociation.approval_status === "APPROVED" && !myAssociation.is_removed && (
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() =>
+                    handleAssociationAction(
+                      publicationsApi.removeAssociation,
+                      "Publication removed from your profile."
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100 disabled:opacity-50"
+                >
+                  Remove from My Profile
+                </button>
+              )}
+              {myAssociation.is_removed && (
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() =>
+                    handleAssociationAction(
+                      publicationsApi.restoreAssociation,
+                      "Publication restored to your profile."
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  Restore to My Profile
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {publication.abstract && (
           <div>

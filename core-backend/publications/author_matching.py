@@ -12,6 +12,8 @@ from rest_framework.exceptions import ValidationError as DrfValidationError
 from faculty.identifiers import normalize_openalex_id, normalize_orcid
 from faculty.models import FacultyProfile
 
+from .nlp_client import suggest_author_matches
+
 _PREFIX_RE = re.compile(r"^(?:dr|prof|mr|mrs|ms|miss|shri|smt|er)\.?(?:\s+|$)", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"\s+")
 _NON_ALNUM_SPACE_RE = re.compile(r"[^\w\s]")
@@ -116,6 +118,7 @@ def match_authors_to_faculty(
     faculty_profiles: list[FacultyProfile] | None = None,
     verified_orcids: set[str] | None = None,
     verified_openalex_ids: set[str] | None = None,
+    use_nlp_assistance: bool = True,
 ) -> list[dict[str, Any]]:
     """Match publication authors against active DDU faculty profiles using the 5-level hierarchy.
 
@@ -375,20 +378,36 @@ def match_authors_to_faculty(
             if _tokens_compatible_variant(norm_name, p_norm)
         ]
         if variant_matches:
-            results.append(
-                {
-                    "author_name": raw_name,
-                    "normalized_name": norm_name,
-                    "author_position": pos,
-                    "author_orcid": norm_orcid_val,
-                    "author_openalex_id": norm_oa_val,
-                    "outcome": "AMBIGUOUS_MATCH",
-                    "matched_faculty_profile_id": None,
-                    "candidates": [_serialize_faculty_candidate(p) for p in variant_matches],
-                    "evidence_type": "NAME_VARIANT",
-                    "reason": "Compatible name variant or high similarity; human review required.",
-                }
-            )
+            serialized_variants = [_serialize_faculty_candidate(p) for p in variant_matches]
+            entry: dict[str, Any] = {
+                "author_name": raw_name,
+                "normalized_name": norm_name,
+                "author_position": pos,
+                "author_orcid": norm_orcid_val,
+                "author_openalex_id": norm_oa_val,
+                "outcome": "AMBIGUOUS_MATCH",
+                "matched_faculty_profile_id": None,
+                "candidates": serialized_variants,
+                "evidence_type": "NAME_VARIANT",
+                "reason": "Compatible name variant or high similarity; human review required.",
+            }
+            if use_nlp_assistance:
+                nlp_candidates = [
+                    {
+                        "faculty_profile_id": str(p.id),
+                        "full_name": p.full_name,
+                        "department_code": p.department.code,
+                        "research_interests": p.research_interests,
+                    }
+                    for p in variant_matches
+                ]
+                nlp_result = suggest_author_matches(
+                    author_name=raw_name,
+                    candidates=nlp_candidates,
+                )
+                if nlp_result.get("available"):
+                    entry["nlp_assistance"] = nlp_result
+            results.append(entry)
             continue
 
         # Level 5: No match

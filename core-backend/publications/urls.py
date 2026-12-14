@@ -4,6 +4,7 @@ from django.urls import path
 
 from .views import (
     EnrichmentSearchView,
+    ExtractTopicsView,
     ManualPublicationSubmitView,
     PublicationAssociationApproveView,
     PublicationAssociationRejectView,
@@ -19,6 +20,7 @@ app_name = "publications"
 urlpatterns = [
     path("", PublicationListView.as_view(), name="publication-list"),
     path("enrichment/search/", EnrichmentSearchView.as_view(), name="publication-enrichment-search"),
+    path("extract-topics/", ExtractTopicsView.as_view(), name="publication-extract-topics"),
     path("manual-submit/", ManualPublicationSubmitView.as_view(), name="publication-manual-submit"),
     path("merge/", PublicationMergeView.as_view(), name="publication-merge"),
     path("<uuid:pk>/", PublicationDetailUpdateView.as_view(), name="publication-detail"),

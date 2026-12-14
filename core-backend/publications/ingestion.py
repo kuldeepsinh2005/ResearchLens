@@ -149,13 +149,21 @@ def _fill_missing_publication_metadata(
     ):
         existing_val = getattr(publication, field_name)
         incoming_val = candidate.get(field_name)
+        if isinstance(incoming_val, str):
+            incoming_val = incoming_val.strip() or None
         if not existing_val and incoming_val:
             setattr(publication, field_name, incoming_val)
             updated_fields.append(field_name)
 
     if not publication.keywords and candidate.get("keywords"):
-        publication.keywords = list(candidate["keywords"])
-        updated_fields.append("keywords")
+        cleaned_keywords = [
+            str(k).strip()
+            for k in candidate["keywords"]
+            if isinstance(k, str) and k.strip()
+        ]
+        if cleaned_keywords:
+            publication.keywords = cleaned_keywords
+            updated_fields.append("keywords")
 
     if updated_fields:
         publication.last_updated_by = actor_user
