@@ -75,6 +75,7 @@ class AdminPublicationListView(generics.ListAPIView):
         return filter_public_publications_queryset(
             get_canonical_publications_queryset(),
             self.request.query_params,
+            enforce_public_visibility=False,
         )
 
 

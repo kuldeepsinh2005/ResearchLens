@@ -80,8 +80,8 @@ def _parse_int_query_param(raw_value: str | None, field_name: str) -> int | None
     return val
 
 
-def filter_public_publications_queryset(queryset, params):
-    """Apply validated public search and filter parameters to a publication queryset."""
+def filter_public_publications_queryset(queryset, params, *, enforce_public_visibility: bool = True):
+    """Apply validated search and filter parameters to a publication queryset."""
     from .models import ApprovalStatus, VenueType
 
     q = (params.get("q") or "").strip()
@@ -134,13 +134,17 @@ def filter_public_publications_queryset(queryset, params):
     department = (params.get("department") or "").strip()
     faculty = (params.get("faculty") or "").strip()
     if department or faculty:
-        author_filter = {
-            "authors__approval_status": ApprovalStatus.APPROVED,
-            "authors__is_removed": False,
-            "authors__faculty__is_active": True,
-            "authors__faculty__user__is_active": True,
-            "authors__faculty__department__is_active": True,
-        }
+        author_filter: dict = {}
+        if enforce_public_visibility:
+            author_filter.update(
+                {
+                    "authors__approval_status": ApprovalStatus.APPROVED,
+                    "authors__is_removed": False,
+                    "authors__faculty__is_active": True,
+                    "authors__faculty__user__is_active": True,
+                    "authors__faculty__department__is_active": True,
+                }
+            )
         if department:
             try:
                 author_filter["authors__faculty__department_id"] = uuid.UUID(department)

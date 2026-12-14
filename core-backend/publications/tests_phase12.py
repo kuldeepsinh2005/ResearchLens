@@ -289,12 +289,36 @@ class Phase12RichDetailAndMetadataPreservationTests(TestCase):
                 403,
             )
 
-        # SUPER_ADMIN can search and inspect non-public canonical publication
+        # SUPER_ADMIN can search and inspect non-public canonical publication via ?q=, ?department=, and ?faculty=
         self.client.force_authenticate(user=super_admin)
         list_res = self.client.get("/api/v1/publications/admin/?q=Merge Candidate")
         self.assertEqual(list_res.status_code, 200)
         self.assertEqual([item["id"] for item in list_res.data["results"]], [str(hidden_pub.id)])
 
+        dept_code_res = self.client.get("/api/v1/publications/admin/?department=CE")
+        self.assertEqual(dept_code_res.status_code, 200)
+        self.assertIn(str(hidden_pub.id), [item["id"] for item in dept_code_res.data["results"]])
+
+        dept_uuid_res = self.client.get(f"/api/v1/publications/admin/?department={self.dept_active.id}")
+        self.assertEqual(dept_uuid_res.status_code, 200)
+        self.assertIn(str(hidden_pub.id), [item["id"] for item in dept_uuid_res.data["results"]])
+
+        fac_res = self.client.get(f"/api/v1/publications/admin/?faculty={self.fac_pend.id}")
+        self.assertEqual(fac_res.status_code, 200)
+        self.assertEqual([item["id"] for item in fac_res.data["results"]], [str(hidden_pub.id)])
+
+        # Public repository still excludes the non-public publication for ?q=, ?department=, and ?faculty=
+        self.client.force_authenticate(user=None)
+        for pub_url in (
+            "/api/v1/publications/?q=Merge Candidate",
+            "/api/v1/publications/?department=CE",
+            f"/api/v1/publications/?faculty={self.fac_pend.id}",
+        ):
+            pub_res = self.client.get(pub_url)
+            self.assertEqual(pub_res.status_code, 200)
+            self.assertNotIn(str(hidden_pub.id), [item["id"] for item in pub_res.data["results"]])
+
+        self.client.force_authenticate(user=super_admin)
         detail_res = self.client.get(f"/api/v1/publications/admin/{hidden_pub.id}/")
         self.assertEqual(detail_res.status_code, 200)
         self.assertEqual(detail_res.data["id"], str(hidden_pub.id))
