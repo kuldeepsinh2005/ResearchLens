@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { publicationsApi } from "../../api/client.js";
 import AlertBanner from "../AlertBanner.jsx";
 
@@ -21,8 +21,20 @@ export default function DuplicateMergePanel({ onMerged }) {
   const [targetPub, setTargetPub] = useState(null);
   const [sourceIdInput, setSourceIdInput] = useState("");
   const [targetIdInput, setTargetIdInput] = useState("");
-  const [loadingSlot, setLoadingSlot] = useState("");
+  const [loadingSource, setLoadingSource] = useState(false);
+  const [loadingTarget, setLoadingTarget] = useState(false);
   const [confirmMerge, setConfirmMerge] = useState(false);
+
+  const sourceReqIdRef = useRef(0);
+  const targetReqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const [merging, setMerging] = useState(false);
   const [error, setError] = useState("");
@@ -45,28 +57,31 @@ export default function DuplicateMergePanel({ onMerged }) {
   const loadById = async (pubId, slot) => {
     const trimmed = pubId.trim();
     if (!trimmed) return;
-    setLoadingSlot(slot);
+
+    const isSource = slot === "source";
+    const reqIdRef = isSource ? sourceReqIdRef : targetReqIdRef;
+    const setLoading = isSource ? setLoadingSource : setLoadingTarget;
+    const setPub = isSource ? setSourcePub : setTargetPub;
+    const setIdInput = isSource ? setSourceIdInput : setTargetIdInput;
+
+    const reqId = ++reqIdRef.current;
+    setLoading(true);
     setError("");
     setSuccess("");
     setConfirmMerge(false);
     try {
       const pub = await publicationsApi.getAdminDetail(trimmed);
-      if (slot === "source") {
-        setSourcePub(pub);
-        setSourceIdInput(pub.id);
-      } else {
-        setTargetPub(pub);
-        setTargetIdInput(pub.id);
-      }
+      if (!isMountedRef.current || reqIdRef.current !== reqId) return;
+      setPub(pub);
+      setIdInput(pub.id);
     } catch (err) {
-      if (slot === "source") {
-        setSourcePub(null);
-      } else {
-        setTargetPub(null);
-      }
+      if (!isMountedRef.current || reqIdRef.current !== reqId) return;
+      setPub(null);
       setError(err.message || `Could not load ${slot} publication (${trimmed}).`);
     } finally {
-      setLoadingSlot("");
+      if (isMountedRef.current && reqIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
   };
 
@@ -81,7 +96,8 @@ export default function DuplicateMergePanel({ onMerged }) {
 
   const canSubmitMerge =
     !merging &&
-    !loadingSlot &&
+    !loadingSource &&
+    !loadingTarget &&
     bothLoadedAndMatched &&
     !sameSelection &&
     !hasDoiConflict &&
@@ -185,6 +201,8 @@ export default function DuplicateMergePanel({ onMerged }) {
                 <button
                   type="button"
                   onClick={() => {
+                    sourceReqIdRef.current += 1;
+                    setLoadingSource(false);
                     setSourcePub(pub);
                     setSourceIdInput(pub.id);
                     setConfirmMerge(false);
@@ -197,6 +215,8 @@ export default function DuplicateMergePanel({ onMerged }) {
                 <button
                   type="button"
                   onClick={() => {
+                    targetReqIdRef.current += 1;
+                    setLoadingTarget(false);
                     setTargetPub(pub);
                     setTargetIdInput(pub.id);
                     setConfirmMerge(false);
@@ -222,6 +242,8 @@ export default function DuplicateMergePanel({ onMerged }) {
               type="text"
               value={sourceIdInput}
               onChange={(e) => {
+                sourceReqIdRef.current += 1;
+                setLoadingSource(false);
                 setSourceIdInput(e.target.value);
                 setSourcePub(null);
                 setConfirmMerge(false);
@@ -233,11 +255,11 @@ export default function DuplicateMergePanel({ onMerged }) {
             />
             <button
               type="button"
-              disabled={!sourceIdInput.trim() || loadingSlot === "source"}
+              disabled={!sourceIdInput.trim() || loadingSource}
               onClick={() => loadById(sourceIdInput, "source")}
               className="px-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs font-medium hover:bg-slate-50 disabled:opacity-50"
             >
-              {loadingSlot === "source" ? "Loading..." : "Load"}
+              {loadingSource ? "Loading..." : "Load"}
             </button>
           </div>
           {sourceIdInput.trim() && !sourceMatchesInput && (
@@ -256,6 +278,8 @@ export default function DuplicateMergePanel({ onMerged }) {
               type="text"
               value={targetIdInput}
               onChange={(e) => {
+                targetReqIdRef.current += 1;
+                setLoadingTarget(false);
                 setTargetIdInput(e.target.value);
                 setTargetPub(null);
                 setConfirmMerge(false);
@@ -267,11 +291,11 @@ export default function DuplicateMergePanel({ onMerged }) {
             />
             <button
               type="button"
-              disabled={!targetIdInput.trim() || loadingSlot === "target"}
+              disabled={!targetIdInput.trim() || loadingTarget}
               onClick={() => loadById(targetIdInput, "target")}
               className="px-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs font-medium hover:bg-slate-50 disabled:opacity-50"
             >
-              {loadingSlot === "target" ? "Loading..." : "Load"}
+              {loadingTarget ? "Loading..." : "Load"}
             </button>
           </div>
           {targetIdInput.trim() && !targetMatchesInput && (
