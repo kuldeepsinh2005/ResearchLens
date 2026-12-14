@@ -29,11 +29,12 @@ Core principles:
 - Backend: Python, Django, Django REST Framework.
 - Database: PostgreSQL 16.
 - Authentication: email/password and `djangorestframework-simplejwt`.
-- Containers: Docker Compose (`db`, `backend`, `frontend`).
+- Containers: Docker Compose (`db`, `backend`, `nlp`, `frontend`).
+- NLP assistance (optional): Stateless FastAPI helper (`nlp-service` on internal port `8001`), called by Django with strict response validation and deterministic fallback; no PostgreSQL credentials or canonical database writes.
 - Publication discovery: Google Scholar as primary discovery source, through permitted exports/imports or authorized providers.
 - Metadata enrichment: OpenAlex and Crossref.
 
-Do not add FastAPI, Redis, Celery, `pgvector`, `pg_trgm`, Ollama, embedding services, or additional containers in the initial implementation without explicit user approval. Deployment optimization is not a current priority.
+Django remains the sole canonical backend and owns all models, migrations, authentication, authorization, business rules, and PostgreSQL writes. FastAPI must never have PostgreSQL credentials, direct database access, or canonical business-logic ownership. Do not add a second canonical backend, Redis, Celery, `pgvector`, `pg_trgm`, Ollama, embedding services, or additional unapproved containers without explicit user approval. Deployment optimization is not a current priority.
 
 ## 4. Database boundary
 

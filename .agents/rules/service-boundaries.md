@@ -5,10 +5,11 @@ trigger: always_on
 # ResearchLens — Mandatory Service & Domain Rules (v2.1)
 
 1. **Single Backend and Schema Owner**
-   - Django + Django REST Framework (`core-backend`) is the only backend in the initial architecture.
-   - Django owns all PostgreSQL models, migrations, writes, business rules, and authorization.
+   - Django + Django REST Framework (`core-backend`) is the only canonical backend and schema owner.
+   - Django owns all PostgreSQL models, migrations, writes, business rules, authentication, and authorization.
    - The initial database has exactly five core tables: `departments`, `users`, `faculty_profiles`, `publications`, and `publication_authors`.
-   - Do not introduce FastAPI, Redis, Celery, `pgvector`, `pg_trgm`, embeddings, citation metrics, or extra workflow tables without explicit approval.
+   - FastAPI is permitted only as a stateless, optional NLP helper service (`nlp-service`, internal port `8001`) called by Django with strict response validation and deterministic fallback. FastAPI must never receive PostgreSQL credentials, access or write the canonical database directly, or own authentication, authorization, or canonical business logic.
+   - Do not introduce a second canonical backend, Redis, Celery, `pgvector`, `pg_trgm`, embeddings, citation metrics, or extra workflow tables without explicit approval.
 
 2. **Authentication and RBAC**
    - Use email/password authentication with `djangorestframework-simplejwt`.

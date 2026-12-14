@@ -28,7 +28,7 @@ The system maintains faculty profiles and publication metadata so users can disc
 - Storing PDFs or full research papers.
 - Citation counts, H-index, and citation-metric history.
 - AI semantic search, embeddings, LLM question answering, topic clustering, and advanced research analytics.
-- FastAPI or a separate NLP service.
+- A general-purpose second backend, direct PostgreSQL access from FastAPI, or a separate NLP database.
 - Redis, Celery, background workers.
 - `pgvector`, `pg_trgm`, fuzzy matching, and automatic publication merging.
 - `PublicationChangeRequest`, `AuditLog`, `LEGACY_IMPORTED`, source-record/provenance-history tables, ingestion-job tables, and other extra workflow tables.
@@ -38,14 +38,15 @@ Do not add excluded capabilities without explicit approval.
 ## 3. Technology stack
 
 - **Frontend:** React + JavaScript + Vite + Tailwind CSS.
-- **Backend:** Python + Django + Django REST Framework. This is the only backend in the initial architecture.
+- **Backend:** Python + Django + Django REST Framework. This is the only canonical backend (alongside the optional, stateless FastAPI NLP helper documented below).
 - **Database:** PostgreSQL 16.
 - **Authentication:** email/password + `djangorestframework-simplejwt`.
-- **Containers:** Docker Compose with `db`, `backend`, and `frontend`.
+- **Containers:** Docker Compose with `db`, `backend`, `nlp`, and `frontend`.
+- **NLP assistance (optional):** Stateless FastAPI helper (`nlp-service`, internal port `8001`) with no PostgreSQL credentials, no canonical DB writes, and strict Django validation/fallback.
 - **Publication discovery:** Google Scholar is the primary discovery source, using permitted faculty exports/imports or authorized providers only.
 - **Metadata enrichment:** OpenAlex and Crossref are secondary sources.
 
-Django owns all models, migrations, writes, business rules, and authorization. Do not introduce FastAPI or a second service for the initial build. Deployment optimization is not a current priority.
+Django owns all models, migrations, writes, business rules, and authorization; the FastAPI NLP helper is strictly stateless, optional, and has no PostgreSQL credentials or canonical business-logic ownership. Deployment optimization is not a current priority.
 
 ## 4. Roles and permissions
 
@@ -194,6 +195,6 @@ Core functionality takes priority over advanced analytics or AI. Implement one m
 
 ## 12. Conflict-resolution rule
 
-This v2.1 specification supersedes older proposals that introduced a FastAPI NLP service, asymmetric JWT sharing between services, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pgvector`, `pg_trgm`, extra provenance/ingestion tables, or advanced AI features in the initial build.
+This specification supersedes older proposals that introduced direct read-only PostgreSQL access in FastAPI, asymmetric JWT sharing between services, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pgvector`, `pg_trgm`, extra provenance/ingestion tables, or LLM/RAG features (while permitting the stateless, DB-free FastAPI NLP helper on port `8001` added in Batch 4).
 
 If a future requirement calls for one of these, discuss and approve it before changing the architecture or schema.
