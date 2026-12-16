@@ -277,6 +277,8 @@ export const adminFacultyApi = {
     apiRequest(`/admin/faculty/${id}/reactivate/`, { method: "POST", auth: true }),
   verifyIdentifier: (id, payload) =>
     apiRequest(`/admin/faculty/${id}/verify-identifier/`, { method: "POST", body: payload, auth: true }),
+  discoverIdentifiers: (id, payload = {}) =>
+    apiRequest(`/admin/faculty/${id}/discover-identifiers/`, { method: "POST", body: payload, auth: true }),
   discoverWorks: (id) =>
     apiRequest(`/admin/faculty/${id}/discover-works/`, { method: "POST", auth: true }),
 };

@@ -1251,3 +1251,387 @@ class Fix3OnboardingPasswordRegressionTests(TestCase):
         created_user.refresh_from_db()
         self.assertTrue(created_user.check_password(raw_password))
 
+
+class ResearcherIdentityDiscoveryTests(TestCase):
+    """Tests for Researcher Identity Discovery provider search, matching, and admin endpoint."""
+
+    def setUp(self):
+        self.dept_ce = Department.objects.create(code="CE", name="Computer Engineering")
+        self.dept_it = Department.objects.create(code="IT", name="Information Technology")
+
+        self.super_admin = User.objects.create_user(
+            email="disc.super@ddu.ac.in", password="Password123!", role=UserRole.SUPER_ADMIN
+        )
+        self.dept_admin_ce = User.objects.create_user(
+            email="disc.admin.ce@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.DEPT_ADMIN,
+            department=self.dept_ce,
+        )
+        self.user_ce = User.objects.create_user(
+            email="secret.login.name@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.profile_ce = FacultyProfile.objects.create(
+            user=self.user_ce,
+            department=self.dept_ce,
+            full_name="Dr. Brijesh S. Bhatt",
+            designation="Professor",
+            institutional_email="brij.ce@ddu.ac.in",
+        )
+        self.user_it = User.objects.create_user(
+            email="disc.it@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.profile_it = FacultyProfile.objects.create(
+            user=self.user_it,
+            department=self.dept_it,
+            full_name="Dr. Alice Sharma",
+            designation="Professor",
+        )
+        self.client = APIClient()
+
+    def _mock_httpx_get(self, side_effect):
+        fake_client = MagicMock()
+        fake_client.get.side_effect = side_effect
+        cm = MagicMock()
+        cm.__enter__.return_value = fake_client
+        cm.__exit__.return_value = False
+        return patch("faculty.identifiers.httpx.Client", return_value=cm)
+
+    def test_search_openalex_authors_success_and_error_modes(self):
+        from faculty.identifiers import search_openalex_authors
+
+        def ok_get(url, params=None):
+            self.assertIn("api.openalex.org/authors", url)
+            self.assertEqual(params["search"], "Brijesh S. Bhatt")
+            resp = MagicMock(status_code=200)
+            resp.json.return_value = {
+                "results": [
+                    {
+                        "id": "https://openalex.org/A5023888391",
+                        "display_name": "Brijesh S. Bhatt",
+                        "display_name_alternatives": ["B. S. Bhatt", "Brijeshkumar Bhatt"],
+                        "ids": {"orcid": "https://orcid.org/0000-0002-1825-0097"},
+                        "last_known_institutions": [{"display_name": "Dharmsinh Desai University"}],
+                        "works_count": 42,
+                        "cited_by_count": 120,
+                    },
+                    {
+                        "id": "https://openalex.org/A9999999999",
+                        "display_name": "Brijesh Bhatt",
+                        "display_name_alternatives": [],
+                        "ids": {"orcid": "invalid-orcid"},
+                        "affiliations": [],
+                        "works_count": 3,
+                    },
+                ]
+            }
+            return resp
+
+        with self._mock_httpx_get(ok_get):
+            cands, warn = search_openalex_authors("Dr. Brijesh S. Bhatt")
+        self.assertIsNone(warn)
+        self.assertEqual(len(cands), 2)
+        self.assertEqual(cands[0]["openalex_id"], "A5023888391")
+        self.assertEqual(cands[0]["orcid"], "0000-0002-1825-0097")
+        self.assertEqual(cands[0]["alternative_names"], ["B. S. Bhatt", "Brijeshkumar Bhatt"])
+        self.assertEqual(cands[0]["works_count"], 42)
+        self.assertIsNone(cands[1]["orcid"])
+
+        # Empty results
+        with self._mock_httpx_get(lambda url, params=None: MagicMock(status_code=200, json=lambda: {"results": []})):
+            empty_cands, empty_warn = search_openalex_authors("Nobody Here")
+        self.assertEqual(empty_cands, [])
+        self.assertIsNone(empty_warn)
+
+        # HTTP 429, timeout, and malformed JSON
+        with self._mock_httpx_get(lambda url, params=None: MagicMock(status_code=429)):
+            c429, w429 = search_openalex_authors("Brijesh S. Bhatt")
+        self.assertEqual(c429, [])
+        self.assertIn("429", w429)
+
+        def raise_timeout(url, params=None):
+            raise httpx.TimeoutException("timeout")
+
+        with self._mock_httpx_get(raise_timeout):
+            cto, wto = search_openalex_authors("Brijesh S. Bhatt")
+        self.assertEqual(cto, [])
+        self.assertIn("timed out", wto.lower())
+
+        with self._mock_httpx_get(
+            lambda url, params=None: MagicMock(status_code=200, json=MagicMock(side_effect=ValueError("bad json")))
+        ):
+            cbad, wbad = search_openalex_authors("Brijesh S. Bhatt")
+        self.assertEqual(cbad, [])
+        self.assertIn("malformed json", wbad.lower())
+
+    def test_search_orcid_authors_success_checksum_and_error_modes(self):
+        from faculty.identifiers import search_orcid_authors
+
+        def ok_orcid(url, params=None):
+            self.assertIn("pub.orcid.org/v3.0/expanded-search/", url)
+            self.assertEqual(params["q"], "Brijesh S. Bhatt")
+            resp = MagicMock(status_code=200)
+            resp.json.return_value = {
+                "expanded-result": [
+                    {
+                        "orcid-id": "0000-0002-1825-0097",
+                        "given-names": "Brijesh S.",
+                        "family-names": "Bhatt",
+                        "credit-name": "Brijesh S. Bhatt",
+                        "other-name": ["B. S. Bhatt"],
+                        "institution-name": ["Dharmsinh Desai University"],
+                    },
+                    {
+                        "orcid-id": "0000-0002-1825-0098",  # invalid checksum -> skipped
+                        "given-names": "Bad",
+                        "family-names": "Checksum",
+                    },
+                    {
+                        "orcid-id": "0000-0001-5109-3700",
+                        "given-names": "Brijesh",
+                        "family-names": "Bhatt",
+                        "institution-name": ["Other University"],
+                    },
+                ]
+            }
+            return resp
+
+        with self._mock_httpx_get(ok_orcid):
+            cands, warn = search_orcid_authors("Dr. Brijesh S. Bhatt")
+        self.assertIsNone(warn)
+        self.assertEqual(len(cands), 2)
+        self.assertEqual(cands[0]["orcid"], "0000-0002-1825-0097")
+        self.assertEqual(cands[0]["affiliations"], ["Dharmsinh Desai University"])
+        self.assertIn("B. S. Bhatt", cands[0]["alternative_names"])
+
+        # 429, timeout, malformed JSON
+        with self._mock_httpx_get(lambda url, params=None: MagicMock(status_code=429)):
+            _, w429 = search_orcid_authors("Brijesh S. Bhatt")
+        self.assertIn("429", w429)
+
+        def raise_timeout(url, params=None):
+            raise httpx.TimeoutException("timeout")
+
+        with self._mock_httpx_get(raise_timeout):
+            _, wto = search_orcid_authors("Brijesh S. Bhatt")
+        self.assertIn("timed out", wto.lower())
+
+        with self._mock_httpx_get(
+            lambda url, params=None: MagicMock(status_code=200, json=MagicMock(side_effect=ValueError("bad json")))
+        ):
+            _, wbad = search_orcid_authors("Brijesh S. Bhatt")
+        self.assertIn("malformed json", wbad.lower())
+
+    def test_candidate_matching_rules_corroboration_and_ambiguity(self):
+        from faculty.identifiers import discover_researcher_identifiers
+
+        # Add local publication with DOI for DOI-corroboration test
+        pub = Publication.objects.create(
+            title="Cloud Intrusion Detection",
+            doi="10.1000/ddu.brij.2025",
+            publication_year=2025,
+        )
+        PublicationAuthor.objects.create(
+            publication=pub,
+            faculty=self.profile_ce,
+            author_name="Dr. Brijesh S. Bhatt",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+
+        # Case 1: OpenAlex missing affiliation but corroborated by local DOI; ORCID missing affiliation -> ambiguous;
+        # Candidate matching only login email string must NOT match; surname-only ("Anil Bhatt") must NOT match.
+        def fake_get(url, params=None):
+            resp = MagicMock(status_code=200)
+            if "api.openalex.org/authors" in url:
+                resp.json.return_value = {
+                    "results": [
+                        {
+                            "id": "https://openalex.org/A5023888391",
+                            "display_name": "Brijeshkumar S. Bhatt",
+                            "display_name_alternatives": ["Brijesh S. Bhatt"],
+                            "last_known_institutions": [],
+                            "works_count": 15,
+                        },
+                        {
+                            "id": "https://openalex.org/A8888888888",
+                            "display_name": "Anil Bhatt",
+                            "last_known_institutions": [{"display_name": "Dharmsinh Desai University"}],
+                            "works_count": 8,
+                        },
+                        {
+                            "id": "https://openalex.org/A7777777777",
+                            "display_name": "Secret Login Name",
+                            "last_known_institutions": [{"display_name": "Dharmsinh Desai University"}],
+                            "works_count": 4,
+                        },
+                    ]
+                }
+                return resp
+            if "api.openalex.org/works" in url:
+                resp.json.return_value = {
+                    "results": [
+                        {
+                            "title": "Cloud Intrusion Detection",
+                            "doi": "https://doi.org/10.1000/ddu.brij.2025",
+                            "authorships": [{"author": {"display_name": "Brijesh S. Bhatt"}}],
+                        }
+                    ]
+                }
+                return resp
+            if "pub.orcid.org" in url:
+                resp.json.return_value = {
+                    "expanded-result": [
+                        {
+                            "orcid-id": "0000-0002-1825-0097",
+                            "given-names": "Brijesh S.",
+                            "family-names": "Bhatt",
+                            "credit-name": "Brijesh S. Bhatt",
+                            "institution-name": [],  # missing affiliation still retained as AMBIGUOUS_CANDIDATE
+                        },
+                        {
+                            "orcid-id": "0000-0001-5109-3700",
+                            "given-names": "B. S.",
+                            "family-names": "Bhatt",
+                            "institution-name": ["Other Institute"],
+                        },
+                    ]
+                }
+                return resp
+            return MagicMock(status_code=404)
+
+        with self._mock_httpx_get(fake_get):
+            result = discover_researcher_identifiers(self.profile_ce)
+
+        self.assertTrue(result["requires_admin_confirmation"])
+        oa_cands = result["providers"]["OPENALEX"]["candidates"]
+        # Surname-only and login-email candidate excluded; DOI-corroborated alt-name candidate is STRONG_CANDIDATE
+        self.assertEqual(len(oa_cands), 1)
+        self.assertEqual(oa_cands[0]["identifier"], "A5023888391")
+        self.assertEqual(oa_cands[0]["classification"], "STRONG_CANDIDATE")
+        self.assertTrue(any("DOI" in r for r in oa_cands[0]["reasons"]))
+
+        orcid_cands = result["providers"]["ORCID"]["candidates"]
+        self.assertEqual(len(orcid_cands), 2)
+        self.assertEqual(orcid_cands[0]["classification"], "AMBIGUOUS_CANDIDATE")
+        self.assertEqual(orcid_cands[1]["classification"], "AMBIGUOUS_CANDIDATE")
+
+        # Case 2: Multiple strong candidates in the same provider must stay AMBIGUOUS_CANDIDATE
+        def multi_strong_get(url, params=None):
+            resp = MagicMock(status_code=200)
+            if "api.openalex.org/authors" in url:
+                resp.json.return_value = {
+                    "results": [
+                        {
+                            "id": "https://openalex.org/A1111111",
+                            "display_name": "Brijesh S. Bhatt",
+                            "last_known_institutions": [{"display_name": "Dharmsinh Desai University"}],
+                            "works_count": 20,
+                        },
+                        {
+                            "id": "https://openalex.org/A2222222",
+                            "display_name": "Brijesh S. Bhatt",
+                            "last_known_institutions": [{"display_name": "Dharmsinh Desai University"}],
+                            "works_count": 5,
+                        },
+                    ]
+                }
+                return resp
+            if "pub.orcid.org" in url:
+                return MagicMock(status_code=429)  # ORCID failure does not block OpenAlex
+            return MagicMock(status_code=404)
+
+        with self._mock_httpx_get(multi_strong_get):
+            multi_res = discover_researcher_identifiers(self.profile_ce)
+        self.assertEqual(multi_res["providers"]["ORCID"]["status"], "UNAVAILABLE")
+        self.assertEqual(multi_res["providers"]["OPENALEX"]["status"], "OK")
+        for cand in multi_res["providers"]["OPENALEX"]["candidates"]:
+            self.assertEqual(cand["classification"], "AMBIGUOUS_CANDIDATE")
+
+    def test_discover_identifiers_endpoint_permissions_non_mutation_and_scholar_sync(self):
+        self.profile_ce.orcid = "0000-0001-5109-3700"
+        self.profile_ce.save(update_fields=["orcid", "updated_at"])
+
+        def fake_get(url, params=None):
+            resp = MagicMock(status_code=200)
+            if "api.openalex.org/authors" in url:
+                resp.json.return_value = {
+                    "results": [
+                        {
+                            "id": "https://openalex.org/A5023888391",
+                            "display_name": "Brijesh S. Bhatt",
+                            "last_known_institutions": [{"display_name": "Dharmsinh Desai University"}],
+                            "works_count": 30,
+                        }
+                    ]
+                }
+                return resp
+            if "pub.orcid.org" in url:
+                resp.json.return_value = {"expanded-result": []}
+                return resp
+            return MagicMock(status_code=404)
+
+        # FACULTY -> 403
+        self.client.force_authenticate(user=self.user_ce)
+        self.assertEqual(
+            self.client.post(f"/api/v1/admin/faculty/{self.profile_ce.id}/discover-identifiers/").status_code,
+            403,
+        )
+
+        # DEPT_ADMIN own department -> 200, never mutates or overwrites existing ORCID
+        self.client.force_authenticate(user=self.dept_admin_ce)
+        with self._mock_httpx_get(fake_get):
+            res_own = self.client.post(
+                f"/api/v1/admin/faculty/{self.profile_ce.id}/discover-identifiers/",
+                {},
+                format="json",
+            )
+        self.assertEqual(res_own.status_code, 200)
+        self.assertEqual(res_own.data["providers"]["OPENALEX"]["candidates"][0]["classification"], "STRONG_CANDIDATE")
+        self.profile_ce.refresh_from_db()
+        self.assertEqual(self.profile_ce.orcid, "0000-0001-5109-3700")
+        self.assertIsNone(self.profile_ce.openalex_id)
+
+        # DEPT_ADMIN cross-department -> 404; nonexistent UUID -> 404
+        self.assertEqual(
+            self.client.post(f"/api/v1/admin/faculty/{self.profile_it.id}/discover-identifiers/").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/admin/faculty/00000000-0000-0000-0000-000000000099/discover-identifiers/"
+            ).status_code,
+            404,
+        )
+
+        # SUPER_ADMIN cross-department -> 200
+        self.client.force_authenticate(user=self.super_admin)
+        with self._mock_httpx_get(fake_get):
+            res_super = self.client.post(
+                f"/api/v1/admin/faculty/{self.profile_it.id}/discover-identifiers/",
+                {"providers": ["OPENALEX"]},
+                format="json",
+            )
+        self.assertEqual(res_super.status_code, 200)
+
+        # Scholar profile URL syncs scholar_id safely and rejects conflicts
+        patch_ok = self.client.patch(
+            f"/api/v1/admin/faculty/{self.profile_ce.id}/",
+            {"scholar_profile_url": "https://scholar.google.com/citations?user=AbCdEf123456"},
+            format="json",
+        )
+        self.assertEqual(patch_ok.status_code, 200)
+        self.profile_ce.refresh_from_db()
+        self.assertEqual(self.profile_ce.scholar_id, "AbCdEf123456")
+
+        patch_conflict = self.client.patch(
+            f"/api/v1/admin/faculty/{self.profile_ce.id}/",
+            {
+                "scholar_profile_url": "https://scholar.google.com/citations?user=AbCdEf123456",
+                "scholar_id": "DifferentId99",
+            },
+            format="json",
+        )
+        self.assertEqual(patch_conflict.status_code, 400)
+

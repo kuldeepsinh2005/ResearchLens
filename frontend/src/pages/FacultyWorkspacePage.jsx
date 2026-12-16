@@ -234,7 +234,11 @@ export default function FacultyWorkspacePage() {
                           type="text"
                           maxLength={64}
                           value={orcid}
-                          onChange={(e) => setOrcid(e.target.value)}
+                          onChange={(e) => {
+                            setOrcid(e.target.value);
+                            setVerifyResult(null);
+                            setVerifyErr("");
+                          }}
                           placeholder="0000-0002-1825-0097"
                           className="w-full rounded-lg border border-slate-300 px-3 py-2"
                         />
@@ -257,7 +261,11 @@ export default function FacultyWorkspacePage() {
                           type="text"
                           maxLength={64}
                           value={openalexId}
-                          onChange={(e) => setOpenalexId(e.target.value)}
+                          onChange={(e) => {
+                            setOpenalexId(e.target.value);
+                            setVerifyResult(null);
+                            setVerifyErr("");
+                          }}
                           placeholder="A5023888391 or https://openalex.org/A..."
                           className="w-full rounded-lg border border-slate-300 px-3 py-2"
                         />

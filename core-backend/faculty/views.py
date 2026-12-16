@@ -20,7 +20,7 @@ from publications.services import (
     get_visible_faculty_publications_queryset,
 )
 
-from .identifiers import verify_researcher_identifier
+from .identifiers import discover_researcher_identifiers, verify_researcher_identifier
 from .models import FacultyProfile
 from .serializers import (
     AdminFacultyOnboardSerializer,
@@ -28,6 +28,7 @@ from .serializers import (
     AdminFacultyUpdateSerializer,
     FacultySelfServiceSerializer,
     FacultySelfServiceUpdateSerializer,
+    IdentifierDiscoverSerializer,
     IdentifierVerifySerializer,
     PublicFacultyDetailSerializer,
     PublicFacultySerializer,
@@ -141,6 +142,18 @@ class AdminFacultyViewSet(viewsets.ModelViewSet):
         )
         return Response(result, status=status.HTTP_200_OK)
 
+    @action(detail=True, methods=["post"], url_path="discover-identifiers")
+    def discover_identifiers(self, request, pk=None):
+        """Discover candidate ORCID/OpenAlex identifiers for an authorized faculty profile (read-only)."""
+        profile = self.get_object()
+        serializer = IdentifierDiscoverSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        result = discover_researcher_identifiers(
+            profile,
+            providers=serializer.validated_data["providers"],
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
     @action(detail=True, methods=["post"], url_path="discover-works")
     def discover_works(self, request, pk=None):
         """Initiate or retry read-only publication discovery for an authorized faculty profile."""
@@ -191,6 +204,18 @@ class FacultyIdentifierVerifyView(APIView):
             faculty_profile=profile,
             provider=serializer.validated_data["provider"],
             identifier=serializer.validated_data["identifier"],
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="discover-identifiers")
+    def discover_identifiers(self, request, pk=None):
+        """Discover candidate ORCID/OpenAlex identifiers for an authorized faculty profile (read-only)."""
+        profile = self.get_object()
+        serializer = IdentifierDiscoverSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        result = discover_researcher_identifiers(
+            profile,
+            providers=serializer.validated_data["providers"],
         )
         return Response(result, status=status.HTTP_200_OK)
 

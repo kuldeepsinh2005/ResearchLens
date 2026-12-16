@@ -43,6 +43,10 @@ export default function AdminWorkspacePage() {
   const [verifyingFacProvider, setVerifyingFacProvider] = useState("");
   const [verifyFacResult, setVerifyFacResult] = useState(null);
   const [verifyFacErr, setVerifyFacErr] = useState("");
+  const [discoveringIds, setDiscoveringIds] = useState(false);
+  const [discoverIdsResult, setDiscoverIdsResult] = useState(null);
+  const [discoverIdsErr, setDiscoverIdsErr] = useState("");
+  const [dismissedCandidateKeys, setDismissedCandidateKeys] = useState([]);
   const [discoveringFacultyId, setDiscoveringFacultyId] = useState(null);
   const [facultyDiscoveryState, setFacultyDiscoveryState] = useState({});
 
@@ -198,6 +202,9 @@ export default function AdminWorkspacePage() {
     setEditingFacultyId(fac.id);
     setVerifyFacResult(null);
     setVerifyFacErr("");
+    setDiscoverIdsResult(null);
+    setDiscoverIdsErr("");
+    setDismissedCandidateKeys([]);
     setEditFacultyForm({
       full_name: fac.full_name || "",
       designation: fac.designation || "",
@@ -209,6 +216,37 @@ export default function AdminWorkspacePage() {
       orcid: fac.orcid || "",
       openalex_id: fac.openalex_id || "",
     });
+  };
+
+  const handleDiscoverFacultyIdentifiers = async (facId) => {
+    if (discoveringIds) return;
+    setDiscoveringIds(true);
+    setDiscoverIdsErr("");
+    setDiscoverIdsResult(null);
+    setDismissedCandidateKeys([]);
+    try {
+      const res = await adminFacultyApi.discoverIdentifiers(facId, {});
+      setDiscoverIdsResult(res);
+    } catch (err) {
+      setDiscoverIdsErr(err.message || "Researcher identity discovery request failed.");
+    } finally {
+      setDiscoveringIds(false);
+    }
+  };
+
+  const handleUseDiscoveredCandidate = (cand) => {
+    setVerifyFacResult(null);
+    setVerifyFacErr("");
+    if (cand.provider === "OPENALEX") {
+      setEditFacultyForm((f) => ({ ...f, openalex_id: cand.identifier }));
+    } else if (cand.provider === "ORCID") {
+      setEditFacultyForm((f) => ({ ...f, orcid: cand.identifier }));
+    }
+  };
+
+  const handleDismissDiscoveredCandidate = (provider, identifier) => {
+    const key = `${provider}:${identifier}`;
+    setDismissedCandidateKeys((prev) => (prev.includes(key) ? prev : [...prev, key]));
   };
 
   const handleVerifyFacultyIdentifier = async (facId, provider, identifier) => {
@@ -790,9 +828,11 @@ export default function AdminWorkspacePage() {
                         <input
                           type="text"
                           value={editFacultyForm.orcid}
-                          onChange={(e) =>
-                            setEditFacultyForm((f) => ({ ...f, orcid: e.target.value }))
-                          }
+                          onChange={(e) => {
+                            setEditFacultyForm((f) => ({ ...f, orcid: e.target.value }));
+                            setVerifyFacResult(null);
+                            setVerifyFacErr("");
+                          }}
                           className="w-full rounded border border-slate-300 px-2.5 py-1.5"
                         />
                         <button
@@ -815,9 +855,11 @@ export default function AdminWorkspacePage() {
                         <input
                           type="text"
                           value={editFacultyForm.openalex_id}
-                          onChange={(e) =>
-                            setEditFacultyForm((f) => ({ ...f, openalex_id: e.target.value }))
-                          }
+                          onChange={(e) => {
+                            setEditFacultyForm((f) => ({ ...f, openalex_id: e.target.value }));
+                            setVerifyFacResult(null);
+                            setVerifyFacErr("");
+                          }}
                           className="w-full rounded border border-slate-300 px-2.5 py-1.5"
                         />
                         <button
@@ -881,6 +923,156 @@ export default function AdminWorkspacePage() {
                             )}
                           </>
                         )}
+                      </div>
+                    )}
+                    <div className="md:col-span-3 flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={discoveringIds}
+                        onClick={() => handleDiscoverFacultyIdentifiers(fac.id)}
+                        className="rounded border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
+                      >
+                        {discoveringIds ? "Discovering Identifiers..." : "Discover Identifiers"}
+                      </button>
+                      <span className="text-[11px] text-slate-500">
+                        Discovery is advisory only; click Verify and Save Changes to persist.
+                      </span>
+                    </div>
+                    {discoverIdsErr && (
+                      <div className="md:col-span-3 rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                        {discoverIdsErr}
+                      </div>
+                    )}
+                    {discoverIdsResult && (
+                      <div className="md:col-span-3 rounded-lg border border-slate-200 bg-white p-3 space-y-3 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+                          <span className="font-semibold text-slate-800">
+                            Discovered Identity Candidates for {discoverIdsResult.full_name}
+                          </span>
+                          <span className="text-[11px] text-slate-500">
+                            Admin review &amp; Save Changes required
+                          </span>
+                        </div>
+                        {["OPENALEX", "ORCID"].map((provKey) => {
+                          const provData = discoverIdsResult.providers?.[provKey];
+                          if (!provData) return null;
+                          const visibleCands = (provData.candidates || []).filter(
+                            (cand) =>
+                              !dismissedCandidateKeys.includes(
+                                `${cand.provider}:${cand.identifier}`
+                              )
+                          );
+                          return (
+                            <div key={provKey} className="space-y-2">
+                              <div className="flex items-center justify-between">
+                                <span className="font-semibold text-slate-700">
+                                  {provKey} ({provData.status})
+                                </span>
+                                {provData.warning && (
+                                  <span className="text-rose-700">{provData.warning}</span>
+                                )}
+                              </div>
+                              {provData.status === "EMPTY" && (
+                                <p className="text-slate-500">
+                                  No matching candidates found from {provKey}.
+                                </p>
+                              )}
+                              {provData.status === "OK" && visibleCands.length === 0 && (
+                                <p className="text-slate-500">
+                                  All candidates from {provKey} were dismissed.
+                                </p>
+                              )}
+                              {visibleCands.map((cand) => (
+                                <div
+                                  key={`${cand.provider}:${cand.identifier}`}
+                                  className="rounded border border-slate-200 bg-slate-50 p-2.5 space-y-1.5"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                      <span className="font-semibold text-slate-900">
+                                        {cand.external_name || "Unknown Name"}
+                                      </span>{" "}
+                                      <span className="text-slate-600">
+                                        ({cand.provider}: {cand.identifier})
+                                      </span>
+                                    </div>
+                                    <span
+                                      className={`px-2 py-0.5 rounded text-[11px] font-medium ${
+                                        cand.classification === "STRONG_CANDIDATE"
+                                          ? "bg-emerald-100 text-emerald-800"
+                                          : "bg-amber-100 text-amber-800"
+                                      }`}
+                                    >
+                                      {cand.classification}
+                                    </span>
+                                  </div>
+                                  {cand.affiliations?.length > 0 && (
+                                    <div className="text-slate-700">
+                                      Affiliations: {cand.affiliations.join("; ")}
+                                    </div>
+                                  )}
+                                  {cand.alternative_names?.length > 0 && (
+                                    <div className="text-slate-600">
+                                      Alternative Names: {cand.alternative_names.join(", ")}
+                                    </div>
+                                  )}
+                                  <div className="flex flex-wrap gap-3 text-slate-600">
+                                    {cand.publication_count !== null &&
+                                      cand.publication_count !== undefined && (
+                                        <span>Works: {cand.publication_count}</span>
+                                      )}
+                                    {cand.orcid && cand.provider === "OPENALEX" && (
+                                      <span>Linked ORCID: {cand.orcid}</span>
+                                    )}
+                                    {cand.profile_url && (
+                                      <a
+                                        href={cand.profile_url}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="text-indigo-600 hover:underline"
+                                      >
+                                        Open External Profile
+                                      </a>
+                                    )}
+                                  </div>
+                                  {cand.reasons?.length > 0 && (
+                                    <ul className="list-disc pl-4 text-slate-600">
+                                      {cand.reasons.map((r, rIdx) => (
+                                        <li key={rIdx}>{r}</li>
+                                      ))}
+                                    </ul>
+                                  )}
+                                  {cand.warnings?.length > 0 && (
+                                    <div className="text-amber-700">
+                                      {cand.warnings.join(" ")}
+                                    </div>
+                                  )}
+                                  <div className="flex flex-wrap gap-2 pt-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleUseDiscoveredCandidate(cand)}
+                                      className="rounded bg-indigo-600 px-2.5 py-1 text-white hover:bg-indigo-700"
+                                    >
+                                      Use Candidate
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleDismissDiscoveredCandidate(
+                                          cand.provider,
+                                          cand.identifier
+                                        )
+                                      }
+                                      className="rounded border border-slate-300 bg-white px-2.5 py-1 text-slate-700 hover:bg-slate-100"
+                                    >
+                                      Dismiss Candidate
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                     <div className="md:col-span-3 flex justify-end gap-2">

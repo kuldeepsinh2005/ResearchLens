@@ -17,6 +17,20 @@ from .identifiers import (
 from .models import FacultyProfile
 
 
+def _sync_scholar_url_and_id(attrs: dict) -> None:
+    """Keep scholar_id consistent when scholar_profile_url is provided."""
+    scholar_url = attrs.get("scholar_profile_url")
+    if isinstance(scholar_url, str) and scholar_url.strip():
+        extracted = normalize_scholar_id(scholar_url)
+        provided_id = attrs.get("scholar_id")
+        if provided_id and provided_id != extracted:
+            raise serializers.ValidationError(
+                {"scholar_id": "Scholar ID does not match the provided Scholar Profile URL."}
+            )
+        if not provided_id:
+            attrs["scholar_id"] = extracted
+
+
 class AdminFacultyReadSerializer(serializers.ModelSerializer):
     """Read-only faculty administration representation (never exposes password)."""
 
@@ -120,6 +134,7 @@ class AdminFacultyOnboardSerializer(serializers.Serializer):
         if not department.is_active:
             raise serializers.ValidationError({"department_id": "Target department is inactive."})
 
+        _sync_scholar_url_and_id(attrs)
         attrs["resolved_department"] = department
         return attrs
 
@@ -211,6 +226,10 @@ class AdminFacultyUpdateSerializer(serializers.ModelSerializer):
         if not department.is_active:
             raise serializers.ValidationError("Cannot assign faculty to an inactive department.")
         return department
+
+    def validate(self, attrs):
+        _sync_scholar_url_and_id(attrs)
+        return attrs
 
 
 class PublicDepartmentSerializer(serializers.ModelSerializer):
@@ -327,6 +346,7 @@ class FacultySelfServiceUpdateSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError(
                     {field: "This field cannot be modified via faculty self-service." for field in disallowed}
                 )
+        _sync_scholar_url_and_id(attrs)
         return attrs
 
 
@@ -335,4 +355,19 @@ class IdentifierVerifySerializer(serializers.Serializer):
 
     provider = serializers.ChoiceField(choices=("OPENALEX", "ORCID"))
     identifier = serializers.CharField(required=True, allow_blank=False, max_length=255)
+
+
+class IdentifierDiscoverSerializer(serializers.Serializer):
+    """Validate optional provider list for read-only researcher identity discovery."""
+
+    providers = serializers.ListField(
+        child=serializers.ChoiceField(choices=("OPENALEX", "ORCID")),
+        required=False,
+        default=lambda: ["OPENALEX", "ORCID"],
+    )
+
+    def validate_providers(self, value):
+        if not value:
+            raise serializers.ValidationError("Select at least one discovery provider.")
+        return list(dict.fromkeys(value))
 

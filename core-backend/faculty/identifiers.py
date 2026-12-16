@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from difflib import SequenceMatcher
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 from django.conf import settings
@@ -160,14 +160,41 @@ def _evaluate_match(
     return "UNCERTAIN_MATCH", reasons
 
 
+def _openalex_headers() -> dict[str, str]:
+    mailto = getattr(settings, "OPENALEX_MAILTO", "") or ""
+    ua = f"ResearchLens/1.0 (mailto:{mailto})" if mailto else "ResearchLens/1.0"
+    return {"User-Agent": ua, "Accept": "application/json"}
+
+
+def _extract_openalex_affiliations(payload: dict[str, Any]) -> list[str]:
+    affiliations: list[str] = []
+    for aff in payload.get("affiliations") or []:
+        if isinstance(aff, dict):
+            inst = aff.get("institution")
+            if isinstance(inst, dict) and inst.get("display_name"):
+                affiliations.append(str(inst["display_name"]))
+    for inst in payload.get("last_known_institutions") or []:
+        if isinstance(inst, dict) and inst.get("display_name"):
+            affiliations.append(str(inst["display_name"]))
+    return list(dict.fromkeys(affiliations))
+
+
+def _extract_openalex_orcid(payload: dict[str, Any]) -> str | None:
+    ids_obj = payload.get("ids") if isinstance(payload.get("ids"), dict) else {}
+    raw_orcid = ids_obj.get("orcid") or payload.get("orcid")
+    if isinstance(raw_orcid, str) and raw_orcid.strip():
+        try:
+            return normalize_orcid(raw_orcid)
+        except ValidationError:
+            return None
+    return None
+
+
 def lookup_openalex_author(openalex_id: str) -> tuple[dict[str, Any] | None, str | None]:
     """Fetch public OpenAlex author metadata without modifying the database."""
     mailto = getattr(settings, "OPENALEX_MAILTO", "") or ""
     params = {"mailto": mailto} if mailto else {}
-    headers = {
-        "User-Agent": f"ResearchLens/1.0 (mailto:{mailto})" if mailto else "ResearchLens/1.0",
-        "Accept": "application/json",
-    }
+    headers = _openalex_headers()
     url = f"https://api.openalex.org/authors/{openalex_id}"
 
     try:
@@ -193,29 +220,10 @@ def lookup_openalex_author(openalex_id: str) -> tuple[dict[str, Any] | None, str
     if not isinstance(payload, dict) or not payload.get("id"):
         return None, "OpenAlex returned an unexpected response structure."
 
-    affiliations: list[str] = []
-    for aff in payload.get("affiliations") or []:
-        if isinstance(aff, dict):
-            inst = aff.get("institution")
-            if isinstance(inst, dict) and inst.get("display_name"):
-                affiliations.append(str(inst["display_name"]))
-    for inst in payload.get("last_known_institutions") or []:
-        if isinstance(inst, dict) and inst.get("display_name"):
-            affiliations.append(str(inst["display_name"]))
-
-    ids_obj = payload.get("ids") if isinstance(payload.get("ids"), dict) else {}
-    raw_orcid = ids_obj.get("orcid") or payload.get("orcid")
-    ext_orcid = None
-    if isinstance(raw_orcid, str) and raw_orcid.strip():
-        try:
-            ext_orcid = normalize_orcid(raw_orcid)
-        except ValidationError:
-            ext_orcid = None
-
     return {
         "external_name": payload.get("display_name"),
-        "external_affiliations": list(dict.fromkeys(affiliations)),
-        "external_orcid": ext_orcid,
+        "external_affiliations": _extract_openalex_affiliations(payload),
+        "external_orcid": _extract_openalex_orcid(payload),
         "external_openalex_id": openalex_id,
         "external_url": payload.get("id"),
     }, None
@@ -353,4 +361,592 @@ def verify_researcher_identifier(
             "external_url": external_data.get("external_url"),
             "reasons": reasons,
         },
+    }
+
+
+def _strip_academic_prefixes(name: str | None) -> str:
+    """Strip leading honorifics while preserving capitalization for search queries."""
+    if not isinstance(name, str):
+        return ""
+    text = " ".join(name.split()).strip()
+    prefix_re = re.compile(r"^(?:dr|prof|mr|mrs|ms|miss|shri|smt|er)\.?(?:\s+|$)", re.IGNORECASE)
+    while True:
+        m = prefix_re.match(text)
+        if not m:
+            break
+        text = text[m.end() :].strip()
+    return text
+
+
+def search_openalex_authors(
+    name: str,
+    affiliation_hint: str | None = None,
+    *,
+    limit: int = 10,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Search OpenAlex Authors API by faculty name without modifying the database."""
+    query_name = _strip_academic_prefixes(name)
+    if not query_name:
+        return [], None
+
+    mailto = getattr(settings, "OPENALEX_MAILTO", "") or ""
+    per_page = min(max(1, limit), 10)
+    params: dict[str, Any] = {
+        "search": query_name,
+        "per-page": per_page,
+    }
+    if mailto:
+        params["mailto"] = mailto
+
+    try:
+        with httpx.Client(timeout=PROVIDER_TIMEOUT_SECONDS, headers=_openalex_headers()) as client:
+            resp = client.get("https://api.openalex.org/authors", params=params)
+    except httpx.TimeoutException:
+        return [], "OpenAlex author search timed out."
+    except httpx.HTTPError:
+        return [], "OpenAlex author search failed due to a network error."
+
+    if resp.status_code == 404:
+        return [], None
+    if resp.status_code == 429:
+        return [], "OpenAlex rate limit exceeded (HTTP 429)."
+    if resp.status_code >= 400:
+        return [], f"OpenAlex returned HTTP {resp.status_code}."
+
+    try:
+        payload = resp.json()
+    except ValueError:
+        return [], "OpenAlex returned malformed JSON."
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+        return [], "OpenAlex returned an unexpected response structure."
+
+    candidates: list[dict[str, Any]] = []
+    for item in payload["results"][:per_page]:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            continue
+        try:
+            norm_oa = normalize_openalex_id(raw_id)
+        except ValidationError:
+            continue
+
+        alt_names = [
+            str(n).strip()
+            for n in (item.get("display_name_alternatives") or [])
+            if isinstance(n, str) and n.strip()
+        ]
+        works_count = item.get("works_count")
+        cited_by_count = item.get("cited_by_count")
+        candidates.append(
+            {
+                "openalex_id": norm_oa,
+                "display_name": str(item.get("display_name") or "").strip() or None,
+                "alternative_names": list(dict.fromkeys(alt_names)),
+                "orcid": _extract_openalex_orcid(item),
+                "affiliations": _extract_openalex_affiliations(item),
+                "works_count": works_count if isinstance(works_count, int) and not isinstance(works_count, bool) else None,
+                "cited_by_count": cited_by_count if isinstance(cited_by_count, int) and not isinstance(cited_by_count, bool) else None,
+                "profile_url": f"https://openalex.org/{norm_oa}",
+            }
+        )
+
+    return candidates, None
+
+
+def search_orcid_authors(
+    name: str,
+    affiliation_hint: str | None = None,
+    *,
+    limit: int = 10,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Search ORCID Public expanded-search endpoint by faculty name without credentials."""
+    query_name = _strip_academic_prefixes(name)
+    if not query_name:
+        return [], None
+
+    rows = min(max(1, limit), 10)
+    headers = {
+        "User-Agent": "ResearchLens/1.0",
+        "Accept": "application/json",
+    }
+    params = {"q": query_name, "rows": rows}
+
+    try:
+        with httpx.Client(timeout=PROVIDER_TIMEOUT_SECONDS, headers=headers) as client:
+            resp = client.get("https://pub.orcid.org/v3.0/expanded-search/", params=params)
+    except httpx.TimeoutException:
+        return [], "ORCID author search timed out."
+    except httpx.HTTPError:
+        return [], "ORCID author search failed due to a network error."
+
+    if resp.status_code == 404:
+        return [], None
+    if resp.status_code == 429:
+        return [], "ORCID rate limit exceeded (HTTP 429)."
+    if resp.status_code >= 400:
+        return [], f"ORCID returned HTTP {resp.status_code}."
+
+    try:
+        payload = resp.json()
+    except ValueError:
+        return [], "ORCID returned malformed JSON."
+
+    if not isinstance(payload, dict):
+        return [], "ORCID returned an unexpected response structure."
+
+    expanded = payload.get("expanded-result")
+    if expanded is None:
+        return [], None
+    if not isinstance(expanded, list):
+        return [], "ORCID returned an unexpected response structure."
+
+    candidates: list[dict[str, Any]] = []
+    for item in expanded[:rows]:
+        if not isinstance(item, dict):
+            continue
+        raw_orcid = item.get("orcid-id")
+        if not isinstance(raw_orcid, str) or not raw_orcid.strip():
+            continue
+        try:
+            norm_orcid_val = normalize_orcid(raw_orcid)
+        except ValidationError:
+            continue
+
+        given = str(item.get("given-names") or "").strip() or None
+        family = str(item.get("family-names") or "").strip() or None
+        credit = str(item.get("credit-name") or "").strip() or None
+        display_name = credit or (" ".join(p for p in (given, family) if p) or None)
+
+        raw_other = item.get("other-name") or []
+        alt_names = [
+            str(n).strip()
+            for n in raw_other
+            if isinstance(n, str) and n.strip()
+        ]
+        if given and family:
+            combined = f"{given} {family}"
+            if display_name and combined != display_name and combined not in alt_names:
+                alt_names.append(combined)
+
+        raw_insts = item.get("institution-name") or []
+        affiliations = [
+            str(inst).strip()
+            for inst in raw_insts
+            if isinstance(inst, str) and inst.strip()
+        ]
+
+        candidates.append(
+            {
+                "orcid": norm_orcid_val,
+                "given_names": given,
+                "family_names": family,
+                "credit_name": credit,
+                "display_name": display_name,
+                "alternative_names": list(dict.fromkeys(alt_names)),
+                "affiliations": list(dict.fromkeys(affiliations)),
+                "profile_url": f"https://orcid.org/{norm_orcid_val}",
+            }
+        )
+
+    return candidates, None
+
+
+def _is_initial_name_variant(norm_a: str, norm_b: str) -> bool:
+    """Check initial-compatible name match requiring matching surname and first initial."""
+    a_tokens = norm_a.split()
+    b_tokens = norm_b.split()
+    if len(a_tokens) < 2 or len(b_tokens) < 2:
+        return False
+    if a_tokens[-1] != b_tokens[-1]:
+        return False
+    a_first, b_first = a_tokens[0], b_tokens[0]
+    if a_first == b_first:
+        return True
+    return (len(a_first) == 1 or len(b_first) == 1) and a_first[0] == b_first[0]
+
+
+def _is_surname_only_coincidence(norm_a: str, norm_b: str) -> bool:
+    """Detect when two multi-token names share only a surname with different full first names."""
+    a_tokens = norm_a.split()
+    b_tokens = norm_b.split()
+    if len(a_tokens) < 2 or len(b_tokens) < 2:
+        return False
+    if a_tokens[-1] != b_tokens[-1]:
+        return False
+    a_first, b_first = a_tokens[0], b_tokens[0]
+    if a_first == b_first:
+        return False
+    if (len(a_first) == 1 or len(b_first) == 1) and a_first[0] == b_first[0]:
+        return False
+    return True
+
+
+def _get_local_publication_evidence(faculty_profile) -> dict[str, set[str]]:
+    """Collect local DOIs, normalized titles, and co-author names for a faculty profile."""
+    from publications.author_matching import normalize_person_name
+    from publications.models import ApprovalStatus, PublicationAuthor
+
+    own_norm = normalize_person_name(faculty_profile.full_name)
+    links = list(
+        PublicationAuthor.objects.filter(
+            faculty=faculty_profile,
+            is_removed=False,
+        )
+        .exclude(approval_status=ApprovalStatus.REJECTED)
+        .select_related("publication")
+    )
+    pub_ids = [link.publication_id for link in links]
+    dois: set[str] = set()
+    titles: set[str] = set()
+    for link in links:
+        pub = link.publication
+        if pub.normalized_doi:
+            dois.add(pub.normalized_doi.lower())
+        if pub.normalized_title:
+            titles.add(pub.normalized_title)
+
+    coauthors: set[str] = set()
+    if pub_ids:
+        for raw_coauthor in PublicationAuthor.objects.filter(publication_id__in=pub_ids).values_list(
+            "author_name", flat=True
+        ):
+            norm_co = normalize_person_name(raw_coauthor)
+            if norm_co and norm_co != own_norm:
+                coauthors.add(norm_co)
+
+    return {"dois": dois, "titles": titles, "coauthors": coauthors}
+
+
+def _fetch_openalex_candidate_works_evidence(openalex_id: str) -> dict[str, set[str]]:
+    """Bounded read-only fetch of up to 10 recent OpenAlex works for DOI/title/coauthor corroboration."""
+    from publications.author_matching import normalize_person_name
+    from publications.services import normalize_doi, normalize_title
+
+    mailto = getattr(settings, "OPENALEX_MAILTO", "") or ""
+    params: dict[str, Any] = {
+        "filter": f"author.id:{quote(openalex_id, safe='')}",
+        "per-page": 10,
+    }
+    if mailto:
+        params["mailto"] = mailto
+
+    try:
+        with httpx.Client(timeout=PROVIDER_TIMEOUT_SECONDS, headers=_openalex_headers()) as client:
+            resp = client.get("https://api.openalex.org/works", params=params)
+        if resp.status_code != 200:
+            return {"dois": set(), "titles": set(), "coauthors": set()}
+        payload = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return {"dois": set(), "titles": set(), "coauthors": set()}
+
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        return {"dois": set(), "titles": set(), "coauthors": set()}
+
+    dois: set[str] = set()
+    titles: set[str] = set()
+    coauthors: set[str] = set()
+    for work in results[:10]:
+        if not isinstance(work, dict):
+            continue
+        norm_d = normalize_doi(work.get("doi"))
+        if norm_d:
+            dois.add(norm_d.lower())
+        norm_t = normalize_title(work.get("title") or work.get("display_name"))
+        if norm_t:
+            titles.add(norm_t)
+        for auth in work.get("authorships") or []:
+            if not isinstance(auth, dict):
+                continue
+            author_obj = auth.get("author")
+            if isinstance(author_obj, dict) and author_obj.get("display_name"):
+                norm_c = normalize_person_name(str(author_obj["display_name"]))
+                if norm_c:
+                    coauthors.add(norm_c)
+    return {"dois": dois, "titles": titles, "coauthors": coauthors}
+
+
+def _score_and_classify_candidate(
+    *,
+    faculty_profile,
+    provider: str,
+    identifier: str,
+    external_name: str | None,
+    alternative_names: list[str],
+    affiliations: list[str],
+    profile_url: str | None,
+    publication_count: int | None = None,
+    cited_by_count: int | None = None,
+    candidate_orcid: str | None = None,
+    local_evidence: dict[str, set[str]],
+    candidate_work_evidence: dict[str, set[str]] | None = None,
+) -> dict[str, Any] | None:
+    """Evaluate name, affiliation, ID, and publication signals into STRONG or AMBIGUOUS candidate."""
+    from publications.author_matching import normalize_person_name
+
+    profile_norm = normalize_person_name(faculty_profile.full_name)
+    if not profile_norm:
+        return None
+
+    names_to_compare: list[tuple[str, bool]] = []
+    if external_name:
+        names_to_compare.append((external_name, False))
+    for alt in alternative_names:
+        names_to_compare.append((alt, True))
+
+    best_score = 0.0
+    used_alt = False
+    is_initial_variant = False
+    only_surname_coincidence = False
+
+    for raw_cand_name, is_alt in names_to_compare:
+        cand_norm = normalize_person_name(raw_cand_name)
+        if not cand_norm:
+            continue
+        if _is_surname_only_coincidence(profile_norm, cand_norm):
+            only_surname_coincidence = True
+            continue
+        ratio = SequenceMatcher(None, profile_norm, cand_norm).ratio()
+        initial_match = _is_initial_name_variant(profile_norm, cand_norm)
+        if initial_match:
+            is_initial_variant = True
+        if ratio > best_score:
+            best_score = ratio
+            used_alt = is_alt
+        elif initial_match and best_score < 0.75:
+            used_alt = is_alt
+
+    reasons: list[str] = []
+    warnings: list[str] = []
+
+    if best_score >= 0.85:
+        label = "Alternative name" if used_alt else "Name"
+        reasons.append(f"{label} closely matches ({best_score:.2f}).")
+    elif best_score >= 0.70 or is_initial_variant:
+        label = "Alternative name" if used_alt else "Name"
+        reasons.append(f"{label} is a plausible/variant match ({best_score:.2f}).")
+
+    ddu_aff = _has_ddu_affiliation(affiliations)
+    dept_name_low = (faculty_profile.department.name or "").strip().lower()
+    dept_aff = bool(
+        dept_name_low and any(dept_name_low in aff.lower() for aff in affiliations)
+    )
+    if ddu_aff:
+        reasons.append("Institutional affiliation mentions DDU.")
+    if dept_aff:
+        reasons.append(f"Affiliation mentions department '{faculty_profile.department.name}'.")
+    if not affiliations:
+        warnings.append("Provider returned no institutional affiliation metadata.")
+
+    id_corroborated = False
+    if provider == "OPENALEX":
+        if faculty_profile.openalex_id and identifier.upper() == faculty_profile.openalex_id.upper():
+            id_corroborated = True
+            reasons.append("OpenAlex ID matches existing profile.")
+        if candidate_orcid and faculty_profile.orcid and candidate_orcid.upper() == faculty_profile.orcid.upper():
+            id_corroborated = True
+            reasons.append("Candidate ORCID matches existing profile ORCID.")
+    elif provider == "ORCID":
+        if faculty_profile.orcid and identifier.upper() == faculty_profile.orcid.upper():
+            id_corroborated = True
+            reasons.append("ORCID matches existing profile.")
+
+    doi_overlap = set()
+    title_overlap = set()
+    coauthor_overlap = set()
+    if candidate_work_evidence:
+        doi_overlap = local_evidence["dois"] & candidate_work_evidence["dois"]
+        title_overlap = local_evidence["titles"] & candidate_work_evidence["titles"]
+        coauthor_overlap = local_evidence["coauthors"] & candidate_work_evidence["coauthors"]
+        if doi_overlap:
+            reasons.append(f"Corroborated by {len(doi_overlap)} matching local publication DOI(s).")
+        if title_overlap:
+            reasons.append(f"Corroborated by {len(title_overlap)} matching local publication title(s).")
+        if coauthor_overlap:
+            reasons.append(f"Corroborated by {len(coauthor_overlap)} shared co-author(s).")
+
+    has_corroboration = bool(
+        ddu_aff or id_corroborated or doi_overlap or title_overlap or coauthor_overlap
+    )
+    plausible_name = best_score >= 0.70 or is_initial_variant
+
+    if not plausible_name and not (id_corroborated or doi_overlap):
+        if only_surname_coincidence:
+            return None
+        return None
+
+    if best_score >= 0.85 and has_corroboration:
+        classification = "STRONG_CANDIDATE"
+    else:
+        classification = "AMBIGUOUS_CANDIDATE"
+        if best_score >= 0.85 and not has_corroboration:
+            reasons.append("Name matches, but no DDU affiliation or publication corroboration found.")
+
+    return {
+        "provider": provider,
+        "identifier": identifier,
+        "external_name": external_name,
+        "profile_url": profile_url,
+        "affiliations": affiliations,
+        "alternative_names": alternative_names,
+        "publication_count": publication_count,
+        "cited_by_count": cited_by_count,
+        "orcid": candidate_orcid,
+        "classification": classification,
+        "reasons": reasons,
+        "warnings": warnings,
+        "requires_admin_confirmation": True,
+        "_sort_score": (
+            1 if classification == "STRONG_CANDIDATE" else 0,
+            best_score,
+            publication_count or 0,
+        ),
+    }
+
+
+def discover_researcher_identifiers(
+    faculty_profile,
+    *,
+    providers: tuple[str, ...] | list[str] = ("OPENALEX", "ORCID"),
+) -> dict[str, Any]:
+    """Discover advisory ORCID/OpenAlex candidates for a FacultyProfile (strictly read-only)."""
+    requested_providers = [p.strip().upper() for p in providers if isinstance(p, str) and p.strip()]
+    local_evidence = _get_local_publication_evidence(faculty_profile)
+    has_local_pubs = bool(
+        local_evidence["dois"] or local_evidence["titles"] or local_evidence["coauthors"]
+    )
+    aff_hint = f"{faculty_profile.department.name} Dharmsinh Desai University"
+
+    provider_results: dict[str, Any] = {}
+    all_warnings: list[dict[str, str]] = []
+
+    if "OPENALEX" in requested_providers:
+        oa_raw, oa_warn = search_openalex_authors(faculty_profile.full_name, affiliation_hint=aff_hint)
+        if oa_warn:
+            all_warnings.append({"provider": "OPENALEX", "message": oa_warn})
+            provider_results["OPENALEX"] = {"status": "UNAVAILABLE", "candidates": [], "warning": oa_warn}
+        else:
+            scored_oa: list[dict[str, Any]] = []
+            work_lookups_used = 0
+            for item in oa_raw:
+                # First pass without extra work fetch
+                cand = _score_and_classify_candidate(
+                    faculty_profile=faculty_profile,
+                    provider="OPENALEX",
+                    identifier=item["openalex_id"],
+                    external_name=item.get("display_name"),
+                    alternative_names=item.get("alternative_names", []),
+                    affiliations=item.get("affiliations", []),
+                    profile_url=item.get("profile_url"),
+                    publication_count=item.get("works_count"),
+                    cited_by_count=item.get("cited_by_count"),
+                    candidate_orcid=item.get("orcid"),
+                    local_evidence=local_evidence,
+                    candidate_work_evidence=None,
+                )
+                if cand is None:
+                    continue
+                # Bounded DOI/title check on top plausible candidates if local pubs exist & not yet strong
+                if (
+                    has_local_pubs
+                    and cand["classification"] != "STRONG_CANDIDATE"
+                    and work_lookups_used < 2
+                ):
+                    work_lookups_used += 1
+                    work_ev = _fetch_openalex_candidate_works_evidence(item["openalex_id"])
+                    cand = _score_and_classify_candidate(
+                        faculty_profile=faculty_profile,
+                        provider="OPENALEX",
+                        identifier=item["openalex_id"],
+                        external_name=item.get("display_name"),
+                        alternative_names=item.get("alternative_names", []),
+                        affiliations=item.get("affiliations", []),
+                        profile_url=item.get("profile_url"),
+                        publication_count=item.get("works_count"),
+                        cited_by_count=item.get("cited_by_count"),
+                        candidate_orcid=item.get("orcid"),
+                        local_evidence=local_evidence,
+                        candidate_work_evidence=work_ev,
+                    )
+                if cand is not None:
+                    scored_oa.append(cand)
+
+            # Multiple strong candidates in the same provider remain ambiguous until admin review
+            strong_oa = [c for c in scored_oa if c["classification"] == "STRONG_CANDIDATE"]
+            if len(strong_oa) > 1:
+                for c in strong_oa:
+                    c["classification"] = "AMBIGUOUS_CANDIDATE"
+                    c["reasons"].append(
+                        "Multiple strong OpenAlex candidates found; manual admin disambiguation required."
+                    )
+                    c["_sort_score"] = (0, c["_sort_score"][1], c["_sort_score"][2])
+
+            scored_oa.sort(key=lambda c: c["_sort_score"], reverse=True)
+            for c in scored_oa:
+                c.pop("_sort_score", None)
+            provider_results["OPENALEX"] = {
+                "status": "OK" if scored_oa else "EMPTY",
+                "candidates": scored_oa,
+                "warning": None,
+            }
+
+    if "ORCID" in requested_providers:
+        orcid_raw, orcid_warn = search_orcid_authors(faculty_profile.full_name, affiliation_hint=aff_hint)
+        if orcid_warn:
+            all_warnings.append({"provider": "ORCID", "message": orcid_warn})
+            provider_results["ORCID"] = {"status": "UNAVAILABLE", "candidates": [], "warning": orcid_warn}
+        else:
+            scored_orcid: list[dict[str, Any]] = []
+            for item in orcid_raw:
+                cand = _score_and_classify_candidate(
+                    faculty_profile=faculty_profile,
+                    provider="ORCID",
+                    identifier=item["orcid"],
+                    external_name=item.get("display_name"),
+                    alternative_names=item.get("alternative_names", []),
+                    affiliations=item.get("affiliations", []),
+                    profile_url=item.get("profile_url"),
+                    publication_count=None,
+                    cited_by_count=None,
+                    candidate_orcid=item["orcid"],
+                    local_evidence=local_evidence,
+                    candidate_work_evidence=None,
+                )
+                if cand is not None:
+                    scored_orcid.append(cand)
+
+            strong_orcid = [c for c in scored_orcid if c["classification"] == "STRONG_CANDIDATE"]
+            if len(strong_orcid) > 1:
+                for c in strong_orcid:
+                    c["classification"] = "AMBIGUOUS_CANDIDATE"
+                    c["reasons"].append(
+                        "Multiple strong ORCID candidates found; manual admin disambiguation required."
+                    )
+                    c["_sort_score"] = (0, c["_sort_score"][1], c["_sort_score"][2])
+
+            scored_orcid.sort(key=lambda c: c["_sort_score"], reverse=True)
+            for c in scored_orcid:
+                c.pop("_sort_score", None)
+            provider_results["ORCID"] = {
+                "status": "OK" if scored_orcid else "EMPTY",
+                "candidates": scored_orcid,
+                "warning": None,
+            }
+
+    return {
+        "faculty_profile_id": str(faculty_profile.id),
+        "full_name": faculty_profile.full_name,
+        "department_code": faculty_profile.department.code,
+        "existing_identifiers": {
+            "orcid": faculty_profile.orcid,
+            "openalex_id": faculty_profile.openalex_id,
+            "scholar_id": faculty_profile.scholar_id,
+            "scholar_profile_url": faculty_profile.scholar_profile_url,
+        },
+        "providers": provider_results,
+        "warnings": all_warnings,
+        "requires_admin_confirmation": True,
     }
