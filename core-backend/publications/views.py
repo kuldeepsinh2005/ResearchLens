@@ -30,6 +30,7 @@ from .serializers import (
     EnrichmentSearchSerializer,
     ExtractTopicsSerializer,
     FacultyAssociationSerializer,
+    FacultyDismissedPublicationSerializer,
     FacultyWorksDiscoveryImportSerializer,
     FacultyWorksDiscoverySerializer,
     ManualSubmitCreateSerializer,
@@ -37,6 +38,7 @@ from .serializers import (
     PublicationMergeSerializer,
     PublicationMetadataUpdateSerializer,
     PublicPublicationSerializer,
+    ReaddDismissedPublicationSerializer,
 )
 from .services import (
     _get_constraint_name,
@@ -46,7 +48,9 @@ from .services import (
     filter_public_publications_queryset,
     get_canonical_publications_queryset,
     get_faculty_associations_queryset,
+    get_faculty_dismissed_queryset,
     get_public_publications_queryset,
+    readd_dismissed_publication,
     reject_faculty_association,
     remove_faculty_association,
     restore_faculty_association,
@@ -195,6 +199,56 @@ class PublicationAssociationCorrectPositionView(APIView):
             .filter(pk=updated_link.pk)
             .first()
             or updated_link
+        )
+        return Response(FacultyAssociationSerializer(refreshed).data, status=status.HTTP_200_OK)
+
+
+class FacultyDismissedPublicationsListView(generics.ListAPIView):
+    """Private list of publications rejected or unclaimed by the authenticated faculty member."""
+
+    permission_classes = [IsFaculty]
+    serializer_class = FacultyDismissedPublicationSerializer
+
+    def _get_faculty_profile(self):
+        try:
+            return self.request.user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+    def get_queryset(self):
+        return get_faculty_dismissed_queryset(self._get_faculty_profile())
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        ctx["faculty_profile"] = self._get_faculty_profile()
+        return ctx
+
+
+class PublicationAssociationReaddView(APIView):
+    """Explicitly re-add a previously rejected/unclaimed publication via the manual claim workflow."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request, pk):
+        publication = get_object_or_404(Publication, pk=pk)
+        try:
+            faculty_profile = request.user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+        serializer = ReaddDismissedPublicationSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        association = readd_dismissed_publication(
+            publication,
+            faculty_profile,
+            author_position=serializer.validated_data.get("author_position"),
+            actor_user=request.user,
+        )
+        refreshed = (
+            get_faculty_associations_queryset(faculty_profile)
+            .filter(pk=association.pk)
+            .first()
+            or association
         )
         return Response(FacultyAssociationSerializer(refreshed).data, status=status.HTTP_200_OK)
 

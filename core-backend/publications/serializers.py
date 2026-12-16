@@ -185,6 +185,62 @@ class CorrectAuthorPositionSerializer(serializers.Serializer):
         return value
 
 
+class ReaddDismissedPublicationSerializer(serializers.Serializer):
+    """Optional author_position validation for explicit re-add of a dismissed publication."""
+
+    author_position = serializers.IntegerField(required=False, allow_null=True, min_value=1, default=None)
+
+    def validate_author_position(self, value):
+        if isinstance(self.initial_data, dict) and isinstance(self.initial_data.get("author_position"), bool):
+            raise serializers.ValidationError("author_position must be an integer >= 1.")
+        return value
+
+
+class FacultyDismissedPublicationSerializer(serializers.ModelSerializer):
+    """Private serializer for a faculty member's rejected/unclaimed/legacy-dismissed slots."""
+
+    publication_id = serializers.UUIDField(source="publication.id", read_only=True)
+    title = serializers.CharField(source="publication.title", read_only=True)
+    publication_year = serializers.IntegerField(source="publication.publication_year", read_only=True)
+    venue_name = serializers.CharField(source="publication.venue_name", read_only=True)
+    paper_url = serializers.URLField(source="publication.paper_url", read_only=True)
+    doi = serializers.CharField(source="publication.doi", read_only=True)
+    action = serializers.SerializerMethodField()
+    is_position_occupied = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PublicationAuthor
+        fields = (
+            "publication_id",
+            "title",
+            "publication_year",
+            "venue_name",
+            "paper_url",
+            "doi",
+            "author_position",
+            "author_name",
+            "action",
+            "is_position_occupied",
+        )
+        read_only_fields = fields
+
+    def get_action(self, obj: PublicationAuthor) -> str | None:
+        from .services import get_faculty_suppression_action
+
+        faculty_profile = self.context.get("faculty_profile")
+        if faculty_profile is None:
+            return None
+        return get_faculty_suppression_action(obj, faculty_profile.id)
+
+    def get_is_position_occupied(self, obj: PublicationAuthor) -> bool:
+        faculty_profile = self.context.get("faculty_profile")
+        if obj.faculty_id is None:
+            return False
+        if faculty_profile is not None and obj.faculty_id == faculty_profile.id:
+            return False
+        return True
+
+
 class EnrichmentSearchSerializer(serializers.Serializer):
     """Validate DOI or bibliographic query input for external enrichment search."""
 

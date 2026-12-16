@@ -225,6 +225,14 @@ export const publicationsApi = {
     apiRequest(`/publications/${id}/association/reject/`, { method: "POST", auth: true }),
   unclaimAssociation: (id) =>
     apiRequest(`/publications/${id}/association/unclaim/`, { method: "POST", auth: true }),
+  getMyDismissed: (params = {}) =>
+    apiRequest(`/publications/my-dismissed/${toQueryString(params)}`, { auth: true }),
+  readdDismissedAssociation: (id, payload = {}) =>
+    apiRequest(`/publications/${id}/association/re-add/`, {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }),
   removeAssociation: (id) =>
     apiRequest(`/publications/${id}/association/remove/`, { method: "POST", auth: true }),
   restoreAssociation: (id) =>

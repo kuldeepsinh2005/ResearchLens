@@ -220,42 +220,80 @@ def _normalize_uuid_str(value) -> str | None:
         return None
 
 
-def get_normalized_unclaimed_ids(author_row) -> list[str]:
-    """Safely parse and deduplicate normalized UUID strings from unclaimed_faculty_ids."""
+SUPPRESSION_ACTIONS = {"REJECTED", "UNCLAIMED", "LEGACY_DISMISSED"}
+
+
+def get_normalized_unclaimed_entries(author_row) -> list[dict[str, str]]:
+    """Safely parse and deduplicate structured suppression entries from unclaimed_faculty_ids."""
     raw = getattr(author_row, "unclaimed_faculty_ids", None)
     if not isinstance(raw, list):
         return []
-    result: list[str] = []
+    result: list[dict[str, str]] = []
     seen: set[str] = set()
     for item in raw:
-        norm = _normalize_uuid_str(item)
+        if isinstance(item, dict):
+            norm = _normalize_uuid_str(item.get("faculty_id"))
+            raw_action = item.get("action")
+            action = raw_action if raw_action in SUPPRESSION_ACTIONS else "LEGACY_DISMISSED"
+        elif isinstance(item, str):
+            norm = _normalize_uuid_str(item)
+            action = "LEGACY_DISMISSED"
+        else:
+            continue
         if norm and norm not in seen:
             seen.add(norm)
-            result.append(norm)
+            result.append({"faculty_id": norm, "action": action})
     return result
+
+
+def get_normalized_unclaimed_ids(author_row) -> list[str]:
+    """Return deduplicated normalized UUID strings from unclaimed_faculty_ids."""
+    return [entry["faculty_id"] for entry in get_normalized_unclaimed_entries(author_row)]
+
+
+def get_faculty_suppression_action(author_row, faculty_id) -> str | None:
+    """Return suppression action ('REJECTED' | 'UNCLAIMED' | 'LEGACY_DISMISSED') or None."""
+    norm_fid = _normalize_uuid_str(faculty_id)
+    if not norm_fid:
+        return None
+    for entry in get_normalized_unclaimed_entries(author_row):
+        if entry["faculty_id"] == norm_fid:
+            return entry["action"]
+    return None
 
 
 def is_faculty_suppressed_on_slot(author_row, faculty_id) -> bool:
     """Return True if faculty_id is recorded in this slot's unclaimed_faculty_ids."""
+    return get_faculty_suppression_action(author_row, faculty_id) is not None
+
+
+def add_faculty_suppression(author_row, faculty_id, *, action: str = "UNCLAIMED") -> bool:
+    """Add or update normalized suppression entry for faculty_id on author_row."""
     norm_fid = _normalize_uuid_str(faculty_id)
     if not norm_fid:
         return False
-    return norm_fid in get_normalized_unclaimed_ids(author_row)
-
-
-def add_faculty_suppression(author_row, faculty_id) -> bool:
-    """Add normalized faculty_id to author_row.unclaimed_faculty_ids if absent."""
-    norm_fid = _normalize_uuid_str(faculty_id)
-    if not norm_fid:
-        return False
-    current = get_normalized_unclaimed_ids(author_row)
-    if norm_fid in current:
-        if author_row.unclaimed_faculty_ids != current:
-            author_row.unclaimed_faculty_ids = current
-            return True
-        return False
-    author_row.unclaimed_faculty_ids = [*current, norm_fid]
-    return True
+    clean_action = action if action in SUPPRESSION_ACTIONS else "UNCLAIMED"
+    current = get_normalized_unclaimed_entries(author_row)
+    updated: list[dict[str, str]] = []
+    found = False
+    changed = False
+    for entry in current:
+        if entry["faculty_id"] == norm_fid:
+            found = True
+            if entry["action"] != clean_action:
+                updated.append({"faculty_id": norm_fid, "action": clean_action})
+                changed = True
+            else:
+                updated.append(entry)
+        else:
+            updated.append(entry)
+    if not found:
+        updated.append({"faculty_id": norm_fid, "action": clean_action})
+        changed = True
+    if changed or author_row.unclaimed_faculty_ids != updated:
+        author_row.unclaimed_faculty_ids = updated
+        return True
+    return False
 
 
 def remove_faculty_suppression(author_row, faculty_id) -> bool:
@@ -263,10 +301,11 @@ def remove_faculty_suppression(author_row, faculty_id) -> bool:
     norm_fid = _normalize_uuid_str(faculty_id)
     if not norm_fid:
         return False
-    current = get_normalized_unclaimed_ids(author_row)
-    if norm_fid not in current:
+    current = get_normalized_unclaimed_entries(author_row)
+    remaining = [entry for entry in current if entry["faculty_id"] != norm_fid]
+    if len(remaining) == len(current):
         return False
-    author_row.unclaimed_faculty_ids = [fid for fid in current if fid != norm_fid]
+    author_row.unclaimed_faculty_ids = remaining
     return True
 
 
@@ -304,6 +343,7 @@ def _release_faculty_association_locked(
     faculty_profile,
     actor_user=None,
     require_pending: bool = False,
+    suppression_action: str = "UNCLAIMED",
 ):
     """Lock Publication then PublicationAuthor rows, suppress rediscovery, and release the slot."""
     from .models import ApprovalStatus, Publication, PublicationAuthor
@@ -332,7 +372,7 @@ def _release_faculty_association_locked(
                     {"approval_status": "Only PENDING associations can be rejected."}
                 )
 
-        add_faculty_suppression(link, faculty_profile.id)
+        add_faculty_suppression(link, faculty_profile.id, action=suppression_action)
         link.faculty = None
         link.approval_status = None
         link.is_removed = False
@@ -357,6 +397,7 @@ def reject_faculty_association(publication, faculty_profile, *, actor_user=None)
         faculty_profile=faculty_profile,
         actor_user=actor_user,
         require_pending=True,
+        suppression_action="REJECTED",
     )
     return {
         "detail": "Pending attribution rejected and author position released.",
@@ -378,6 +419,7 @@ def unclaim_faculty_association(publication, faculty_profile, *, actor_user=None
         faculty_profile=faculty_profile,
         actor_user=actor_user,
         require_pending=False,
+        suppression_action="UNCLAIMED",
     )
     return {
         "detail": "Association unclaimed and author position released.",
@@ -725,6 +767,110 @@ def create_manual_publication(*, faculty_profile, user, validated_data: dict):
     return Publication.objects.get(pk=result["publication_id"])
 
 
+def get_faculty_dismissed_queryset(faculty_profile):
+    """Return PublicationAuthor rows where faculty_profile is suppressed (rejected/unclaimed/legacy)."""
+    from .models import PublicationAuthor
+
+    fac_id_str = str(faculty_profile.id)
+    return (
+        PublicationAuthor.objects.filter(
+            Q(unclaimed_faculty_ids__contains=[{"faculty_id": fac_id_str}])
+            | Q(unclaimed_faculty_ids__contains=[fac_id_str])
+        )
+        .select_related("publication")
+        .order_by("-publication__publication_year", "-updated_at", "author_position")
+    )
+
+
+def readd_dismissed_publication(
+    publication,
+    faculty_profile,
+    *,
+    author_position: int | None = None,
+    actor_user=None,
+):
+    """Explicitly re-add a dismissed/unclaimed publication via the manual claim workflow."""
+    from .author_matching import author_names_match_for_slot
+    from .models import Publication, PublicationAuthor
+
+    if author_position is not None and (
+        isinstance(author_position, bool) or not isinstance(author_position, int) or author_position < 1
+    ):
+        raise ValidationError({"author_position": "author_position must be an integer >= 1."})
+
+    with transaction.atomic():
+        locked_pub = Publication.objects.select_for_update().filter(pk=publication.pk).first()
+        if locked_pub is None:
+            raise NotFound("Publication not found.")
+
+        locked_authors = list(
+            PublicationAuthor.objects.select_for_update()
+            .filter(publication=locked_pub)
+            .order_by("id")
+        )
+
+        suppressed_rows = [
+            row for row in locked_authors if is_faculty_suppressed_on_slot(row, faculty_profile.id)
+        ]
+        if author_position is not None:
+            target_row = next((row for row in locked_authors if row.author_position == author_position), None)
+            if target_row is None:
+                raise ValidationError(
+                    {"author_position": f"Author position {author_position} does not exist on this publication."}
+                )
+            if not is_faculty_suppressed_on_slot(target_row, faculty_profile.id):
+                raise NotFound("No rejected or unclaimed record found at this author position.")
+        else:
+            if not suppressed_rows:
+                raise NotFound("No rejected or unclaimed record found for your profile on this publication.")
+            if len(suppressed_rows) > 1:
+                raise ValidationError(
+                    {
+                        "author_position": (
+                            "Multiple dismissed author positions exist on this publication; "
+                            "specify author_position."
+                        )
+                    }
+                )
+            target_row = suppressed_rows[0]
+
+        existing_other = next(
+            (row for row in locked_authors if row.faculty_id == faculty_profile.id and row.id != target_row.id),
+            None,
+        )
+        if existing_other is not None:
+            raise ConflictError(
+                {"detail": "You already have an active association on another position of this publication."}
+            )
+
+        if target_row.faculty_id is not None and target_row.faculty_id != faculty_profile.id:
+            raise ConflictError(
+                {
+                    "author_position": (
+                        f"Author position {target_row.author_position} is already claimed by another faculty member. "
+                        "Administrator resolution is required."
+                    )
+                }
+            )
+
+        if not author_names_match_for_slot(faculty_profile.full_name, target_row.author_name):
+            raise ValidationError(
+                {
+                    "author_position": (
+                        f"Your profile name '{faculty_profile.full_name}' does not match canonical author "
+                        f"'{target_row.author_name}' at position {target_row.author_position}."
+                    )
+                }
+            )
+
+        return reuse_existing_publication_for_faculty(
+            publication_id=locked_pub.id,
+            faculty_profile=faculty_profile,
+            author_position=target_row.author_position,
+            author_name=faculty_profile.full_name,
+        )
+
+
 __all__ = [
     "ConflictError",
     "approve_faculty_association",
@@ -733,10 +879,13 @@ __all__ = [
     "filter_public_publications_queryset",
     "get_canonical_publications_queryset",
     "get_faculty_associations_queryset",
+    "get_faculty_dismissed_queryset",
+    "get_faculty_suppression_action",
     "get_public_publications_queryset",
     "get_visible_faculty_publications_queryset",
     "normalize_doi",
     "normalize_title",
+    "readd_dismissed_publication",
     "reject_faculty_association",
     "remove_faculty_association",
     "restore_faculty_association",

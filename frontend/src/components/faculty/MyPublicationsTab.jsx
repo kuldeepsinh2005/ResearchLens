@@ -45,14 +45,21 @@ export default function MyPublicationsTab() {
   const [editForm, setEditForm] = useState({});
   const [savingEdit, setSavingEdit] = useState(false);
 
+  const isDismissedView = statusFilter === "DISMISSED";
+
   const loadAssociations = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      const params = { page };
-      if (statusFilter) params.status = statusFilter;
-      const res = await facultyApi.getMyPublications(params);
-      setData(res);
+      if (statusFilter === "DISMISSED") {
+        const res = await publicationsApi.getMyDismissed({ page });
+        setData(res);
+      } else {
+        const params = { page };
+        if (statusFilter) params.status = statusFilter;
+        const res = await facultyApi.getMyPublications(params);
+        setData(res);
+      }
     } catch (err) {
       setError(err.message || "Failed to load your publication associations.");
     } finally {
@@ -63,6 +70,25 @@ export default function MyPublicationsTab() {
   useEffect(() => {
     loadAssociations();
   }, [loadAssociations]);
+
+  const handleReaddDismissed = async (item) => {
+    setBusyId(`${item.publication_id}-${item.author_position}`);
+    setError("");
+    setSuccess("");
+    try {
+      await publicationsApi.readdDismissedAssociation(item.publication_id, {
+        author_position: item.author_position,
+      });
+      setSuccess(
+        `Re-added "${item.title}" at position #${item.author_position}. Your association is now active.`
+      );
+      await loadAssociations();
+    } catch (err) {
+      setError(err.message || "Failed to re-add publication.");
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const handleAction = async (pubId, actionFn, label) => {
     setBusyId(pubId);
@@ -143,7 +169,8 @@ export default function MyPublicationsTab() {
             { value: "", label: "All" },
             { value: "PENDING", label: "Pending Co-author Requests" },
             { value: "APPROVED", label: "Approved" },
-            { value: "REJECTED", label: "Rejected" },
+            { value: "REJECTED", label: "Legacy Rejected" },
+            { value: "DISMISSED", label: "Rejected & Unclaimed" },
           ].map((opt) => (
             <button
               key={opt.value || "ALL"}
@@ -151,6 +178,8 @@ export default function MyPublicationsTab() {
               onClick={() => {
                 setStatusFilter(opt.value);
                 setPage(1);
+                setError("");
+                setSuccess("");
               }}
               className={`px-3 py-1.5 rounded-md font-medium border ${
                 statusFilter === opt.value
@@ -172,7 +201,90 @@ export default function MyPublicationsTab() {
         <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
           {statusFilter === "PENDING"
             ? "No pending co-author requests right now."
+            : isDismissedView
+            ? "No rejected or unclaimed publications found."
             : "You have no publication associations yet. Use Manual Submit or Discovery Import to add publications."}
+        </div>
+      ) : isDismissedView ? (
+        <div className="space-y-3">
+          {data.results.map((item) => {
+            const itemKey = `${item.publication_id}-${item.author_position}`;
+            const isBusy = busyId === itemKey;
+            const actionLabel =
+              item.action === "REJECTED"
+                ? "Rejected"
+                : item.action === "UNCLAIMED"
+                ? "Unclaimed"
+                : "Previously dismissed";
+            const actionStyle =
+              item.action === "REJECTED"
+                ? "bg-rose-50 text-rose-700 border-rose-200"
+                : item.action === "UNCLAIMED"
+                ? "bg-amber-50 text-amber-700 border-amber-200"
+                : "bg-slate-100 text-slate-700 border-slate-300";
+
+            return (
+              <div
+                key={itemKey}
+                className="bg-white rounded-xl border border-slate-200 p-5 space-y-2"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className={`px-2 py-0.5 rounded border text-xs font-semibold ${actionStyle}`}>
+                        {actionLabel}
+                      </span>
+                      <span className="text-xs text-slate-500">
+                        Position #{item.author_position} ({item.author_name})
+                      </span>
+                    </div>
+                    <div className="text-base font-semibold text-slate-900">
+                      <Link
+                        to={`/publications/${item.publication_id}`}
+                        className="hover:text-indigo-600"
+                      >
+                        {item.title}
+                      </Link>
+                    </div>
+                    <div className="text-xs text-slate-500">
+                      {item.publication_year}
+                      {item.venue_name ? ` • ${item.venue_name}` : ""}
+                      {item.doi ? ` • DOI: ${item.doi}` : ""}
+                      {item.paper_url && (
+                        <>
+                          {" • "}
+                          <a
+                            href={item.paper_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-indigo-600 hover:underline"
+                          >
+                            External Link
+                          </a>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {item.is_position_occupied ? (
+                      <span className="px-2.5 py-1.5 rounded-md text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200">
+                        Occupied — administrator resolution required
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleReaddDismissed(item)}
+                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
+                      >
+                        {isBusy ? "Re-adding..." : "Re-add"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
         </div>
       ) : (
         <div className="space-y-3">

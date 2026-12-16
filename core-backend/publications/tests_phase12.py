@@ -401,7 +401,10 @@ class Phase12RichDetailAndMetadataPreservationTests(TestCase):
         self.assertIsNone(link_pend.faculty_id)
         self.assertIsNone(link_pend.approval_status)
         self.assertFalse(link_pend.is_removed)
-        self.assertIn(str(self.fac_pend.id), link_pend.unclaimed_faculty_ids)
+        self.assertEqual(
+            link_pend.unclaimed_faculty_ids,
+            [{"faculty_id": str(self.fac_pend.id), "action": "REJECTED"}],
+        )
 
         self.assertEqual(
             self.client.post(f"/api/v1/publications/{pub_rej.id}/association/restore/").status_code,

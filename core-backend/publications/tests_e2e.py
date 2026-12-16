@@ -333,7 +333,10 @@ class Batch4EndToEndLifecycleTests(TestCase):
         self.assertFalse(link_a.is_removed)
         self.assertIsNone(slot_b.faculty_id)
         self.assertIsNone(slot_b.approval_status)
-        self.assertIn(str(fac_b.id), slot_b.unclaimed_faculty_ids)
+        self.assertEqual(
+            slot_b.unclaimed_faculty_ids,
+            [{"faculty_id": str(fac_b.id), "action": "REJECTED"}],
+        )
         self.assertEqual(link_c.approval_status, ApprovalStatus.APPROVED)
         self.assertTrue(link_c.is_removed)
 
