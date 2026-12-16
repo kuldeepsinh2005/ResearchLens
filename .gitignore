@@ -143,3 +143,7 @@ audit_bundle.txt
 *_bundle.txt
 bundle.ps1
 *diff.txt
+
+RESEARCHER_IDENTITY_DISCOVERY_AUDIT.md
+
+scripts/faculty_scraper/output/*

@@ -10,6 +10,8 @@ from urllib.parse import urlparse
 from .normalizers import normalize_department
 
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_AICTE_ID_RE = re.compile(r"^\d{1,4}-\d{6,14}$")
+_QUAL_WITH_DESIG_RE = re.compile(r"^(?:assistant\s+professor|associate\s+professor|professor)\b", re.IGNORECASE)
 _REQUIRED_FIELDS = ("full_name", "designation", "department", "institutional_email")
 
 
@@ -59,10 +61,22 @@ def validate_and_flag_records(
         if email and not _is_valid_email(email):
             errors.append(f"Invalid email format: {email}")
 
-        for url_field in ("official_profile_url", "scholar_profile_url"):
+        for url_field in ("official_profile_url", "scholar_profile_url", "photo_url"):
             url_val = rec.get(url_field)
             if url_val and not _is_valid_http_url(url_val):
                 errors.append(f"Invalid URL in {url_field}: {url_val}")
+
+        aicte_id = rec.get("aicte_id")
+        if aicte_id and not _AICTE_ID_RE.match(str(aicte_id)):
+            errors.append(f"Invalid AICTE ID format: {aicte_id}")
+
+        designation = rec.get("designation")
+        if isinstance(designation, str) and designation.strip().lower() in {"assistant", "associate"}:
+            errors.append(f"Truncated designation: {designation}")
+
+        qualifications = rec.get("qualifications")
+        if isinstance(qualifications, str) and _QUAL_WITH_DESIG_RE.match(qualifications.strip()):
+            errors.append(f"Qualifications contain designation text: {qualifications}")
 
         dept = rec.get("department")
         if expected_dept and dept and normalize_department(dept) != expected_dept:

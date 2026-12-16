@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from scripts.faculty_scraper.exporters import filter_teaching_staff_records
 from scripts.faculty_scraper.extractors import (
     ScraperFetchError,
     extract_faculty_from_html,
@@ -147,9 +148,12 @@ def test_cli_offline_fixture_and_exports(tmp_path: Path):
     assert len(exported) == 3
 
     with csv_file.open(encoding="utf-8") as fh:
-        rows = list(csv.DictReader(fh))
+        reader = csv.DictReader(fh)
+        rows = list(reader)
         assert len(rows) == 3
         assert rows[0]["institutional_email"] == "alice.sharma@ddu.ac.in"
+        for col in ("qualifications", "experience", "aicte_id", "faculty_type", "photo_url"):
+            assert col in reader.fieldnames
 
     report = json.loads(report_file.read_text(encoding="utf-8"))
     assert report["extracted_count"] == 3
@@ -269,3 +273,149 @@ def test_cli_errors_and_http_failure(tmp_path: Path):
         mock_req.get.return_value = mock_resp
         with pytest.raises(ScraperFetchError):
             fetch_html("https://www.ddu.ac.in/ce-faculty", min_delay=0)
+
+
+def test_fot_faculty_member_card_structure_and_optional_fields():
+    fot_html = """
+    <html><body>
+      <div class="faculty-member-card">
+        <div class="faculty-member-photo-wrap">
+          <img class="faculty-member-photo" src="/uploads/faculty-members/sample.jpg" alt="Dr. C. K. Bhensdadia" />
+        </div>
+        <h3 class="faculty-member-name">Dr. C. K. Bhensdadia</h3>
+        <div class="faculty-member-designation">Professor &amp; Head</div>
+        <div class="faculty-member-meta-list">
+          <div class="faculty-member-meta-item faculty-member-meta-item--faculty"><span>Faculty of Technology</span></div>
+          <div class="faculty-member-meta-item faculty-member-meta-item--dept"><span>Computer Engineering</span></div>
+          <div class="faculty-member-meta-item faculty-member-meta-item--edu"><span>PhD, M.Tech (IIT-B)</span></div>
+          <div class="faculty-member-meta-item faculty-member-meta-item--exp"><span>35 Years</span></div>
+          <div class="faculty-member-meta-item faculty-member-meta-item--aicte"><span>AICTE ID: 1-4755019014</span></div>
+        </div>
+        <div class="faculty-member-email-wrap">
+          <a class="faculty-member-email" href="mailto:ckbhensdadia@ddu.ac.in"><span>ckbhensdadia@ddu.ac.in</span></a>
+        </div>
+        <span class="faculty-type-badge">Teaching Staff</span>
+        <div><a href="/faculty-member/dr-c-k-bhensdadia"><span>View Profile</span></a></div>
+      </div>
+      <div class="faculty-member-card">
+        <h3 class="faculty-member-name">Prof. Minimal Card</h3>
+      </div>
+    </body></html>
+    """
+    records = extract_faculty_from_html(
+        fot_html,
+        department="CE",
+        source_url="https://fot.ddu.ac.in/faculty-members?faculty_id=1&department_id=1&fid=1&did=1",
+    )
+    assert len(records) == 2
+
+    first = records[0]
+    assert first["full_name"] == "Dr. C. K. Bhensdadia"
+    assert first["designation"] == "Professor & Head"
+    assert first["department"] == "CE"
+    assert first["qualifications"] == "PhD, M.Tech (IIT-B)"
+    assert first["experience"] == "35 Years"
+    assert first["aicte_id"] == "1-4755019014"
+    assert first["faculty_type"] == "Teaching Staff"
+    assert first["institutional_email"] == "ckbhensdadia@ddu.ac.in"
+    assert first["official_profile_url"] == "https://fot.ddu.ac.in/faculty-member/dr-c-k-bhensdadia"
+    assert first["photo_url"] == "https://fot.ddu.ac.in/uploads/faculty-members/sample.jpg"
+
+    minimal = records[1]
+    assert minimal["full_name"] == "Prof. Minimal Card"
+    assert minimal["department"] == "CE"
+    assert minimal["designation"] is None
+    assert minimal["qualifications"] is None
+    assert minimal["experience"] is None
+    assert minimal["aicte_id"] is None
+    assert minimal["institutional_email"] is None
+
+    assert extract_faculty_from_html("<html><body><p>Unrelated</p></body></html>", department="CE") == []
+
+
+def test_ddu_faculty_debug_snapshot_extraction():
+    snapshot_path = Path(__file__).resolve().parents[2] / "ddu_faculty_debug.html"
+    assert snapshot_path.is_file()
+    html = snapshot_path.read_text(encoding="utf-8")
+    source_url = "https://fot.ddu.ac.in/faculty-members?faculty_id=1&department_id=1&fid=1&did=1"
+
+    records = extract_faculty_from_html(html, department="CE", source_url=source_url)
+    assert len(records) == 26
+
+    first = records[0]
+    assert first["full_name"] == "Dr. C. K. Bhensdadia"
+    assert first["designation"] == "Professor & Head"
+    assert first["department"] == "CE"
+    assert first["qualifications"] == "PhD, M.Tech (IIT-B)"
+    assert first["experience"] == "35 Years"
+    assert first["aicte_id"] == "1-4755019014"
+    assert first["institutional_email"] == "ckbhensdadia@ddu.ac.in"
+    assert first["official_profile_url"] == "https://fot.ddu.ac.in/faculty-member/dr-c-k-bhensdadia"
+    assert first["photo_url"].startswith("https://fot.ddu.ac.in/uploads/faculty-members/")
+
+    second = records[1]
+    assert second["full_name"] == "Dr. Brijesh S. Bhatt"
+    assert second["designation"] == "Professor"
+    assert second["department"] == "CE"
+    assert second["qualifications"] == "PhD(IIT-B)"
+    assert second["experience"] == "24 Years"
+    assert second["aicte_id"] == "1-4755535580"
+    assert second["institutional_email"] == "brij.ce@ddu.ac.in"
+    assert second["official_profile_url"] == "https://fot.ddu.ac.in/faculty-member/dr-brijesh-s-bhatt"
+    assert second["photo_url"].startswith("https://fot.ddu.ac.in/uploads/faculty-members/")
+
+    summary = validate_and_flag_records(records, expected_department="CE")
+    assert len(summary["valid_records"]) == 26
+    assert summary["validation_failures"] == []
+
+    by_name = {rec["full_name"]: rec for rec in records}
+    mrudang = by_name["Dr. Mrudang T. Mehta"]
+    assert mrudang["designation"] == "Associate Professor"
+    assert mrudang["qualifications"] == "PhD,M.Tech(IIT-R)"
+    assert mrudang["aicte_id"] is None
+
+    niyati = by_name["Prof. Niyati J. Buch"]
+    assert niyati["designation"] == "Assistant Professor"
+    assert niyati["qualifications"] == "PhD(Pursuing)"
+    assert niyati["aicte_id"] == "1-4761096046"
+
+
+def test_validation_aicte_truncated_designation_and_photo_url():
+    bad = [
+        {
+            "full_name": "Dr. Bad Meta",
+            "designation": "Assistant",
+            "department": "CE",
+            "institutional_email": "bad.meta@ddu.ac.in",
+            "qualifications": "Professor PhD",
+            "aicte_id": "PhD,M.Tech",
+            "photo_url": "ftp://bad.example/photo.jpg",
+        }
+    ]
+    summary = validate_and_flag_records(bad, expected_department="CE")
+    assert summary["valid_records"] == []
+    errs = " ".join(summary["validation_failures"][0]["errors"])
+    assert "Invalid AICTE ID format" in errs
+    assert "Truncated designation" in errs
+    assert "Qualifications contain designation text" in errs
+    assert "Invalid URL in photo_url" in errs
+
+
+def test_filter_teaching_staff_records_preserves_fields_and_excludes_others():
+    sample = [
+        {"full_name": "Dr. A", "faculty_type": "Teaching Staff", "extra": 1},
+        {"full_name": "Prof. B", "faculty_type": "  Teaching Staff  ", "orcid": None},
+        {"full_name": "Mr. C", "faculty_type": "Non Teaching Staff"},
+        {"full_name": "Ms. D", "faculty_type": None},
+        {"full_name": "Mr. E", "faculty_type": ""},
+        {"full_name": "Dr. F", "faculty_type": "Visiting Faculty"},
+        {"full_name": "Dr. G"},
+    ]
+    included, summary = filter_teaching_staff_records(sample)
+    assert summary == {
+        "total_input_records": 7,
+        "teaching_staff_included": 2,
+        "non_teaching_staff_excluded": 1,
+        "unknown_or_missing_excluded": 4,
+    }
+    assert included == [sample[0], sample[1]]
