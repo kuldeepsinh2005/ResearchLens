@@ -168,7 +168,7 @@ class FacultyAssociationSerializer(serializers.ModelSerializer):
                 "author_position": author.author_position,
                 "author_name": author.author_name,
                 "is_occupied": author.faculty_id is not None,
-                "is_self": author.faculty_id == obj.faculty_id,
+                "is_self": (obj.faculty_id is not None and author.faculty_id == obj.faculty_id),
             }
             for author in authors
         ]

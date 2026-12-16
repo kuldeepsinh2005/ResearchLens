@@ -24,7 +24,7 @@ function StatusBadge({ status, isRemoved }) {
       </span>
       {isRemoved && (
         <span className="px-2 py-0.5 rounded border text-xs font-semibold bg-slate-100 text-slate-600 border-slate-300">
-          REMOVED
+          HIDDEN
         </span>
       )}
     </div>
@@ -41,6 +41,7 @@ export default function MyPublicationsTab() {
   const [busyId, setBusyId] = useState(null);
   const [editingPubId, setEditingPubId] = useState(null);
   const [correctingPubId, setCorrectingPubId] = useState(null);
+  const [confirmUnclaimPubId, setConfirmUnclaimPubId] = useState(null);
   const [editForm, setEditForm] = useState({});
   const [savingEdit, setSavingEdit] = useState(false);
 
@@ -253,29 +254,43 @@ export default function MyPublicationsTab() {
                       <button
                         type="button"
                         disabled={isBusy}
+                        title="This publication will no longer appear on your public profile. Your author position remains assigned to you."
                         onClick={() =>
-                          handleAction(pub.id, publicationsApi.removeAssociation, "removed")
+                          handleAction(pub.id, publicationsApi.removeAssociation, "hidden from your profile")
                         }
                         className="px-3 py-1.5 rounded-md text-xs font-medium border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                       >
-                        Remove from Profile
+                        Hide from Profile
                       </button>
                     ) : (
                       <button
                         type="button"
                         disabled={isBusy}
                         onClick={() =>
-                          handleAction(pub.id, publicationsApi.restoreAssociation, "restored")
+                          handleAction(pub.id, publicationsApi.restoreAssociation, "restored to your profile")
                         }
                         className="px-3 py-1.5 rounded-md text-xs font-medium border border-indigo-300 text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
                       >
-                        Restore
+                        Restore to Profile
                       </button>
                     )}
                     <button
                       type="button"
+                      disabled={isBusy}
                       onClick={() => {
                         setEditingPubId(null);
+                        setCorrectingPubId(null);
+                        setConfirmUnclaimPubId(confirmUnclaimPubId === pub.id ? null : pub.id);
+                      }}
+                      className="px-3 py-1.5 rounded-md text-xs font-medium border border-rose-300 text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                    >
+                      Unclaim — This is not my paper
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingPubId(null);
+                        setConfirmUnclaimPubId(null);
                         setCorrectingPubId(correctingPubId === pub.id ? null : pub.id);
                       }}
                       className="px-3 py-1.5 rounded-md text-xs font-medium border border-slate-300 text-slate-700 hover:bg-slate-50"
@@ -286,6 +301,7 @@ export default function MyPublicationsTab() {
                       type="button"
                       onClick={() => {
                         setCorrectingPubId(null);
+                        setConfirmUnclaimPubId(null);
                         if (isEditing) setEditingPubId(null);
                         else openEditor(pub);
                       }}
@@ -295,6 +311,45 @@ export default function MyPublicationsTab() {
                     </button>
                   </div>
                 </div>
+
+                {!assoc.is_removed ? (
+                  <p className="text-xs text-slate-500">
+                    Hide keeps your author position assigned to you while removing it from your public profile.
+                  </p>
+                ) : (
+                  <p className="text-xs text-slate-500">
+                    This publication will no longer appear on your public profile. Your author position remains assigned to you.
+                  </p>
+                )}
+
+                {confirmUnclaimPubId === pub.id && (
+                  <div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs space-y-2">
+                    <p className="text-rose-900">
+                      This removes your association and releases this author position for the correct faculty member. You will not be automatically suggested for this position again.
+                    </p>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => setConfirmUnclaimPubId(null)}
+                        className="px-3 py-1.5 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={async () => {
+                          setConfirmUnclaimPubId(null);
+                          await handleAction(pub.id, publicationsApi.unclaimAssociation, "unclaimed");
+                        }}
+                        className="px-3 py-1.5 rounded bg-rose-600 text-white font-medium hover:bg-rose-700 disabled:opacity-50"
+                      >
+                        Confirm Unclaim
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {correctingPubId === pub.id && (
                   <CorrectAuthorPositionPanel

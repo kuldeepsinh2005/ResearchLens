@@ -327,11 +327,13 @@ class Batch4EndToEndLifecycleTests(TestCase):
         self.assertEqual(pub.abstract, "Original curated abstract.")
 
         link_a = PublicationAuthor.objects.get(publication=pub, faculty=fac_a)
-        link_b = PublicationAuthor.objects.get(publication=pub, faculty=fac_b)
+        slot_b = PublicationAuthor.objects.get(publication=pub, author_position=2)
         link_c = PublicationAuthor.objects.get(publication=pub, faculty=fac_c)
         self.assertEqual(link_a.approval_status, ApprovalStatus.APPROVED)
         self.assertFalse(link_a.is_removed)
-        self.assertEqual(link_b.approval_status, ApprovalStatus.REJECTED)
+        self.assertIsNone(slot_b.faculty_id)
+        self.assertIsNone(slot_b.approval_status)
+        self.assertIn(str(fac_b.id), slot_b.unclaimed_faculty_ids)
         self.assertEqual(link_c.approval_status, ApprovalStatus.APPROVED)
         self.assertTrue(link_c.is_removed)
 

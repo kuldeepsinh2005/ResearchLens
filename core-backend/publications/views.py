@@ -51,6 +51,7 @@ from .services import (
     remove_faculty_association,
     restore_faculty_association,
     reuse_existing_publication_for_faculty,
+    unclaim_faculty_association,
 )
 
 
@@ -143,8 +144,10 @@ class _BaseFacultyAssociationActionView(APIView):
         except FacultyProfile.DoesNotExist as exc:
             raise NotFound("Faculty profile not found for this user.") from exc
 
-        updated_link = self.__class__.action_fn(publication, faculty_profile)
-        return Response(FacultyAssociationSerializer(updated_link).data)
+        result = self.__class__.action_fn(publication, faculty_profile, actor_user=request.user)
+        if isinstance(result, dict):
+            return Response(result, status=status.HTTP_200_OK)
+        return Response(FacultyAssociationSerializer(result).data)
 
 
 class PublicationAssociationApproveView(_BaseFacultyAssociationActionView):
@@ -153,6 +156,10 @@ class PublicationAssociationApproveView(_BaseFacultyAssociationActionView):
 
 class PublicationAssociationRejectView(_BaseFacultyAssociationActionView):
     action_fn = staticmethod(reject_faculty_association)
+
+
+class PublicationAssociationUnclaimView(_BaseFacultyAssociationActionView):
+    action_fn = staticmethod(unclaim_faculty_association)
 
 
 class PublicationAssociationRemoveView(_BaseFacultyAssociationActionView):
@@ -181,6 +188,7 @@ class PublicationAssociationCorrectPositionView(APIView):
             publication,
             faculty_profile,
             serializer.validated_data["author_position"],
+            actor_user=request.user,
         )
         refreshed = (
             get_faculty_associations_queryset(faculty_profile)

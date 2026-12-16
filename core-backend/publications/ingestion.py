@@ -13,7 +13,12 @@ from faculty.models import FacultyProfile
 from .author_matching import author_names_match_for_slot, get_active_faculty_profiles, match_authors_to_faculty
 from .deduplication import classify_publication_candidate
 from .models import ApprovalStatus, MetadataSource, Publication, PublicationAuthor
-from .services import _get_constraint_name, normalize_doi
+from .services import (
+    _get_constraint_name,
+    is_faculty_suppressed_on_slot,
+    normalize_doi,
+    remove_faculty_suppression,
+)
 
 
 def _validate_and_normalize_authors(
@@ -180,6 +185,8 @@ def _link_or_preserve_faculty_on_reused_pub(
     author_position: int | None,
     new_approval_status: str,
     expected_author_name: str | None = None,
+    actor_user=None,
+    allow_explicit_reclaim: bool = False,
 ) -> tuple[PublicationAuthor | None, bool]:
     """Preserve an existing (publication, faculty) row or link an unlinked slot without resetting state."""
     existing = (
@@ -229,10 +236,25 @@ def _link_or_preserve_faculty_on_reused_pub(
                 }
             )
 
+    if is_faculty_suppressed_on_slot(pos_row, faculty_profile.id):
+        if not allow_explicit_reclaim:
+            return None, False
+        remove_faculty_suppression(pos_row, faculty_profile.id)
+
     pos_row.faculty = faculty_profile
     pos_row.approval_status = new_approval_status
     pos_row.is_removed = False
-    pos_row.save(update_fields=["faculty", "approval_status", "is_removed", "updated_at"])
+    pos_row.updated_by = actor_user if actor_user is not None else getattr(faculty_profile, "user", None)
+    pos_row.save(
+        update_fields=[
+            "faculty",
+            "approval_status",
+            "is_removed",
+            "unclaimed_faculty_ids",
+            "updated_by",
+            "updated_at",
+        ]
+    )
     return pos_row, True
 
 
@@ -243,6 +265,7 @@ def _reconcile_coauthors_on_reused_pub(
     actor_faculty: FacultyProfile,
     verified_orcids: set[str] | None,
     verified_openalex_ids: set[str] | None,
+    actor_user=None,
 ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
     """Link confidently matched co-authors onto matching unlinked slots without altering existing states."""
     active_profiles = get_active_faculty_profiles()
@@ -295,6 +318,9 @@ def _reconcile_coauthors_on_reused_pub(
         if not author_names_match_for_slot(pos_row.author_name, entry["author_name"]):
             continue
 
+        if is_faculty_suppressed_on_slot(pos_row, target_fid):
+            continue
+
         fac_obj = profile_by_id.get(target_fid)
         if fac_obj is None:
             fac_obj = FacultyProfile.objects.filter(pk=target_fid).first()
@@ -304,7 +330,8 @@ def _reconcile_coauthors_on_reused_pub(
         pos_row.faculty = fac_obj
         pos_row.approval_status = ApprovalStatus.PENDING
         pos_row.is_removed = False
-        pos_row.save(update_fields=["faculty", "approval_status", "is_removed", "updated_at"])
+        pos_row.updated_by = actor_user
+        pos_row.save(update_fields=["faculty", "approval_status", "is_removed", "updated_by", "updated_at"])
         used_faculty_ids.add(target_fid)
         created_ids.append(str(pos_row.id))
 
@@ -522,6 +549,8 @@ def ingest_publication_candidate(
                     author_position=actor_author_position,
                     new_approval_status=actor_approval_status,
                     expected_author_name=expected_actor_name,
+                    actor_user=actor_user,
+                    allow_explicit_reclaim=False,
                 )
                 co_created, co_preserved, ambiguous_authors = _reconcile_coauthors_on_reused_pub(
                     publication=pub,
@@ -529,6 +558,7 @@ def ingest_publication_candidate(
                     actor_faculty=actor_faculty,
                     verified_orcids=verified_orcids,
                     verified_openalex_ids=verified_openalex_ids,
+                    actor_user=actor_user,
                 )
         except IntegrityError as exc:
             constraint = _get_constraint_name(exc)
@@ -597,6 +627,7 @@ def ingest_publication_candidate(
                     author_position=row["author_position"],
                     approval_status=row["approval_status"],
                     is_removed=False,
+                    updated_by=actor_user if row["faculty"] is not None else None,
                 )
                 if row["faculty"] is not None:
                     created_assocs.append(str(pa.id))

@@ -223,6 +223,8 @@ export const publicationsApi = {
     apiRequest(`/publications/${id}/association/approve/`, { method: "POST", auth: true }),
   rejectAssociation: (id) =>
     apiRequest(`/publications/${id}/association/reject/`, { method: "POST", auth: true }),
+  unclaimAssociation: (id) =>
+    apiRequest(`/publications/${id}/association/unclaim/`, { method: "POST", auth: true }),
   removeAssociation: (id) =>
     apiRequest(`/publications/${id}/association/remove/`, { method: "POST", auth: true }),
   restoreAssociation: (id) =>

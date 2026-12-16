@@ -233,14 +233,15 @@ class Phase12RichDetailAndMetadataPreservationTests(TestCase):
         )
         self.assertEqual(pub_data["associated_faculty"], [])
 
-        self.assertEqual(
-            self.client.post(f"/api/v1/publications/{pub_pend.id}/association/reject/").status_code,
-            200,
+        reject_res = self.client.post(f"/api/v1/publications/{pub_pend.id}/association/reject/")
+        self.assertEqual(reject_res.status_code, 200)
+        self.assertEqual(reject_res.data["action"], "REJECTED_AND_RELEASED")
+        self.assertIsNone(reject_res.data["faculty_id"])
+
+        # Re-link as APPROVED to test remove/restore detail lifecycle
+        PublicationAuthor.objects.filter(publication=pub_pend, author_position=1).update(
+            faculty=self.fac_pend, approval_status=ApprovalStatus.APPROVED, is_removed=False
         )
-        # Rejected association can be approved again
-        reapprove_res = self.client.post(f"/api/v1/publications/{pub_pend.id}/association/approve/")
-        self.assertEqual(reapprove_res.status_code, 200)
-        self.assertEqual(reapprove_res.data["approval_status"], ApprovalStatus.APPROVED)
 
         # Remove last approved association -> public detail is 404, own detail still accessible & restorable
         self.assertEqual(
@@ -397,8 +398,10 @@ class Phase12RichDetailAndMetadataPreservationTests(TestCase):
             200,
         )
         link_pend.refresh_from_db()
-        self.assertEqual(link_pend.approval_status, ApprovalStatus.REJECTED)
+        self.assertIsNone(link_pend.faculty_id)
+        self.assertIsNone(link_pend.approval_status)
         self.assertFalse(link_pend.is_removed)
+        self.assertIn(str(self.fac_pend.id), link_pend.unclaimed_faculty_ids)
 
         self.assertEqual(
             self.client.post(f"/api/v1/publications/{pub_rej.id}/association/restore/").status_code,

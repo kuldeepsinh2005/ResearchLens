@@ -211,6 +211,65 @@ def get_faculty_associations_queryset(faculty_profile, *, status: str | None = N
     )
 
 
+def _normalize_uuid_str(value) -> str | None:
+    if value is None:
+        return None
+    try:
+        return str(uuid.UUID(str(value).strip()))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def get_normalized_unclaimed_ids(author_row) -> list[str]:
+    """Safely parse and deduplicate normalized UUID strings from unclaimed_faculty_ids."""
+    raw = getattr(author_row, "unclaimed_faculty_ids", None)
+    if not isinstance(raw, list):
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        norm = _normalize_uuid_str(item)
+        if norm and norm not in seen:
+            seen.add(norm)
+            result.append(norm)
+    return result
+
+
+def is_faculty_suppressed_on_slot(author_row, faculty_id) -> bool:
+    """Return True if faculty_id is recorded in this slot's unclaimed_faculty_ids."""
+    norm_fid = _normalize_uuid_str(faculty_id)
+    if not norm_fid:
+        return False
+    return norm_fid in get_normalized_unclaimed_ids(author_row)
+
+
+def add_faculty_suppression(author_row, faculty_id) -> bool:
+    """Add normalized faculty_id to author_row.unclaimed_faculty_ids if absent."""
+    norm_fid = _normalize_uuid_str(faculty_id)
+    if not norm_fid:
+        return False
+    current = get_normalized_unclaimed_ids(author_row)
+    if norm_fid in current:
+        if author_row.unclaimed_faculty_ids != current:
+            author_row.unclaimed_faculty_ids = current
+            return True
+        return False
+    author_row.unclaimed_faculty_ids = [*current, norm_fid]
+    return True
+
+
+def remove_faculty_suppression(author_row, faculty_id) -> bool:
+    """Remove normalized faculty_id from author_row.unclaimed_faculty_ids if present."""
+    norm_fid = _normalize_uuid_str(faculty_id)
+    if not norm_fid:
+        return False
+    current = get_normalized_unclaimed_ids(author_row)
+    if norm_fid not in current:
+        return False
+    author_row.unclaimed_faculty_ids = [fid for fid in current if fid != norm_fid]
+    return True
+
+
 def _get_locked_association(publication, faculty_profile):
     from .models import PublicationAuthor
 
@@ -224,7 +283,7 @@ def _get_locked_association(publication, faculty_profile):
 
 
 @transaction.atomic
-def approve_faculty_association(publication, faculty_profile):
+def approve_faculty_association(publication, faculty_profile, *, actor_user=None):
     """Transition caller's association from PENDING or REJECTED to APPROVED."""
     from .models import ApprovalStatus
 
@@ -234,46 +293,132 @@ def approve_faculty_association(publication, faculty_profile):
     if link.approval_status not in {ApprovalStatus.PENDING, ApprovalStatus.REJECTED}:
         raise ValidationError({"approval_status": "Only PENDING or REJECTED associations can be approved."})
     link.approval_status = ApprovalStatus.APPROVED
-    link.save(update_fields=["approval_status", "updated_at"])
+    link.updated_by = actor_user if actor_user is not None else getattr(faculty_profile, "user", None)
+    link.save(update_fields=["approval_status", "updated_by", "updated_at"])
     return link
 
 
+def _release_faculty_association_locked(
+    *,
+    publication,
+    faculty_profile,
+    actor_user=None,
+    require_pending: bool = False,
+):
+    """Lock Publication then PublicationAuthor rows, suppress rediscovery, and release the slot."""
+    from .models import ApprovalStatus, Publication, PublicationAuthor
+
+    with transaction.atomic():
+        locked_pub = Publication.objects.select_for_update().filter(pk=publication.pk).first()
+        if locked_pub is None:
+            raise NotFound("Publication not found.")
+
+        locked_authors = list(
+            PublicationAuthor.objects.select_for_update()
+            .filter(publication=locked_pub)
+            .order_by("id")
+        )
+        link = next((row for row in locked_authors if row.faculty_id == faculty_profile.id), None)
+        if link is None:
+            raise NotFound("No association found between your faculty profile and this publication.")
+
+        if require_pending:
+            if link.is_removed:
+                raise ValidationError(
+                    {"is_removed": "Removed associations must be restored before rejection."}
+                )
+            if link.approval_status != ApprovalStatus.PENDING:
+                raise ValidationError(
+                    {"approval_status": "Only PENDING associations can be rejected."}
+                )
+
+        add_faculty_suppression(link, faculty_profile.id)
+        link.faculty = None
+        link.approval_status = None
+        link.is_removed = False
+        link.updated_by = actor_user if actor_user is not None else getattr(faculty_profile, "user", None)
+        link.save(
+            update_fields=[
+                "faculty",
+                "approval_status",
+                "is_removed",
+                "unclaimed_faculty_ids",
+                "updated_by",
+                "updated_at",
+            ]
+        )
+        return link
+
+
+def reject_faculty_association(publication, faculty_profile, *, actor_user=None):
+    """Reject a PENDING attribution, release the author slot, and suppress rediscovery for caller."""
+    link = _release_faculty_association_locked(
+        publication=publication,
+        faculty_profile=faculty_profile,
+        actor_user=actor_user,
+        require_pending=True,
+    )
+    return {
+        "detail": "Pending attribution rejected and author position released.",
+        "action": "REJECTED_AND_RELEASED",
+        "publication_id": str(publication.pk),
+        "association_id": str(link.id),
+        "author_position": link.author_position,
+        "author_name": link.author_name,
+        "faculty_id": None,
+        "approval_status": None,
+        "is_removed": False,
+    }
+
+
+def unclaim_faculty_association(publication, faculty_profile, *, actor_user=None):
+    """Explicitly unclaim an owned association, release the slot, and suppress rediscovery."""
+    link = _release_faculty_association_locked(
+        publication=publication,
+        faculty_profile=faculty_profile,
+        actor_user=actor_user,
+        require_pending=False,
+    )
+    return {
+        "detail": "Association unclaimed and author position released.",
+        "action": "UNCLAIMED",
+        "publication_id": str(publication.pk),
+        "association_id": str(link.id),
+        "author_position": link.author_position,
+        "author_name": link.author_name,
+        "faculty_id": None,
+        "approval_status": None,
+        "is_removed": False,
+    }
+
+
 @transaction.atomic
-def reject_faculty_association(publication, faculty_profile):
-    """Transition caller's association from PENDING to REJECTED."""
-    from .models import ApprovalStatus
-
+def remove_faculty_association(publication, faculty_profile, *, actor_user=None):
+    """Hide a genuine publication from only the caller's profile (is_removed=True), retaining ownership."""
     link = _get_locked_association(publication, faculty_profile)
-    if link.is_removed:
-        raise ValidationError({"is_removed": "Removed associations must be restored before rejection."})
-    if link.approval_status != ApprovalStatus.PENDING:
-        raise ValidationError({"approval_status": "Only PENDING associations can be rejected."})
-    link.approval_status = ApprovalStatus.REJECTED
-    link.save(update_fields=["approval_status", "updated_at"])
-    return link
-
-
-@transaction.atomic
-def remove_faculty_association(publication, faculty_profile):
-    """Soft-remove a publication from only the caller's profile (is_removed=True)."""
-    link = _get_locked_association(publication, faculty_profile)
+    updated_fields = ["updated_by", "updated_at"]
+    link.updated_by = actor_user if actor_user is not None else getattr(faculty_profile, "user", None)
     if not link.is_removed:
         link.is_removed = True
-        link.save(update_fields=["is_removed", "updated_at"])
+        updated_fields.append("is_removed")
+    link.save(update_fields=updated_fields)
     return link
 
 
 @transaction.atomic
-def restore_faculty_association(publication, faculty_profile):
-    """Restore a previously removed publication on only the caller's profile (is_removed=False)."""
+def restore_faculty_association(publication, faculty_profile, *, actor_user=None):
+    """Restore a previously hidden publication on only the caller's profile (is_removed=False)."""
     link = _get_locked_association(publication, faculty_profile)
+    updated_fields = ["updated_by", "updated_at"]
+    link.updated_by = actor_user if actor_user is not None else getattr(faculty_profile, "user", None)
     if link.is_removed:
         link.is_removed = False
-        link.save(update_fields=["is_removed", "updated_at"])
+        updated_fields.append("is_removed")
+    link.save(update_fields=updated_fields)
     return link
 
 
-def correct_faculty_author_position(publication, faculty_profile, target_position: int):
+def correct_faculty_author_position(publication, faculty_profile, target_position: int, *, actor_user=None):
     """Move a faculty member's association to an unclaimed matching canonical author slot."""
     from .author_matching import author_names_match_for_slot
     from .models import Publication, PublicationAuthor
@@ -338,17 +483,23 @@ def correct_faculty_author_position(publication, faculty_profile, target_positio
 
             saved_status = current_row.approval_status
             saved_removed = current_row.is_removed
+            acting_user = actor_user if actor_user is not None else getattr(faculty_profile, "user", None)
 
             # Clear old slot first so uq_pub_author_faculty and chk_pub_author_faculty_approval remain valid.
             current_row.faculty = None
             current_row.approval_status = None
             current_row.is_removed = False
-            current_row.save(update_fields=["faculty", "approval_status", "is_removed", "updated_at"])
+            current_row.updated_by = acting_user
+            current_row.save(update_fields=["faculty", "approval_status", "is_removed", "updated_by", "updated_at"])
 
+            target_fields = ["faculty", "approval_status", "is_removed", "updated_by", "updated_at"]
+            if remove_faculty_suppression(target_row, faculty_profile.id):
+                target_fields.append("unclaimed_faculty_ids")
             target_row.faculty = faculty_profile
             target_row.approval_status = saved_status
             target_row.is_removed = saved_removed
-            target_row.save(update_fields=["faculty", "approval_status", "is_removed", "updated_at"])
+            target_row.updated_by = acting_user
+            target_row.save(update_fields=target_fields)
             return target_row
     except IntegrityError as exc:
         constraint = _get_constraint_name(exc)
@@ -434,6 +585,8 @@ def reuse_existing_publication_for_faculty(
                     author_position=author_position,
                     new_approval_status=ApprovalStatus.APPROVED,
                     expected_author_name=faculty_profile.full_name,
+                    actor_user=getattr(faculty_profile, "user", None),
+                    allow_explicit_reclaim=True,
                 )
                 return linked
 
@@ -588,4 +741,5 @@ __all__ = [
     "remove_faculty_association",
     "restore_faculty_association",
     "reuse_existing_publication_for_faculty",
+    "unclaim_faculty_association",
 ]

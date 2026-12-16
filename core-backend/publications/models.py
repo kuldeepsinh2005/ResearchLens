@@ -171,6 +171,14 @@ class PublicationAuthor(models.Model):
         blank=True,
     )
     is_removed = models.BooleanField(default=False)
+    unclaimed_faculty_ids = models.JSONField(default=list, blank=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="updated_publication_authors",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

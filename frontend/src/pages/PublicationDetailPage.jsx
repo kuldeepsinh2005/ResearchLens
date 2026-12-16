@@ -18,6 +18,7 @@ export default function PublicationDetailPage() {
   const [actionMsg, setActionMsg] = useState("");
   const [actionErr, setActionErr] = useState("");
   const [showCorrectPosition, setShowCorrectPosition] = useState(false);
+  const [confirmUnclaim, setConfirmUnclaim] = useState(false);
 
   const loadDetailAndAssociation = useCallback(async () => {
     setLoading(true);
@@ -193,7 +194,7 @@ export default function PublicationDetailPage() {
                 </span>
                 {myAssociation.is_removed && (
                   <span className="px-2 py-0.5 rounded font-semibold bg-rose-100 text-rose-800">
-                    Removed from your profile
+                    Hidden from your profile
                   </span>
                 )}
               </div>
@@ -241,15 +242,16 @@ export default function PublicationDetailPage() {
                 <button
                   type="button"
                   disabled={actionBusy}
+                  title="This publication will no longer appear on your public profile. Your author position remains assigned to you."
                   onClick={() =>
                     handleAssociationAction(
                       publicationsApi.removeAssociation,
-                      "Publication removed from your profile."
+                      "This publication will no longer appear on your public profile. Your author position remains assigned to you."
                     )
                   }
                   className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100 disabled:opacity-50"
                 >
-                  Remove from My Profile
+                  Hide from Profile
                 </button>
               )}
               {canRestore && (
@@ -264,18 +266,64 @@ export default function PublicationDetailPage() {
                   }
                   className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700 disabled:opacity-50"
                 >
-                  Restore to My Profile
+                  Restore to Profile
                 </button>
               )}
               <button
                 type="button"
                 disabled={actionBusy}
-                onClick={() => setShowCorrectPosition((v) => !v)}
+                onClick={() => {
+                  setShowCorrectPosition(false);
+                  setConfirmUnclaim((v) => !v);
+                }}
+                className="px-3 py-1.5 rounded-lg border border-rose-300 bg-white text-rose-700 text-xs font-medium hover:bg-rose-50 disabled:opacity-50"
+              >
+                Unclaim — This is not my paper
+              </button>
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => {
+                  setConfirmUnclaim(false);
+                  setShowCorrectPosition((v) => !v);
+                }}
                 className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100 disabled:opacity-50"
               >
                 {showCorrectPosition ? "Close Position Editor" : "Correct Author Position"}
               </button>
             </div>
+
+            {confirmUnclaim && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs space-y-2">
+                <p className="text-rose-900">
+                  This removes your association and releases this author position for the correct faculty member. You will not be automatically suggested for this position again.
+                </p>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() => setConfirmUnclaim(false)}
+                    className="px-3 py-1.5 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={async () => {
+                      setConfirmUnclaim(false);
+                      await handleAssociationAction(
+                        publicationsApi.unclaimAssociation,
+                        "Association unclaimed and author position released."
+                      );
+                    }}
+                    className="px-3 py-1.5 rounded bg-rose-600 text-white font-medium hover:bg-rose-700 disabled:opacity-50"
+                  >
+                    Confirm Unclaim
+                  </button>
+                </div>
+              </div>
+            )}
 
             {showCorrectPosition && (
               <CorrectAuthorPositionPanel

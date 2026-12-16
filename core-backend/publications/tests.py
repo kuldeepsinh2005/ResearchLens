@@ -265,13 +265,18 @@ class Module4PublicationAndAssociationAPITests(TestCase):
         self.assertEqual(res_a.status_code, 200)
         self.assertEqual(res_a.data["approval_status"], ApprovalStatus.APPROVED)
 
-        # B rejects
+        # B rejects pending attribution -> releases position and clears faculty link
         self.client.force_authenticate(user=self.user_b)
         res_b = self.client.post(f"/api/v1/publications/{self.pub.id}/association/reject/")
         self.assertEqual(res_b.status_code, 200)
-        self.assertEqual(res_b.data["approval_status"], ApprovalStatus.REJECTED)
+        self.assertEqual(res_b.data["action"], "REJECTED_AND_RELEASED")
+        self.assertIsNone(res_b.data["approval_status"])
+        self.assertIsNone(res_b.data["faculty_id"])
+        self.link_b.refresh_from_db()
+        self.assertIsNone(self.link_b.faculty_id)
+        self.assertIsNone(self.link_b.approval_status)
 
-        # C approves then removes
+        # C approves then removes (hides)
         self.client.force_authenticate(user=self.user_c)
         self.assertEqual(self.client.post(f"/api/v1/publications/{self.pub.id}/association/approve/").status_code, 200)
         res_c_rem = self.client.post(f"/api/v1/publications/{self.pub.id}/association/remove/")
@@ -293,16 +298,8 @@ class Module4PublicationAndAssociationAPITests(TestCase):
         self.assertEqual(anon.get(f"/api/v1/faculty/{self.fac_c.id}/").data["publications"], [])
         self.assertEqual(anon.get(f"/api/v1/faculty/{self.fac_c.id}/publications/").data["results"], [])
 
-        # B can later approve their REJECTED association -> becomes visible on B's profile
-        self.client.force_authenticate(user=self.user_b)
-        res_b_reapprove = self.client.post(f"/api/v1/publications/{self.pub.id}/association/approve/")
-        self.assertEqual(res_b_reapprove.status_code, 200)
-        self.assertEqual(
-            [p["id"] for p in anon.get(f"/api/v1/faculty/{self.fac_b.id}/publications/").data["results"]],
-            [str(self.pub.id)],
-        )
-
-        # Cannot reject an already APPROVED association -> 400
+        # A cannot reject an already APPROVED association -> 400
+        self.client.force_authenticate(user=self.user_a)
         self.assertEqual(
             self.client.post(f"/api/v1/publications/{self.pub.id}/association/reject/").status_code,
             400,
@@ -3720,3 +3717,365 @@ class AuthorPositionConcurrencyTests(TransactionTestCase):
         self.assertEqual(sorted(statuses), [200, 409])
         self.target_slot.refresh_from_db()
         self.assertIn(self.target_slot.faculty_id, {self.fac_a.id, self.fac_b.id})
+
+
+class Batch1AssociationLifecycleAndSuppressionTests(TestCase):
+    """Comprehensive tests for Batch 1: Unclaim, Reject-release, Hide, Restore, and Rediscovery Suppression."""
+
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.user_a = User.objects.create_user(
+            email="author.a@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.user_b = User.objects.create_user(
+            email="author.b@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.user_x = User.objects.create_user(
+            email="author.x@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+
+        self.fac_a = FacultyProfile.objects.create(
+            user=self.user_a, department=self.dept, full_name="Author A", designation="Professor"
+        )
+        self.fac_b = FacultyProfile.objects.create(
+            user=self.user_b, department=self.dept, full_name="Author B", designation="Associate Professor"
+        )
+        self.fac_x = FacultyProfile.objects.create(
+            user=self.user_x, department=self.dept, full_name="Author B", designation="Assistant Professor"
+        )
+
+        self.pub = Publication.objects.create(
+            title="Unified Lifecycle Study",
+            doi="10.1000/uls.2026",
+            publication_year=2026,
+            metadata_source=MetadataSource.OPENALEX,
+        )
+        self.slot_1 = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=self.fac_a,
+            author_name="Author A",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+        self.slot_2 = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=self.fac_x,
+            author_name="Author B",
+            author_position=2,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=False,
+        )
+        self.slot_3 = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=None,
+            author_name="Author C",
+            author_position=3,
+            approval_status=None,
+            is_removed=False,
+        )
+        self.client = APIClient()
+
+    def test_1_to_3_reject_pending_releases_slot_and_allows_correct_faculty_claim(self):
+        self.client.force_authenticate(user=self.user_x)
+        res = self.client.post(f"/api/v1/publications/{self.pub.id}/association/reject/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["action"], "REJECTED_AND_RELEASED")
+
+        self.slot_2.refresh_from_db()
+        self.assertIsNone(self.slot_2.faculty_id)
+        self.assertIsNone(self.slot_2.approval_status)
+        self.assertFalse(self.slot_2.is_removed)
+        self.assertEqual(self.slot_2.updated_by_id, self.user_x.id)
+        self.assertIn(str(self.fac_x.id), self.slot_2.unclaimed_faculty_ids)
+
+        # Real Author B can now claim released position 2
+        self.client.force_authenticate(user=self.user_b)
+        claim_res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub.id), "author_position": 2},
+            format="json",
+        )
+        self.assertEqual(claim_res.status_code, 200)
+        self.slot_2.refresh_from_db()
+        self.assertEqual(self.slot_2.faculty_id, self.fac_b.id)
+        self.assertEqual(self.slot_2.approval_status, ApprovalStatus.APPROVED)
+        # X's suppression entry remains intact on slot_2
+        self.assertIn(str(self.fac_x.id), self.slot_2.unclaimed_faculty_ids)
+
+    def test_4_to_6_unclaim_works_for_approved_legacy_rejected_and_hidden(self):
+        for initial_status, initial_removed in (
+            (ApprovalStatus.APPROVED, False),
+            (ApprovalStatus.REJECTED, False),
+            (ApprovalStatus.APPROVED, True),
+        ):
+            self.slot_2.faculty = self.fac_x
+            self.slot_2.approval_status = initial_status
+            self.slot_2.is_removed = initial_removed
+            self.slot_2.unclaimed_faculty_ids = []
+            self.slot_2.save(
+                update_fields=["faculty", "approval_status", "is_removed", "unclaimed_faculty_ids"]
+            )
+
+            self.client.force_authenticate(user=self.user_x)
+            res = self.client.post(f"/api/v1/publications/{self.pub.id}/association/unclaim/")
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.data["action"], "UNCLAIMED")
+
+            self.slot_2.refresh_from_db()
+            self.assertIsNone(self.slot_2.faculty_id)
+            self.assertIsNone(self.slot_2.approval_status)
+            self.assertFalse(self.slot_2.is_removed)
+            self.assertEqual(self.slot_2.updated_by_id, self.user_x.id)
+            self.assertEqual(self.slot_2.unclaimed_faculty_ids, [str(self.fac_x.id)])
+
+    def test_7_to_11_ownership_hide_restore_and_unclaim_isolation(self):
+        # X approves slot_2
+        self.client.force_authenticate(user=self.user_x)
+        self.assertEqual(self.client.post(f"/api/v1/publications/{self.pub.id}/association/approve/").status_code, 200)
+
+        # Unrelated faculty B cannot unclaim or hide X's association
+        self.client.force_authenticate(user=self.user_b)
+        self.assertEqual(self.client.post(f"/api/v1/publications/{self.pub.id}/association/unclaim/").status_code, 404)
+        self.assertEqual(self.client.post(f"/api/v1/publications/{self.pub.id}/association/remove/").status_code, 404)
+
+        # X hides (removes) -> retains faculty_id and APPROVED, blocks B, does NOT add suppression
+        self.client.force_authenticate(user=self.user_x)
+        hide_res = self.client.post(f"/api/v1/publications/{self.pub.id}/association/remove/")
+        self.assertEqual(hide_res.status_code, 200)
+        self.slot_2.refresh_from_db()
+        self.assertEqual(self.slot_2.faculty_id, self.fac_x.id)
+        self.assertEqual(self.slot_2.approval_status, ApprovalStatus.APPROVED)
+        self.assertTrue(self.slot_2.is_removed)
+        self.assertEqual(self.slot_2.unclaimed_faculty_ids, [])
+        self.assertEqual(self.slot_2.updated_by_id, self.user_x.id)
+
+        self.client.force_authenticate(user=self.user_b)
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/publications/manual-submit/",
+                {"existing_publication_id": str(self.pub.id), "author_position": 2},
+                format="json",
+            ).status_code,
+            400,
+        )
+
+        # X restores -> ownership and APPROVED preserved
+        self.client.force_authenticate(user=self.user_x)
+        rest_res = self.client.post(f"/api/v1/publications/{self.pub.id}/association/restore/")
+        self.assertEqual(rest_res.status_code, 200)
+        self.slot_2.refresh_from_db()
+        self.assertEqual(self.slot_2.faculty_id, self.fac_x.id)
+        self.assertEqual(self.slot_2.approval_status, ApprovalStatus.APPROVED)
+        self.assertFalse(self.slot_2.is_removed)
+        self.assertEqual(self.slot_2.updated_by_id, self.user_x.id)
+
+        # After X unclaims, restore returns 404 and does not restore unclaimed position
+        self.assertEqual(self.client.post(f"/api/v1/publications/{self.pub.id}/association/unclaim/").status_code, 200)
+        self.assertEqual(self.client.post(f"/api/v1/publications/{self.pub.id}/association/restore/").status_code, 404)
+        self.slot_2.refresh_from_db()
+        self.assertIsNone(self.slot_2.faculty_id)
+
+    def test_12_to_18_rediscovery_suppression_position_specificity_and_manual_reclaim(self):
+        from publications.ingestion import ingest_publication_candidate
+
+        # Distinct names for A, B, and X so co-author matching would normally auto-match X on slot 2
+        self.fac_b.full_name = "Distinct B"
+        self.fac_b.save(update_fields=["full_name"])
+        self.fac_x.full_name = "Dr. Xavier Shah"
+        self.fac_x.save(update_fields=["full_name"])
+        self.slot_2.author_name = "Xavier Shah"
+        self.slot_2.faculty = self.fac_x
+        self.slot_2.approval_status = ApprovalStatus.PENDING
+        self.slot_2.save(update_fields=["author_name", "faculty", "approval_status"])
+
+        # X rejects position 2 -> suppressed on position 2 only
+        self.client.force_authenticate(user=self.user_x)
+        self.assertEqual(self.client.post(f"/api/v1/publications/{self.pub.id}/association/reject/").status_code, 200)
+
+        # Give X position 3 matching name as well to verify position-specific suppression (14)
+        self.slot_3.author_name = "Xavier Shah"
+        self.slot_3.save(update_fields=["author_name"])
+
+        # Co-author A re-imports same publication via discovery -> X is NOT recreated on slot 2,
+        # suppression stays intact, and slot 1 remains APPROVED (12, 13, 17, 18)
+        candidate = {
+            "title": "Unified Lifecycle Study",
+            "doi": "10.1000/uls.2026",
+            "publication_year": 2026,
+            "metadata_source": MetadataSource.OPENALEX,
+            "authors": [
+                {"name": "Author A", "author_position": 1},
+                {"name": "Xavier Shah", "author_position": 2},
+                {"name": "Other C", "author_position": 3},
+            ],
+        }
+        outcome = ingest_publication_candidate(
+            candidate=candidate,
+            actor_faculty=self.fac_a,
+            actor_user=self.user_a,
+            ingestion_mode="DISCOVERY_IMPORT",
+            actor_author_position=1,
+        )
+        self.assertEqual(outcome["action"], "REUSED")
+        self.slot_2.refresh_from_db()
+        self.assertIsNone(self.slot_2.faculty_id)
+        self.assertEqual(self.slot_2.unclaimed_faculty_ids, [str(self.fac_x.id)])
+
+        # Also test X's own discovery import targeting suppressed slot 2 -> does not recreate PENDING or clear suppression
+        outcome_x = ingest_publication_candidate(
+            candidate=candidate,
+            actor_faculty=self.fac_x,
+            actor_user=self.user_x,
+            ingestion_mode="DISCOVERY_IMPORT",
+            actor_author_position=2,
+        )
+        self.assertEqual(outcome_x["created_associations"], [])
+        self.slot_2.refresh_from_db()
+        self.assertIsNone(self.slot_2.faculty_id)
+        self.assertEqual(self.slot_2.unclaimed_faculty_ids, [str(self.fac_x.id)])
+
+        # Suppression on position 2 does NOT block X on position 3 (14)
+        self.client.force_authenticate(user=self.user_x)
+        claim_pos3 = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub.id), "author_position": 3},
+            format="json",
+        )
+        self.assertEqual(claim_pos3.status_code, 200)
+        self.slot_3.refresh_from_db()
+        self.assertEqual(self.slot_3.faculty_id, self.fac_x.id)
+
+        # Unclaim pos 3 and test explicit manual opt-in reclaim on suppressed pos 2 removes only caller's suppression (15, 16)
+        self.assertEqual(self.client.post(f"/api/v1/publications/{self.pub.id}/association/unclaim/").status_code, 200)
+        other_suppressed_uuid = "11111111-1111-1111-1111-111111111111"
+        self.slot_2.unclaimed_faculty_ids = [other_suppressed_uuid, str(self.fac_x.id)]
+        self.slot_2.save(update_fields=["unclaimed_faculty_ids"])
+
+        reclaim_pos2 = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub.id), "author_position": 2},
+            format="json",
+        )
+        self.assertEqual(reclaim_pos2.status_code, 200)
+        self.slot_2.refresh_from_db()
+        self.assertEqual(self.slot_2.faculty_id, self.fac_x.id)
+        self.assertEqual(self.slot_2.unclaimed_faculty_ids, [other_suppressed_uuid])
+
+    def test_19_to_20_spoofed_faculty_id_and_serializer_exposure_blocked(self):
+        # Faculty B cannot spoof X's faculty_profile_id to unclaim X's slot (19)
+        self.client.force_authenticate(user=self.user_b)
+        res = self.client.post(
+            f"/api/v1/publications/{self.pub.id}/association/unclaim/",
+            {"faculty_profile_id": str(self.fac_x.id), "faculty": str(self.fac_x.id)},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 404)
+        self.slot_2.refresh_from_db()
+        self.assertEqual(self.slot_2.faculty_id, self.fac_x.id)
+
+        # Suppression JSON & updated_by are never exposed in public or faculty serializers (20)
+        self.client.force_authenticate(user=self.user_x)
+        me_list = self.client.get("/api/v1/faculty/me/publications/")
+        self.assertEqual(me_list.status_code, 200)
+        item = me_list.data["results"][0]
+        self.assertNotIn("unclaimed_faculty_ids", item)
+        self.assertNotIn("updated_by", item)
+        for slot in item["author_slots"]:
+            self.assertNotIn("unclaimed_faculty_ids", slot)
+        for author in item["publication"]["authors"]:
+            self.assertNotIn("unclaimed_faculty_ids", author)
+
+        # Faculty cannot modify unclaimed_faculty_ids via publication metadata PATCH (20)
+        patch_res = self.client.patch(
+            f"/api/v1/publications/{self.pub.id}/",
+            {"unclaimed_faculty_ids": []},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, 400)
+
+
+class Batch1ConcurrencyTests(TransactionTestCase):
+    """Transaction-aware concurrency tests for unclaim + claim locking."""
+
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.user_x = User.objects.create_user(
+            email="conc.x@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.user_b = User.objects.create_user(
+            email="conc.b@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_x = FacultyProfile.objects.create(
+            user=self.user_x, department=self.dept, full_name="Author B", designation="Professor"
+        )
+        self.fac_b = FacultyProfile.objects.create(
+            user=self.user_b, department=self.dept, full_name="Author B", designation="Associate Professor"
+        )
+        self.pub = Publication.objects.create(
+            title="Concurrent Unclaim and Claim",
+            doi="10.1000/cuc.2026",
+            publication_year=2026,
+            metadata_source=MetadataSource.MANUAL,
+        )
+        self.slot = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=self.fac_x,
+            author_name="Author B",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+
+    def test_22_concurrent_unclaim_and_claim_maintain_db_integrity(self):
+        import threading
+
+        barrier = threading.Barrier(2)
+        results: dict[str, int] = {}
+        lock = threading.Lock()
+
+        def run_unclaim():
+            connections.close_all()
+            client = APIClient()
+            client.force_authenticate(user=self.user_x)
+            try:
+                barrier.wait(timeout=10)
+                res = client.post(f"/api/v1/publications/{self.pub.id}/association/unclaim/")
+                with lock:
+                    results["unclaim"] = res.status_code
+            finally:
+                connections.close_all()
+
+        def run_claim():
+            connections.close_all()
+            client = APIClient()
+            client.force_authenticate(user=self.user_b)
+            try:
+                barrier.wait(timeout=10)
+                res = client.post(
+                    "/api/v1/publications/manual-submit/",
+                    {"existing_publication_id": str(self.pub.id), "author_position": 1},
+                    format="json",
+                )
+                with lock:
+                    results["claim"] = res.status_code
+            finally:
+                connections.close_all()
+
+        t1 = threading.Thread(target=run_unclaim)
+        t2 = threading.Thread(target=run_claim)
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+
+        self.assertEqual(results["unclaim"], 200)
+        self.assertIn(results["claim"], {200, 400})
+        self.slot.refresh_from_db()
+        if results["claim"] == 200:
+            self.assertEqual(self.slot.faculty_id, self.fac_b.id)
+            self.assertEqual(self.slot.approval_status, ApprovalStatus.APPROVED)
+        else:
+            self.assertIsNone(self.slot.faculty_id)
+            self.assertIsNone(self.slot.approval_status)
+        self.assertIn(str(self.fac_x.id), self.slot.unclaimed_faculty_ids)
