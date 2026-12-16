@@ -10,7 +10,7 @@ from rest_framework.exceptions import NotFound, ValidationError
 
 from faculty.models import FacultyProfile
 
-from .author_matching import get_active_faculty_profiles, match_authors_to_faculty, normalize_person_name
+from .author_matching import author_names_match_for_slot, get_active_faculty_profiles, match_authors_to_faculty
 from .deduplication import classify_publication_candidate
 from .models import ApprovalStatus, MetadataSource, Publication, PublicationAuthor
 from .services import _get_constraint_name, normalize_doi
@@ -219,9 +219,7 @@ def _link_or_preserve_faculty_on_reused_pub(
         )
 
     if expected_author_name is not None:
-        norm_expected = normalize_person_name(expected_author_name)
-        norm_existing = normalize_person_name(pos_row.author_name)
-        if not norm_expected or not norm_existing or norm_expected != norm_existing:
+        if not author_names_match_for_slot(expected_author_name, pos_row.author_name):
             raise ValidationError(
                 {
                     "author_position": (
@@ -294,7 +292,7 @@ def _reconcile_coauthors_on_reused_pub(
         if pos_row is None or pos_row.faculty_id is not None:
             continue
 
-        if normalize_person_name(pos_row.author_name) != normalize_person_name(entry["author_name"]):
+        if not author_names_match_for_slot(pos_row.author_name, entry["author_name"]):
             continue
 
         fac_obj = profile_by_id.get(target_fid)

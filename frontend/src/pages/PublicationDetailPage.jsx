@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { facultyApi, publicationsApi } from "../api/client.js";
 import AlertBanner from "../components/AlertBanner.jsx";
+import CorrectAuthorPositionPanel from "../components/faculty/CorrectAuthorPositionPanel.jsx";
 import { useAuth } from "../context/AuthContext.jsx";
 
 export default function PublicationDetailPage() {
@@ -16,6 +17,7 @@ export default function PublicationDetailPage() {
   const [actionBusy, setActionBusy] = useState(false);
   const [actionMsg, setActionMsg] = useState("");
   const [actionErr, setActionErr] = useState("");
+  const [showCorrectPosition, setShowCorrectPosition] = useState(false);
 
   const loadDetailAndAssociation = useCallback(async () => {
     setLoading(true);
@@ -265,7 +267,28 @@ export default function PublicationDetailPage() {
                   Restore to My Profile
                 </button>
               )}
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => setShowCorrectPosition((v) => !v)}
+                className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100 disabled:opacity-50"
+              >
+                {showCorrectPosition ? "Close Position Editor" : "Correct Author Position"}
+              </button>
             </div>
+
+            {showCorrectPosition && (
+              <CorrectAuthorPositionPanel
+                publicationId={id}
+                association={myAssociation}
+                onCancel={() => setShowCorrectPosition(false)}
+                onSuccess={async () => {
+                  setShowCorrectPosition(false);
+                  setActionMsg("Author position updated.");
+                  await loadDetailAndAssociation();
+                }}
+              />
+            )}
           </div>
         )}
 

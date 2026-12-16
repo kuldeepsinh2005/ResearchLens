@@ -24,6 +24,7 @@ from .models import Publication
 from .providers import search_enrichment_candidates
 from .nlp_client import extract_topics
 from .serializers import (
+    CorrectAuthorPositionSerializer,
     DiscoveryImportSerializer,
     DiscoveryPreviewSerializer,
     EnrichmentSearchSerializer,
@@ -40,6 +41,7 @@ from .serializers import (
 from .services import (
     _get_constraint_name,
     approve_faculty_association,
+    correct_faculty_author_position,
     create_manual_publication,
     filter_public_publications_queryset,
     get_canonical_publications_queryset,
@@ -159,6 +161,34 @@ class PublicationAssociationRemoveView(_BaseFacultyAssociationActionView):
 
 class PublicationAssociationRestoreView(_BaseFacultyAssociationActionView):
     action_fn = staticmethod(restore_faculty_association)
+
+
+class PublicationAssociationCorrectPositionView(APIView):
+    """Move caller's association to an unclaimed matching canonical author slot."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request, pk):
+        publication = get_object_or_404(Publication, pk=pk)
+        try:
+            faculty_profile = request.user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+        serializer = CorrectAuthorPositionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        updated_link = correct_faculty_author_position(
+            publication,
+            faculty_profile,
+            serializer.validated_data["author_position"],
+        )
+        refreshed = (
+            get_faculty_associations_queryset(faculty_profile)
+            .filter(pk=updated_link.pk)
+            .first()
+            or updated_link
+        )
+        return Response(FacultyAssociationSerializer(refreshed).data, status=status.HTTP_200_OK)
 
 
 class EnrichmentSearchView(APIView):

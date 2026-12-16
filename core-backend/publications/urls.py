@@ -9,6 +9,7 @@ from .views import (
     ExtractTopicsView,
     ManualPublicationSubmitView,
     PublicationAssociationApproveView,
+    PublicationAssociationCorrectPositionView,
     PublicationAssociationRejectView,
     PublicationAssociationRemoveView,
     PublicationAssociationRestoreView,
@@ -32,4 +33,9 @@ urlpatterns = [
     path("<uuid:pk>/association/reject/", PublicationAssociationRejectView.as_view(), name="publication-assoc-reject"),
     path("<uuid:pk>/association/remove/", PublicationAssociationRemoveView.as_view(), name="publication-assoc-remove"),
     path("<uuid:pk>/association/restore/", PublicationAssociationRestoreView.as_view(), name="publication-assoc-restore"),
+    path(
+        "<uuid:pk>/association/correct-position/",
+        PublicationAssociationCorrectPositionView.as_view(),
+        name="publication-assoc-correct-position",
+    ),
 ]

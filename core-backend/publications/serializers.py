@@ -142,6 +142,7 @@ class FacultyAssociationSerializer(serializers.ModelSerializer):
 
     publication = PublicPublicationSerializer(read_only=True)
     is_publicly_visible = serializers.BooleanField(read_only=True)
+    author_slots = serializers.SerializerMethodField()
 
     class Meta:
         model = PublicationAuthor
@@ -154,9 +155,34 @@ class FacultyAssociationSerializer(serializers.ModelSerializer):
             "is_publicly_visible",
             "created_at",
             "updated_at",
+            "author_slots",
             "publication",
         )
         read_only_fields = fields
+
+    def get_author_slots(self, obj: PublicationAuthor) -> list[dict]:
+        """Expose ordered canonical slots with occupancy flags without leaking other faculty identities."""
+        authors = sorted(obj.publication.authors.all(), key=lambda a: a.author_position)
+        return [
+            {
+                "author_position": author.author_position,
+                "author_name": author.author_name,
+                "is_occupied": author.faculty_id is not None,
+                "is_self": author.faculty_id == obj.faculty_id,
+            }
+            for author in authors
+        ]
+
+
+class CorrectAuthorPositionSerializer(serializers.Serializer):
+    """Validate target author_position for faculty self-correction."""
+
+    author_position = serializers.IntegerField(required=True, min_value=1)
+
+    def validate_author_position(self, value: int) -> int:
+        if isinstance(self.initial_data, dict) and isinstance(self.initial_data.get("author_position"), bool):
+            raise serializers.ValidationError("author_position must be an integer >= 1.")
+        return value
 
 
 class EnrichmentSearchSerializer(serializers.Serializer):

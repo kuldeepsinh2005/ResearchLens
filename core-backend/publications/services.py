@@ -7,7 +7,16 @@ import uuid
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import IntegrityError, transaction
 from django.db.models import Max, Prefetch, Q
-from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework import status as drf_status
+from rest_framework.exceptions import APIException, NotFound, ValidationError
+
+
+class ConflictError(APIException):
+    """HTTP 409 Conflict exception for occupied or concurrently claimed author slots."""
+
+    status_code = drf_status.HTTP_409_CONFLICT
+    default_detail = "Conflict with current resource state."
+    default_code = "conflict"
 
 
 def normalize_doi(doi: str | None) -> str | None:
@@ -264,6 +273,97 @@ def restore_faculty_association(publication, faculty_profile):
     return link
 
 
+def correct_faculty_author_position(publication, faculty_profile, target_position: int):
+    """Move a faculty member's association to an unclaimed matching canonical author slot."""
+    from .author_matching import author_names_match_for_slot
+    from .models import Publication, PublicationAuthor
+
+    if isinstance(target_position, bool) or not isinstance(target_position, int) or target_position < 1:
+        raise ValidationError({"author_position": "author_position must be an integer >= 1."})
+
+    try:
+        with transaction.atomic():
+            locked_pub = (
+                Publication.objects.select_for_update()
+                .filter(pk=publication.pk)
+                .first()
+            )
+            if locked_pub is None:
+                raise NotFound("Publication not found.")
+
+            locked_authors = list(
+                PublicationAuthor.objects.select_for_update()
+                .filter(publication=locked_pub)
+                .order_by("id")
+            )
+
+            current_row = next(
+                (row for row in locked_authors if row.faculty_id == faculty_profile.id),
+                None,
+            )
+            if current_row is None:
+                raise NotFound("No association found between your faculty profile and this publication.")
+
+            target_row = next(
+                (row for row in locked_authors if row.author_position == target_position),
+                None,
+            )
+            if target_row is None:
+                raise ValidationError(
+                    {"author_position": f"Author position {target_position} does not exist on this publication."}
+                )
+
+            if target_row.id == current_row.id:
+                return current_row
+
+            if target_row.faculty_id is not None:
+                raise ConflictError(
+                    {
+                        "author_position": (
+                            f"Author position {target_position} is occupied by another faculty member. "
+                            "Administrator resolution is required."
+                        )
+                    }
+                )
+
+            if not author_names_match_for_slot(faculty_profile.full_name, target_row.author_name):
+                raise ValidationError(
+                    {
+                        "author_position": (
+                            f"Your profile name '{faculty_profile.full_name}' does not match canonical author "
+                            f"'{target_row.author_name}' at position {target_position}."
+                        )
+                    }
+                )
+
+            saved_status = current_row.approval_status
+            saved_removed = current_row.is_removed
+
+            # Clear old slot first so uq_pub_author_faculty and chk_pub_author_faculty_approval remain valid.
+            current_row.faculty = None
+            current_row.approval_status = None
+            current_row.is_removed = False
+            current_row.save(update_fields=["faculty", "approval_status", "is_removed", "updated_at"])
+
+            target_row.faculty = faculty_profile
+            target_row.approval_status = saved_status
+            target_row.is_removed = saved_removed
+            target_row.save(update_fields=["faculty", "approval_status", "is_removed", "updated_at"])
+            return target_row
+    except IntegrityError as exc:
+        constraint = _get_constraint_name(exc)
+        if constraint in {"uq_pub_author_faculty", "uq_pub_author_position"}:
+            raise ConflictError(
+                {
+                    "author_position": (
+                        "Concurrent update modified or claimed this author position. "
+                        "Refresh and try again."
+                    )
+                }
+            ) from exc
+        raise
+
+
 def _get_constraint_name(exc: IntegrityError) -> str:
     cause = getattr(exc, "__cause__", None)
     diag = getattr(cause, "diag", None)
@@ -313,12 +413,12 @@ def reuse_existing_publication_for_faculty(
                 .first()
             )
             if pos_row is not None:
-                from .author_matching import normalize_person_name
+                from .author_matching import author_names_match_for_slot
                 from .ingestion import _link_or_preserve_faculty_on_reused_pub
 
                 cleaned_author_name = (author_name or "").strip()
                 if cleaned_author_name and pos_row.faculty_id is None:
-                    if normalize_person_name(cleaned_author_name) != normalize_person_name(pos_row.author_name):
+                    if not author_names_match_for_slot(cleaned_author_name, pos_row.author_name):
                         raise ValidationError(
                             {
                                 "author_position": (
@@ -473,7 +573,9 @@ def create_manual_publication(*, faculty_profile, user, validated_data: dict):
 
 
 __all__ = [
+    "ConflictError",
     "approve_faculty_association",
+    "correct_faculty_author_position",
     "create_manual_publication",
     "filter_public_publications_queryset",
     "get_canonical_publications_queryset",

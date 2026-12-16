@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { facultyApi, publicationsApi } from "../../api/client.js";
 import AlertBanner from "../AlertBanner.jsx";
 import PaginationControls from "../PaginationControls.jsx";
+import CorrectAuthorPositionPanel from "./CorrectAuthorPositionPanel.jsx";
 
 const VENUE_TYPES = ["", "JOURNAL", "CONFERENCE", "BOOK_CHAPTER", "PATENT", "OTHER"];
 
@@ -39,6 +40,7 @@ export default function MyPublicationsTab() {
   const [success, setSuccess] = useState("");
   const [busyId, setBusyId] = useState(null);
   const [editingPubId, setEditingPubId] = useState(null);
+  const [correctingPubId, setCorrectingPubId] = useState(null);
   const [editForm, setEditForm] = useState({});
   const [savingEdit, setSavingEdit] = useState(false);
 
@@ -272,13 +274,40 @@ export default function MyPublicationsTab() {
                     )}
                     <button
                       type="button"
-                      onClick={() => (isEditing ? setEditingPubId(null) : openEditor(pub))}
+                      onClick={() => {
+                        setEditingPubId(null);
+                        setCorrectingPubId(correctingPubId === pub.id ? null : pub.id);
+                      }}
+                      className="px-3 py-1.5 rounded-md text-xs font-medium border border-slate-300 text-slate-700 hover:bg-slate-50"
+                    >
+                      {correctingPubId === pub.id ? "Close Position" : "Correct Position"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCorrectingPubId(null);
+                        if (isEditing) setEditingPubId(null);
+                        else openEditor(pub);
+                      }}
                       className="px-3 py-1.5 rounded-md text-xs font-medium border border-slate-300 text-slate-700 hover:bg-slate-50"
                     >
                       {isEditing ? "Cancel Edit" : "Edit Metadata"}
                     </button>
                   </div>
                 </div>
+
+                {correctingPubId === pub.id && (
+                  <CorrectAuthorPositionPanel
+                    publicationId={pub.id}
+                    association={assoc}
+                    onCancel={() => setCorrectingPubId(null)}
+                    onSuccess={async () => {
+                      setCorrectingPubId(null);
+                      setSuccess("Author position updated.");
+                      await loadAssociations();
+                    }}
+                  />
+                )}
 
                 {isEditing && (
                   <form

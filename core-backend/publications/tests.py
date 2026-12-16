@@ -6,9 +6,9 @@ from unittest.mock import MagicMock, patch
 import httpx
 
 from django.apps import apps
-from django.db import IntegrityError, connection, transaction
+from django.db import IntegrityError, connection, connections, transaction
 from django.db.migrations.loader import MigrationLoader
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 from rest_framework.test import APIClient
 
 from accounts.models import User, UserRole
@@ -3128,6 +3128,7 @@ class Fix2ManualReuseAuthorPositionIntegrityTests(TestCase):
         self.assertEqual(res.status_code, 400)
         self.assertEqual(self._snapshot(), before)
 
+
     def test_same_surname_different_full_name_is_rejected(self):
         before = self._snapshot()
         self.client.force_authenticate(user=self.user_anil)
@@ -3138,6 +3139,7 @@ class Fix2ManualReuseAuthorPositionIntegrityTests(TestCase):
         )
         self.assertEqual(res.status_code, 400)
         self.assertEqual(self._snapshot(), before)
+
 
     def test_matching_caller_profile_name_at_different_position_is_rejected(self):
         # Caller is Alice Sharma, selects position 1 (Bob Mehta) without passing author_name
@@ -3150,6 +3152,7 @@ class Fix2ManualReuseAuthorPositionIntegrityTests(TestCase):
         )
         self.assertEqual(res.status_code, 400)
         self.assertEqual(self._snapshot(), before)
+
 
     def test_slot_already_linked_to_another_faculty_is_rejected(self):
         self.slot_bob.faculty = self.fac_bob
@@ -3165,6 +3168,7 @@ class Fix2ManualReuseAuthorPositionIntegrityTests(TestCase):
         )
         self.assertEqual(res.status_code, 400)
         self.assertEqual(self._snapshot(), before)
+
 
     def test_existing_caller_association_preserved_across_all_states(self):
         for initial_status, initial_removed in (
@@ -3211,3 +3215,508 @@ class Fix2ManualReuseAuthorPositionIntegrityTests(TestCase):
         self.assertEqual(appended.faculty_id, self.fac_anil.id)
         self.assertEqual(appended.author_name, "Anil Sharma")
         self.assertEqual(appended.approval_status, ApprovalStatus.APPROVED)
+
+
+class AuthorNameMatchingForSlotLinkingTests(TestCase):
+    """Regression tests for honorific, middle-initial, and punctuation handling during slot linking."""
+
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.user_bhavika = User.objects.create_user(
+            email="bhavika.gambhava@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.user_jatayu = User.objects.create_user(
+            email="jatayu.baxi@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.user_brijesh = User.objects.create_user(
+            email="brijesh.bhatt@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+
+        self.fac_bhavika = FacultyProfile.objects.create(
+            user=self.user_bhavika,
+            department=self.dept,
+            full_name="Dr. Bhavika M. Gambhava",
+            designation="Assistant Professor",
+        )
+        self.fac_jatayu = FacultyProfile.objects.create(
+            user=self.user_jatayu,
+            department=self.dept,
+            full_name="Prof. Jatayu H. Baxi",
+            designation="Professor",
+        )
+        self.fac_brijesh = FacultyProfile.objects.create(
+            user=self.user_brijesh,
+            department=self.dept,
+            full_name="Brijesh Bhatt",
+            designation="Professor",
+        )
+
+        self.pub = Publication.objects.create(
+            title="Federated Graph Analytics",
+            doi="10.1000/fga.2025",
+            publication_year=2025,
+            metadata_source=MetadataSource.MANUAL,
+        )
+        self.slot_1 = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=None,
+            author_name="Jatayu Baxi",
+            author_position=1,
+            approval_status=None,
+        )
+        self.slot_2 = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=None,
+            author_name="Brijesh Bhatt",
+            author_position=2,
+            approval_status=None,
+        )
+        self.slot_3 = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=None,
+            author_name="Bhavika Gambhava",
+            author_position=3,
+            approval_status=None,
+        )
+        self.slot_4 = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=None,
+            author_name="Bhavika Patel",
+            author_position=4,
+            approval_status=None,
+        )
+        self.slot_5 = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=None,
+            author_name="Brijesh Gambhava",
+            author_position=5,
+            approval_status=None,
+        )
+        self.slot_6 = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=None,
+            author_name="Bhavika R. Gambhava",
+            author_position=6,
+            approval_status=None,
+        )
+        self.client = APIClient()
+
+    def _snapshot(self):
+        return list(
+            PublicationAuthor.objects.filter(publication=self.pub)
+            .order_by("author_position")
+            .values_list("id", "faculty_id", "author_name", "author_position", "approval_status", "is_removed")
+        )
+
+    def test_slot_matching_helper_handles_honorifics_and_middle_initials(self):
+        from .author_matching import author_names_match_for_slot, normalize_person_name
+
+        self.assertEqual(normalize_person_name("Professor Jatayu H. Baxi"), "jatayu h baxi")
+        self.assertTrue(author_names_match_for_slot("Dr. Bhavika M. Gambhava", "Bhavika Gambhava"))
+        self.assertTrue(author_names_match_for_slot("Prof. Jatayu H. Baxi", "Jatayu Baxi"))
+        self.assertTrue(author_names_match_for_slot("Professor   Jatayu  H.  Baxi", "Jatayu Baxi"))
+        self.assertTrue(author_names_match_for_slot("Brijesh Bhatt", "Brijesh Bhatt"))
+        self.assertFalse(author_names_match_for_slot("Dr. Bhavika M. Gambhava", "Brijesh Gambhava"))
+        self.assertFalse(author_names_match_for_slot("Dr. Bhavika M. Gambhava", "Bhavika Patel"))
+        self.assertFalse(author_names_match_for_slot("Dr. Bhavika M. Gambhava", "Bhavika R. Gambhava"))
+        self.assertFalse(author_names_match_for_slot("B. Bhatt", "Brijesh Bhatt"))
+
+    def test_honorific_and_middle_initial_links_faculty_and_preserves_canonical_name(self):
+        self.client.force_authenticate(user=self.user_bhavika)
+        res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "existing_publication_id": str(self.pub.id),
+                "author_position": 3,
+                "author_name": "Dr. Bhavika M. Gambhava",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.slot_3.refresh_from_db()
+        self.fac_bhavika.refresh_from_db()
+        self.assertEqual(self.slot_3.faculty_id, self.fac_bhavika.id)
+        self.assertEqual(self.slot_3.approval_status, ApprovalStatus.APPROVED)
+        self.assertFalse(self.slot_3.is_removed)
+        self.assertEqual(self.slot_3.author_name, "Bhavika Gambhava")
+        self.assertEqual(self.fac_bhavika.full_name, "Dr. Bhavika M. Gambhava")
+
+    def test_prof_and_middle_initial_without_submitted_author_name_links_successfully(self):
+        self.client.force_authenticate(user=self.user_jatayu)
+        res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub.id), "author_position": 1},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.slot_1.refresh_from_db()
+        self.assertEqual(self.slot_1.faculty_id, self.fac_jatayu.id)
+        self.assertEqual(self.slot_1.author_name, "Jatayu Baxi")
+        self.assertEqual(self.slot_1.approval_status, ApprovalStatus.APPROVED)
+
+    def test_exact_name_without_initials_links_successfully(self):
+        self.client.force_authenticate(user=self.user_brijesh)
+        res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "existing_publication_id": str(self.pub.id),
+                "author_position": 2,
+                "author_name": "Brijesh Bhatt",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.slot_2.refresh_from_db()
+        self.assertEqual(self.slot_2.faculty_id, self.fac_brijesh.id)
+        self.assertEqual(self.slot_2.author_name, "Brijesh Bhatt")
+
+    def test_different_first_name_same_surname_is_rejected(self):
+        before = self._snapshot()
+        self.client.force_authenticate(user=self.user_bhavika)
+        res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub.id), "author_position": 5},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self._snapshot(), before)
+
+
+    def test_same_first_name_different_surname_is_rejected(self):
+        before = self._snapshot()
+        self.client.force_authenticate(user=self.user_bhavika)
+        res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub.id), "author_position": 4},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self._snapshot(), before)
+
+
+    def test_conflicting_middle_initial_is_rejected(self):
+        before = self._snapshot()
+        self.client.force_authenticate(user=self.user_bhavika)
+        res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub.id), "author_position": 6},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self._snapshot(), before)
+
+
+    def test_wrong_author_position_is_rejected(self):
+        before = self._snapshot()
+        self.client.force_authenticate(user=self.user_bhavika)
+        res = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {
+                "existing_publication_id": str(self.pub.id),
+                "author_position": 1,
+                "author_name": "Dr. Bhavika M. Gambhava",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self._snapshot(), before)
+
+
+class AuthorPositionSelfCorrectionTests(TestCase):
+    """Regression tests for Option B faculty self-correction of unclaimed author positions."""
+
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.user_bhavika = User.objects.create_user(
+            email="bhavika.g@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.user_other = User.objects.create_user(
+            email="jatayu.b@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.user_unlinked = User.objects.create_user(
+            email="brijesh.b@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.user_admin = User.objects.create_user(
+            email="admin@ddu.ac.in", password="Password123!", role=UserRole.DEPT_ADMIN, department=self.dept
+        )
+
+        self.fac_bhavika = FacultyProfile.objects.create(
+            user=self.user_bhavika,
+            department=self.dept,
+            full_name="Dr. Bhavika M. Gambhava",
+            designation="Assistant Professor",
+        )
+        self.fac_other = FacultyProfile.objects.create(
+            user=self.user_other,
+            department=self.dept,
+            full_name="Prof. Jatayu H. Baxi",
+            designation="Professor",
+        )
+        self.fac_unlinked = FacultyProfile.objects.create(
+            user=self.user_unlinked,
+            department=self.dept,
+            full_name="Brijesh Bhatt",
+            designation="Professor",
+        )
+
+        self.pub = Publication.objects.create(
+            title="Graph Neural Architectures",
+            doi="10.1000/gna.2025",
+            publication_year=2025,
+            metadata_source=MetadataSource.GOOGLE_SCHOLAR,
+        )
+        self.slot_1 = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=None,
+            author_name="Jatayu Baxi",
+            author_position=1,
+            approval_status=None,
+        )
+        self.slot_2 = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=self.fac_bhavika,
+            author_name="External Coauthor",
+            author_position=2,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        )
+        self.slot_3 = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=None,
+            author_name="Bhavika Gambhava",
+            author_position=3,
+            approval_status=None,
+        )
+        self.slot_4 = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=None,
+            author_name="Different Person",
+            author_position=4,
+            approval_status=None,
+        )
+        self.client = APIClient()
+
+    def _snapshot(self):
+        return list(
+            PublicationAuthor.objects.filter(publication=self.pub)
+            .order_by("author_position")
+            .values_list("id", "faculty_id", "author_name", "author_position", "approval_status", "is_removed")
+        )
+
+    def _url(self, pub_id=None):
+        return f"/api/v1/publications/{pub_id or self.pub.id}/association/correct-position/"
+
+    def test_successful_correction_and_canonical_data_preservation(self):
+        old_slot2_id = self.slot_2.id
+        old_slot3_id = self.slot_3.id
+        pub_count_before = Publication.objects.count()
+        author_count_before = PublicationAuthor.objects.filter(publication=self.pub).count()
+
+        self.client.force_authenticate(user=self.user_bhavika)
+        res = self.client.post(self._url(), {"author_position": 3}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["author_position"], 3)
+        self.assertEqual(res.data["approval_status"], ApprovalStatus.APPROVED)
+        self.assertFalse(res.data["is_removed"])
+        self.assertEqual(len(res.data["author_slots"]), 4)
+
+        self.slot_2.refresh_from_db()
+        self.slot_3.refresh_from_db()
+
+        self.assertIsNone(self.slot_2.faculty_id)
+        self.assertIsNone(self.slot_2.approval_status)
+        self.assertFalse(self.slot_2.is_removed)
+        self.assertEqual(self.slot_2.author_name, "External Coauthor")
+        self.assertEqual(self.slot_2.author_position, 2)
+        self.assertEqual(self.slot_2.id, old_slot2_id)
+
+        self.assertEqual(self.slot_3.faculty_id, self.fac_bhavika.id)
+        self.assertEqual(self.slot_3.approval_status, ApprovalStatus.APPROVED)
+        self.assertFalse(self.slot_3.is_removed)
+        self.assertEqual(self.slot_3.author_name, "Bhavika Gambhava")
+        self.assertEqual(self.slot_3.author_position, 3)
+        self.assertEqual(self.slot_3.id, old_slot3_id)
+
+        self.assertEqual(Publication.objects.count(), pub_count_before)
+        self.assertEqual(PublicationAuthor.objects.filter(publication=self.pub).count(), author_count_before)
+
+        # No-op when already at target position
+        noop = self.client.post(self._url(), {"author_position": 3}, format="json")
+        self.assertEqual(noop.status_code, 200)
+        self.assertEqual(noop.data["author_position"], 3)
+
+    def test_approval_status_and_removed_state_preserved(self):
+        for status_val, removed_val in (
+            (ApprovalStatus.APPROVED, False),
+            (ApprovalStatus.PENDING, False),
+            (ApprovalStatus.REJECTED, False),
+            (ApprovalStatus.APPROVED, True),
+            (ApprovalStatus.PENDING, True),
+        ):
+            self.slot_3.faculty = None
+            self.slot_3.approval_status = None
+            self.slot_3.is_removed = False
+            self.slot_3.save(update_fields=["faculty", "approval_status", "is_removed"])
+
+            self.slot_2.faculty = self.fac_bhavika
+            self.slot_2.approval_status = status_val
+            self.slot_2.is_removed = removed_val
+            self.slot_2.save(update_fields=["faculty", "approval_status", "is_removed"])
+
+            self.client.force_authenticate(user=self.user_bhavika)
+            res = self.client.post(self._url(), {"author_position": 3}, format="json")
+            self.assertEqual(res.status_code, 200)
+            self.slot_3.refresh_from_db()
+            self.assertEqual(self.slot_3.faculty_id, self.fac_bhavika.id)
+            self.assertEqual(self.slot_3.approval_status, status_val)
+            self.assertEqual(self.slot_3.is_removed, removed_val)
+
+    def test_name_mismatch_on_unclaimed_slot_rejected_without_mutation(self):
+        before = self._snapshot()
+        self.client.force_authenticate(user=self.user_bhavika)
+        res = self.client.post(self._url(), {"author_position": 4}, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self._snapshot(), before)
+
+    def test_occupied_position_returns_409_across_all_states(self):
+        for occ_status, occ_removed in (
+            (ApprovalStatus.PENDING, False),
+            (ApprovalStatus.APPROVED, False),
+            (ApprovalStatus.REJECTED, False),
+            (ApprovalStatus.APPROVED, True),
+        ):
+            self.slot_1.faculty = self.fac_other
+            self.slot_1.approval_status = occ_status
+            self.slot_1.is_removed = occ_removed
+            self.slot_1.save(update_fields=["faculty", "approval_status", "is_removed"])
+            before = self._snapshot()
+
+            self.client.force_authenticate(user=self.user_bhavika)
+            res = self.client.post(self._url(), {"author_position": 1}, format="json")
+            self.assertEqual(res.status_code, 409)
+            self.assertEqual(self._snapshot(), before)
+
+    def test_invalid_inputs_rejected(self):
+        before = self._snapshot()
+        self.client.force_authenticate(user=self.user_bhavika)
+        for payload in (
+            {},
+            {"author_position": 0},
+            {"author_position": -1},
+            {"author_position": 99},
+            {"author_position": "abc"},
+            {"author_position": True},
+        ):
+            res = self.client.post(self._url(), payload, format="json")
+            self.assertEqual(res.status_code, 400)
+            self.assertEqual(self._snapshot(), before)
+
+    def test_authorization_and_ownership_enforced(self):
+        # Unauthenticated
+        res_anon = self.client.post(self._url(), {"author_position": 3}, format="json")
+        self.assertEqual(res_anon.status_code, 401)
+
+        # Non-faculty role
+        self.client.force_authenticate(user=self.user_admin)
+        res_admin = self.client.post(self._url(), {"author_position": 3}, format="json")
+        self.assertEqual(res_admin.status_code, 403)
+
+        # Unrelated faculty member (not associated with publication)
+        self.client.force_authenticate(user=self.user_unlinked)
+        res_unlinked = self.client.post(self._url(), {"author_position": 3}, format="json")
+        self.assertEqual(res_unlinked.status_code, 404)
+
+        # Attempting to spoof another faculty_profile_id is ignored / cannot modify someone else's slot
+        self.slot_1.faculty = self.fac_other
+        self.slot_1.approval_status = ApprovalStatus.PENDING
+        self.slot_1.save(update_fields=["faculty", "approval_status"])
+        snap_with_other = self._snapshot()
+
+        self.client.force_authenticate(user=self.user_unlinked)
+        res_spoof = self.client.post(
+            self._url(),
+            {"author_position": 3, "faculty_profile_id": str(self.fac_bhavika.id)},
+            format="json",
+        )
+        self.assertEqual(res_spoof.status_code, 404)
+        self.assertEqual(self._snapshot(), snap_with_other)
+
+
+class AuthorPositionConcurrencyTests(TransactionTestCase):
+    """Transaction-aware concurrency tests for PostgreSQL row locking on position correction."""
+
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.user_a = User.objects.create_user(
+            email="alice.c@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.user_b = User.objects.create_user(
+            email="alice.d@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_a = FacultyProfile.objects.create(
+            user=self.user_a, department=self.dept, full_name="Alice Patel", designation="Professor"
+        )
+        self.fac_b = FacultyProfile.objects.create(
+            user=self.user_b, department=self.dept, full_name="Alice Patel", designation="Assistant Professor"
+        )
+        self.pub = Publication.objects.create(
+            title="Concurrent Slot Resolution",
+            doi="10.1000/csr.2025",
+            publication_year=2025,
+            metadata_source=MetadataSource.MANUAL,
+        )
+        PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=self.fac_a,
+            author_name="Wrong A",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+        )
+        PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=self.fac_b,
+            author_name="Wrong B",
+            author_position=2,
+            approval_status=ApprovalStatus.PENDING,
+        )
+        self.target_slot = PublicationAuthor.objects.create(
+            publication=self.pub,
+            faculty=None,
+            author_name="Alice Patel",
+            author_position=3,
+            approval_status=None,
+        )
+
+    def test_concurrent_claims_on_same_unclaimed_slot_yield_one_200_and_one_409(self):
+        import threading
+
+        barrier = threading.Barrier(2)
+        statuses: list[int] = []
+        lock = threading.Lock()
+
+        def worker(user):
+            connections.close_all()
+            client = APIClient()
+            client.force_authenticate(user=user)
+            try:
+                barrier.wait(timeout=10)
+                res = client.post(
+                    f"/api/v1/publications/{self.pub.id}/association/correct-position/",
+                    {"author_position": 3},
+                    format="json",
+                )
+                with lock:
+                    statuses.append(res.status_code)
+            finally:
+                connections.close_all()
+
+        t1 = threading.Thread(target=worker, args=(self.user_a,))
+        t2 = threading.Thread(target=worker, args=(self.user_b,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+
+        self.assertEqual(sorted(statuses), [200, 409])
+        self.target_slot.refresh_from_db()
+        self.assertIn(self.target_slot.faculty_id, {self.fac_a.id, self.fac_b.id})

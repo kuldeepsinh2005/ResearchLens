@@ -227,6 +227,12 @@ export const publicationsApi = {
     apiRequest(`/publications/${id}/association/remove/`, { method: "POST", auth: true }),
   restoreAssociation: (id) =>
     apiRequest(`/publications/${id}/association/restore/`, { method: "POST", auth: true }),
+  correctAuthorPosition: (id, payload) =>
+    apiRequest(`/publications/${id}/association/correct-position/`, {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }),
   enrichmentSearch: (payload) =>
     apiRequest("/publications/enrichment/search/", {
       method: "POST",

@@ -14,7 +14,7 @@ from faculty.models import FacultyProfile
 
 from .nlp_client import suggest_author_matches
 
-_PREFIX_RE = re.compile(r"^(?:dr|prof|mr|mrs|ms|miss|shri|smt|er)\.?(?:\s+|$)", re.IGNORECASE)
+_PREFIX_RE = re.compile(r"^(?:professor|dr|prof|mr|mrs|ms|miss|shri|smt|er)\.?(?:\s+|$)", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"\s+")
 _NON_ALNUM_SPACE_RE = re.compile(r"[^\w\s]")
 
@@ -49,6 +49,41 @@ def normalize_person_name(name: str | None) -> str:
     lowercased = text.lower()
     no_punct = _NON_ALNUM_SPACE_RE.sub(" ", lowercased).replace("_", " ")
     return _WHITESPACE_RE.sub(" ", no_punct).strip()
+
+
+def author_names_match_for_slot(name_a: str | None, name_b: str | None) -> bool:
+    """Return True when two author names match for slot linking without risking false merges.
+
+    Strips honorifics, punctuation, and extra whitespace via normalize_person_name(), and treats
+    standalone single-character middle initials as optional when omitted on one side.
+    Rejects differing first names, differing surnames, conflicting middle initials, or single-letter
+    first-initial abbreviations unless both normalized names match identically.
+    """
+    norm_a = normalize_person_name(name_a)
+    norm_b = normalize_person_name(name_b)
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b:
+        return True
+
+    tokens_a = norm_a.split()
+    tokens_b = norm_b.split()
+    if len(tokens_a) < 2 or len(tokens_b) < 2:
+        return False
+
+    if tokens_a[0] != tokens_b[0] or len(tokens_a[0]) <= 1:
+        return False
+    if tokens_a[-1] != tokens_b[-1] or len(tokens_a[-1]) <= 1:
+        return False
+
+    mid_a = tokens_a[1:-1]
+    mid_b = tokens_b[1:-1]
+    if not all(len(tok) == 1 for tok in mid_a) or not all(len(tok) == 1 for tok in mid_b):
+        return False
+    if mid_a and mid_b and mid_a != mid_b:
+        return False
+
+    return True
 
 
 def _serialize_faculty_candidate(profile: FacultyProfile) -> dict[str, Any]:
