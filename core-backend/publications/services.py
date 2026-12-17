@@ -767,12 +767,6 @@ def get_faculty_dismissed_queryset(faculty_profile):
             | Q(unclaimed_faculty_ids__contains=[fac_id_str])
         )
         .select_related("publication")
-        .prefetch_related(
-            Prefetch(
-                "publication__authors",
-                queryset=PublicationAuthor.objects.order_by("author_position"),
-            )
-        )
         .order_by("-publication__publication_year", "-updated_at", "author_position")
     )
 
@@ -781,16 +775,10 @@ def readd_dismissed_publication(
     publication,
     faculty_profile,
     *,
-    author_position: int | None = None,
     actor_user=None,
 ):
-    """Explicitly re-add a dismissed/unclaimed publication without strict name matching."""
+    """Explicitly re-add a dismissed/unclaimed publication strictly to its original dismissed position."""
     from .models import ApprovalStatus, Publication, PublicationAuthor
-
-    if author_position is not None and (
-        isinstance(author_position, bool) or not isinstance(author_position, int) or author_position < 1
-    ):
-        raise ValidationError({"author_position": "author_position must be an integer >= 1."})
 
     try:
         with transaction.atomic():
@@ -819,58 +807,22 @@ def readd_dismissed_publication(
                     {"detail": "You already have an active association on this publication."}
                 )
 
-            if author_position is not None:
-                target_row = next(
-                    (row for row in locked_authors if row.author_position == author_position),
-                    None,
-                )
-                if target_row is None:
-                    raise ValidationError(
-                        {"author_position": f"Author position {author_position} does not exist on this publication."}
-                    )
-            else:
-                if len(suppressed_rows) > 1:
-                    raise ValidationError(
-                        {
-                            "author_position": (
-                                "Multiple dismissed author positions exist on this publication; "
-                                "specify author_position."
-                            )
-                        }
-                    )
-                target_row = suppressed_rows[0]
+            target_row = next(
+                (row for row in suppressed_rows if row.faculty_id is None),
+                suppressed_rows[0],
+            )
 
             if target_row.faculty_id is not None:
-                unclaimed_others = [
-                    row.author_position
-                    for row in locked_authors
-                    if row.faculty_id is None
-                ]
-                if not unclaimed_others:
-                    raise ConflictError(
-                        {
-                            "author_position": (
-                                "No author position is currently available on this publication. "
-                                "You can retry after an existing association is unclaimed."
-                            )
-                        }
-                    )
                 raise ConflictError(
                     {
                         "author_position": (
-                            f"Author position {target_row.author_position} is currently occupied by another faculty member. "
-                            "Select another available author position or retry after it is unclaimed."
+                            "Your original author position is currently occupied. "
+                            "You can re-add this publication after the current faculty member unclaims that position."
                         )
                     }
                 )
 
             acting_user = actor_user if actor_user is not None else getattr(faculty_profile, "user", None)
-
-            # Clear caller's suppression entry from all suppressed slots on this publication
-            for sup_row in suppressed_rows:
-                if sup_row.id != target_row.id and remove_faculty_suppression(sup_row, faculty_profile.id):
-                    sup_row.updated_by = acting_user
-                    sup_row.save(update_fields=["unclaimed_faculty_ids", "updated_by", "updated_at"])
 
             remove_faculty_suppression(target_row, faculty_profile.id)
             target_row.faculty = faculty_profile

@@ -241,7 +241,6 @@ class PublicationAssociationReaddView(APIView):
         association = readd_dismissed_publication(
             publication,
             faculty_profile,
-            author_position=serializer.validated_data.get("author_position"),
             actor_user=request.user,
         )
         refreshed = (

@@ -186,14 +186,19 @@ class CorrectAuthorPositionSerializer(serializers.Serializer):
 
 
 class ReaddDismissedPublicationSerializer(serializers.Serializer):
-    """Optional author_position validation for explicit re-add of a dismissed publication."""
+    """Reject client-supplied target positions; re-add always uses the original dismissed position."""
 
-    author_position = serializers.IntegerField(required=False, allow_null=True, min_value=1, default=None)
-
-    def validate_author_position(self, value):
-        if isinstance(self.initial_data, dict) and isinstance(self.initial_data.get("author_position"), bool):
-            raise serializers.ValidationError("author_position must be an integer >= 1.")
-        return value
+    def validate(self, attrs):
+        if isinstance(self.initial_data, dict) and self.initial_data.get("author_position") is not None:
+            raise serializers.ValidationError(
+                {
+                    "author_position": (
+                        "You can only re-add your original dismissed author position; "
+                        "specifying another position is not permitted."
+                    )
+                }
+            )
+        return attrs
 
 
 class FacultyDismissedPublicationSerializer(serializers.ModelSerializer):
@@ -207,7 +212,6 @@ class FacultyDismissedPublicationSerializer(serializers.ModelSerializer):
     doi = serializers.CharField(source="publication.doi", read_only=True)
     action = serializers.SerializerMethodField()
     is_position_occupied = serializers.SerializerMethodField()
-    author_slots = serializers.SerializerMethodField()
 
     class Meta:
         model = PublicationAuthor
@@ -222,7 +226,6 @@ class FacultyDismissedPublicationSerializer(serializers.ModelSerializer):
             "author_name",
             "action",
             "is_position_occupied",
-            "author_slots",
         )
         read_only_fields = fields
 
@@ -241,19 +244,6 @@ class FacultyDismissedPublicationSerializer(serializers.ModelSerializer):
         if faculty_profile is not None and obj.faculty_id == faculty_profile.id:
             return False
         return True
-
-    def get_author_slots(self, obj: PublicationAuthor) -> list[dict]:
-        """Expose ordered canonical slots with occupancy flags without leaking other faculty identities."""
-        authors = sorted(obj.publication.authors.all(), key=lambda a: a.author_position)
-        return [
-            {
-                "author_position": author.author_position,
-                "author_name": author.author_name,
-                "is_occupied": author.faculty_id is not None,
-                "is_dismissed_slot": author.author_position == obj.author_position,
-            }
-            for author in authors
-        ]
 
 
 class EnrichmentSearchSerializer(serializers.Serializer):
