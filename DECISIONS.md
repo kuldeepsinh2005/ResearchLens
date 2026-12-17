@@ -1,29 +1,28 @@
 # ResearchLens — Architectural Decisions Log
 
-This log records decisions agreed for the initial ResearchLens implementation. Newer explicit decisions supersede older entries.
+This log records architectural and implementation decisions for ResearchLens. Newer explicit decisions supersede older entries without deleting historical context.
 
-| Date | Decision | Rationale / consequence |
+| Date | Decision | Rationale / Consequence |
 |---|---|---|
-| 2026-12-09 | Django + DRF is the sole backend and schema owner. No FastAPI service in the initial architecture (clarified/superseded for the stateless NLP helper on 2026-12-14). | Avoided service and deployment overhead while core repository functionality was built; general-purpose secondary backends remain excluded. |
-| 2026-12-09 | PostgreSQL 16 with exactly five core tables: `departments`, `users`, `faculty_profiles`, `publications`, `publication_authors`. | Keeps the initial domain model small and aligned with the agreed workflows. |
-| 2026-12-09 | JWT authentication with `djangorestframework-simplejwt`. | Uses the Django backend as the single authentication authority. |
-| 2026-12-09 | Roles are `FACULTY`, `DEPT_ADMIN`, `SUPER_ADMIN`; public access is unauthenticated read-only. | Keeps public visitors out of the stored role model. |
-| 2026-12-09 | One canonical publication record with independent faculty associations. | Prevents duplicated publication metadata and allows each co-author to control their own profile visibility. |
-| 2026-12-09 | Association states are `PENDING`, `APPROVED`, `REJECTED`, plus `is_removed`. | No `LEGACY_IMPORTED` state in the agreed initial workflow. Only `APPROVED` and not removed is publicly visible. |
-| 2026-12-09 | Associated faculty may directly edit shared publication metadata. | No `PublicationChangeRequest` or admin-approval workflow in the initial version. |
-| 2026-12-09 | Google Scholar is the primary publication discovery source; OpenAlex and Crossref are secondary metadata enrichment sources. | Reflects faculty's common use of Google Scholar while keeping provider access compliant. |
-| 2026-12-09 | Keep `source_url`, `paper_url`, and `metadata_source` distinct. | Separates discovery provenance, actual paper destination, and metadata-source type. |
-| 2026-12-10 | Add `normalized_doi` and `normalized_title` to publication matching support. | Enables exact DOI matching and normalized title/year candidate matching without adding tables. |
-| 2026-12-10 | Defer full deduplication workflow implementation. | Document the expected behavior now; implement it when scheduled after core functionality. |
-| 2026-12-10 | `publication_year` is required (`INTEGER NOT NULL`). | Every central publication record must have a publication year. |
-| 2026-12-10 | `source_url` is required (`VARCHAR(1000) NOT NULL`) with default `''`. | Empty string represents records with no external discovery/source URL. |
-| 2026-12-10 | `venue_type` uses Django choices: `JOURNAL`, `CONFERENCE`, `BOOK_CHAPTER`, `PATENT`, `OTHER`. | Keeps the allowed venue categories consistent in application validation. |
-| 2026-12-10 | Discovery must preserve `is_removed = TRUE`; only the faculty member can restore their association. | Rediscovery must not override a faculty member's explicit profile-removal decision. |
-| 2026-12-10 | Orphaned publication cleanup is deferred; retain publications with no active/visible faculty associations. | Preserve central publication records and avoid premature cleanup rules. No extra tables are needed. |
-| 2026-12-10 | Defer Redis/Celery, vector search, embeddings, citation metrics, audit/change-request/ingestion tables. | Avoids premature infrastructure and scope expansion. |
-| 2026-12-11 | Implement Batch 2 4-tier deduplication classifier (read-only) and `SUPER_ADMIN`-confirmed `POST /api/v1/publications/merge/` within the 5-table schema (supersedes the 2026-12-10 deferral of deduplication). | Enables duplicate detection and state-preserving merges without adding tables or permitting automatic merging of uncertain/fuzzy matches. |
-| 2026-12-14 | Permit a stateless, optional FastAPI NLP helper service (`nlp-service`, internal port `8001`) alongside Django + DRF (clarifies/supersedes the 2026-12-09 blanket FastAPI prohibition for this bounded NLP helper only). | Provides lightweight author-matching and topic-extraction suggestions via Django's HTTP client with strict validation and deterministic fallback. Django remains the sole canonical backend, auth/RBAC authority, and PostgreSQL owner (5 tables unchanged); FastAPI has no DB credentials, no canonical DB access, no persistent state, and no Redis/Celery/pgvector/separate NLP DB. |
+| 2026-12-09 | Django + DRF is the sole canonical backend and schema owner. No general-purpose secondary backend. (Clarified 2026-12-14 for stateless NLP helper.) | Keeps schema, auth, RBAC, and business logic centralized in Django. |
+| 2026-12-09 | PostgreSQL 16 with exactly five core tables: `departments`, `users`, `faculty_profiles`, `publications`, `publication_authors`. | Keeps the domain model focused and avoids extra workflow/audit tables. |
+| 2026-12-09 | Email/password JWT authentication with `djangorestframework-simplejwt`. | Single authentication authority in Django. |
+| 2026-12-09 | Stored roles are `FACULTY`, `DEPT_ADMIN`, `SUPER_ADMIN`; public access is unauthenticated read-only. | Keeps public visitors out of the stored role model. |
+| 2026-12-09 | One canonical `Publication` record shared across DDU co-authors with independent `PublicationAuthor` associations. | Prevents duplicated metadata and lets each faculty member control their own profile visibility. |
+| 2026-12-09 | Association states are `PENDING`, `APPROVED`, `REJECTED`, plus `is_removed`. | No `LEGACY_IMPORTED` state. Public profile visibility strictly requires `APPROVED` and `is_removed = False`. |
+| 2026-12-09 | *(Superseded 2026-12-17)* Associated faculty may directly edit shared publication metadata. | Superseded in Batch 2: canonical metadata editing is now restricted to `DEPT_ADMIN` (department-exclusive) and `SUPER_ADMIN`. |
+| 2026-12-09 | Google Scholar is primary discovery source (permitted exports/imports or official URLs only); OpenAlex and Crossref are secondary metadata sources. | Compliant access without CAPTCHA or auth-control bypass. |
+| 2026-12-09 | Keep `source_url`, `paper_url`, and `metadata_source` distinct. | Separates discovery provenance, paper destination, and source type. |
+| 2026-12-10 | Store `normalized_doi` (partial unique) and `normalized_title` (`(normalized_title, publication_year)` index). | Supports exact DOI and title+year candidate matching without extra tables. |
+| 2026-12-10 | Discovery must preserve `is_removed = TRUE`; only the faculty member can restore a hidden association. | Rediscovery must not override an explicit profile-hide decision. |
+| 2026-12-10 | Orphaned publication cleanup is deferred; retain publications with no active/visible faculty associations. | Preserves central records without premature deletion rules. |
+| 2026-12-10 | Defer Redis/Celery, `pgvector`, `pg_trgm`, embeddings, semantic search, LLM Q&A/RAG, citation metrics, and extra workflow/audit tables. | Avoids premature infrastructure and keeps focus on core repository correctness. |
+| 2026-12-11 | Implement 4-tier deduplication classifier and `SUPER_ADMIN`-confirmed `POST /api/v1/publications/merge/` within the 5-table schema. | Enables safe, state-preserving merges while prohibiting automatic fuzzy merging. |
+| 2026-12-14 | Permit a stateless, optional FastAPI NLP helper (`nlp-service`, internal port `8001`) called by Django over HTTP with deterministic fallback. | Provides advisory author-matching and topic-extraction suggestions with zero DB credentials or canonical DB access. |
+| 2026-12-16 | Separate Unclaim/Reject (release slot + record structured `unclaimed_faculty_ids` suppression) from Hide (`is_removed=True`), with original-position-only `re-add/` and unclaimed-slot `correct-position/`. | Prevents discovery from re-attributing rejected/unclaimed papers while keeping hidden papers owned; avoids extra tables (`PublicationAuthor.unclaimed_faculty_ids` + `updated_by` only). |
+| 2026-12-17 | Restrict canonical publication metadata edits (`PATCH /api/v1/publications/<pk>/` and `/admin/<pk>/`) to `DEPT_ADMIN` (department-exclusive: ≥1 linked faculty in admin's dept, 0 in other depts) and `SUPER_ADMIN` (supersedes 2026-12-09 faculty metadata editing). | Protects shared canonical metadata and author lists from conflicting co-author edits; faculty retain self-service association lifecycle actions (`approve`, `reject`, `remove`, `restore`, `unclaim`, `re-add`, `correct-position`). |
+| 2026-12-17 | Admin release, reassign, and swap record `UNCLAIMED` suppression on vacated source slots, while `get_faculty_dismissed_queryset()` excludes publications where the faculty already holds another association (`Exists`/`OuterRef`). | Prevents discovery from restoring old vacated slots while avoiding misleading "Rejected & Unclaimed" entries after admin position corrections. |
 
-## Superseded decisions
+## Superseded Proposals
 
-The earlier proposal describing FastAPI with direct read-only PostgreSQL access, asymmetric JWT sharing with FastAPI, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pgvector`, `pg_trgm`, and additional ingestion/provenance tables remains superseded and is not part of the architecture (whereas the stateless, DB-free FastAPI NLP helper on port `8001` is approved as of 2026-12-14). Do not implement those superseded items unless they are explicitly reconsidered and approved.
+Earlier proposals describing FastAPI with direct read-only PostgreSQL access, asymmetric JWT sharing with FastAPI, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pgvector`, `pg_trgm`, and additional ingestion/provenance tables remain superseded and must not be implemented without explicit approval.
