@@ -8,7 +8,7 @@ from django.core.exceptions import ObjectDoesNotExist
 from django.db import IntegrityError, transaction
 from django.db.models import Max, Prefetch, Q
 from rest_framework import status as drf_status
-from rest_framework.exceptions import APIException, NotFound, ValidationError
+from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
 
 
 class ConflictError(APIException):
@@ -165,6 +165,38 @@ def filter_public_publications_queryset(queryset, params, *, enforce_public_visi
             except ValueError as exc:
                 raise ValidationError({"faculty": "faculty must be a valid UUID."}) from exc
         queryset = queryset.filter(**author_filter).distinct()
+
+    if not enforce_public_visibility:
+        visibility = (params.get("visibility") or "").strip().upper()
+        if visibility:
+            public_pub_q = Q(
+                authors__approval_status=ApprovalStatus.APPROVED,
+                authors__is_removed=False,
+                authors__faculty__is_active=True,
+                authors__faculty__user__is_active=True,
+                authors__faculty__department__is_active=True,
+            )
+            if visibility == "PUBLIC":
+                queryset = queryset.filter(public_pub_q).distinct()
+            elif visibility == "NON_PUBLIC":
+                queryset = queryset.exclude(public_pub_q).distinct()
+            else:
+                raise ValidationError({"visibility": "Invalid visibility. Allowed values: PUBLIC, NON_PUBLIC."})
+
+        assoc_status = (params.get("approval_status") or "").strip().upper()
+        if assoc_status:
+            if assoc_status == "UNCLAIMED":
+                queryset = queryset.filter(authors__faculty__isnull=True).distinct()
+            elif assoc_status in ApprovalStatus.values:
+                queryset = queryset.filter(authors__approval_status=assoc_status).distinct()
+            else:
+                raise ValidationError(
+                    {
+                        "approval_status": (
+                            f"Invalid approval_status. Allowed values: {', '.join(ApprovalStatus.values)}, UNCLAIMED."
+                        )
+                    }
+                )
 
     return queryset
 
@@ -854,12 +886,489 @@ def readd_dismissed_publication(
         raise
 
 
+def get_admin_publications_queryset(user):
+    """Return canonical publications visible to SUPER_ADMIN or department-exclusive to DEPT_ADMIN."""
+    from accounts.models import UserRole
+
+    from .models import PublicationAuthor
+
+    base_qs = get_canonical_publications_queryset()
+    if user.role == UserRole.SUPER_ADMIN:
+        return base_qs
+    if user.role == UserRole.DEPT_ADMIN and user.department_id is not None:
+        other_dept_pub_ids = (
+            PublicationAuthor.objects.filter(faculty__isnull=False)
+            .exclude(faculty__department_id=user.department_id)
+            .values_list("publication_id", flat=True)
+        )
+        return (
+            base_qs.filter(authors__faculty__department_id=user.department_id)
+            .exclude(id__in=other_dept_pub_ids)
+            .distinct()
+        )
+    return base_qs.none()
+
+
+def assert_admin_can_manage_publication(user, locked_authors: list) -> None:
+    """Enforce SUPER_ADMIN global scope or DEPT_ADMIN department-exclusive publication scope."""
+    from accounts.models import UserRole
+    from faculty.models import FacultyProfile
+
+    if user.role == UserRole.SUPER_ADMIN:
+        return
+    if user.role != UserRole.DEPT_ADMIN or user.department_id is None:
+        raise PermissionDenied("Administrator privileges are required.")
+
+    faculty_ids = [row.faculty_id for row in locked_authors if row.faculty_id is not None]
+    if not faculty_ids:
+        raise PermissionDenied(
+            "Department admins cannot manage publications with no associated faculty. Super Admin is required."
+        )
+    linked_dept_ids = set(
+        FacultyProfile.objects.filter(id__in=faculty_ids).values_list("department_id", flat=True)
+    )
+    if linked_dept_ids != {user.department_id}:
+        if user.department_id in linked_dept_ids:
+            raise PermissionDenied(
+                "This publication has co-authors outside your department. Super Admin is required."
+            )
+        raise PermissionDenied("You do not have permission to manage publications outside your department.")
+
+
+def _lock_publication_for_admin(publication_id, actor_user):
+    """Lock Publication first, then ordered PublicationAuthor rows, and enforce admin scope."""
+    from .models import Publication, PublicationAuthor
+
+    locked_pub = Publication.objects.select_for_update().filter(pk=publication_id).first()
+    if locked_pub is None:
+        raise NotFound("Publication not found.")
+
+    locked_authors = list(
+        PublicationAuthor.objects.select_for_update()
+        .filter(publication=locked_pub)
+        .order_by("id")
+    )
+    assert_admin_can_manage_publication(actor_user, locked_authors)
+    return locked_pub, locked_authors
+
+
+def _resequence_authors_locked(locked_pub, ordered_authors: list) -> None:
+    """Atomically resequence ordered_authors to 1..N using temporary positive offsets."""
+    from .models import PublicationAuthor
+
+    if not ordered_authors:
+        return
+    max_existing = max(row.author_position for row in ordered_authors)
+    offset = max(max_existing, len(ordered_authors)) + 10
+
+    # Shift to non-conflicting positive positions first because uq_pub_author_position is IMMEDIATE.
+    for idx, row in enumerate(ordered_authors, start=1):
+        temp_pos = offset + idx
+        if row.author_position != temp_pos:
+            PublicationAuthor.objects.filter(pk=row.pk).update(author_position=temp_pos)
+
+    for idx, row in enumerate(ordered_authors, start=1):
+        PublicationAuthor.objects.filter(pk=row.pk).update(author_position=idx)
+        row.author_position = idx
+
+
+def admin_add_publication_author(*, publication_id, author_name: str, actor_user):
+    """Add a new unclaimed canonical author position at the end of the publication's author list."""
+    from .models import PublicationAuthor
+
+    cleaned_name = (author_name or "").strip()
+    if not cleaned_name:
+        raise ValidationError({"author_name": "author_name cannot be blank."})
+    if len(cleaned_name) > 200:
+        raise ValidationError({"author_name": "author_name exceeds 200 characters."})
+
+    try:
+        with transaction.atomic():
+            locked_pub, locked_authors = _lock_publication_for_admin(publication_id, actor_user)
+            next_pos = max((row.author_position for row in locked_authors), default=0) + 1
+            created = PublicationAuthor.objects.create(
+                publication=locked_pub,
+                faculty=None,
+                author_name=cleaned_name,
+                author_position=next_pos,
+                approval_status=None,
+                is_removed=False,
+                updated_by=actor_user,
+            )
+            locked_pub.last_updated_by = actor_user
+            locked_pub.save(update_fields=["last_updated_by", "updated_at"])
+            return created
+    except IntegrityError as exc:
+        if _get_constraint_name(exc) == "uq_pub_author_position":
+            raise ConflictError(
+                {"author_position": "Concurrent update modified author positions. Refresh and try again."}
+            ) from exc
+        raise
+
+
+def admin_edit_publication_author_name(*, publication_id, author_id, author_name: str, actor_user):
+    """Update canonical author_name for a slot while preserving any faculty association."""
+    cleaned_name = (author_name or "").strip()
+    if not cleaned_name:
+        raise ValidationError({"author_name": "author_name cannot be blank."})
+    if len(cleaned_name) > 200:
+        raise ValidationError({"author_name": "author_name exceeds 200 characters."})
+
+    with transaction.atomic():
+        locked_pub, locked_authors = _lock_publication_for_admin(publication_id, actor_user)
+        target_row = next((row for row in locked_authors if str(row.id) == str(author_id)), None)
+        if target_row is None:
+            raise NotFound("Author position not found on this publication.")
+        target_row.author_name = cleaned_name
+        target_row.updated_by = actor_user
+        target_row.save(update_fields=["author_name", "updated_by", "updated_at"])
+        locked_pub.last_updated_by = actor_user
+        locked_pub.save(update_fields=["last_updated_by", "updated_at"])
+        return target_row
+
+
+def admin_delete_unclaimed_author(*, publication_id, author_id, actor_user):
+    """Delete an unclaimed author position and resequence remaining positions 1..N."""
+    with transaction.atomic():
+        locked_pub, locked_authors = _lock_publication_for_admin(publication_id, actor_user)
+        target_row = next((row for row in locked_authors if str(row.id) == str(author_id)), None)
+        if target_row is None:
+            raise NotFound("Author position not found on this publication.")
+        if target_row.faculty_id is not None:
+            raise ConflictError(
+                {
+                    "author": (
+                        "Cannot delete a claimed author position. Release or reassign the faculty association first."
+                    )
+                }
+            )
+        remaining = sorted(
+            [row for row in locked_authors if row.id != target_row.id],
+            key=lambda r: r.author_position,
+        )
+        if not remaining:
+            raise ValidationError(
+                {"author": "A canonical publication must retain at least one author position."}
+            )
+        target_row.delete()
+        _resequence_authors_locked(locked_pub, remaining)
+        locked_pub.last_updated_by = actor_user
+        locked_pub.save(update_fields=["last_updated_by", "updated_at"])
+
+
+def admin_reorder_publication_authors(*, publication_id, author_ids: list, actor_user):
+    """Atomically reorder all existing author slots for a publication."""
+    try:
+        with transaction.atomic():
+            locked_pub, locked_authors = _lock_publication_for_admin(publication_id, actor_user)
+            row_by_id = {str(row.id): row for row in locked_authors}
+            normalized_ids = [str(aid) for aid in author_ids]
+
+            if len(normalized_ids) != len(set(normalized_ids)):
+                raise ValidationError({"author_ids": "Duplicate author IDs are not permitted."})
+            if set(normalized_ids) != set(row_by_id.keys()):
+                raise ValidationError(
+                    {"author_ids": "author_ids must be an exact permutation of all authors on this publication."}
+                )
+
+            ordered_rows = [row_by_id[aid] for aid in normalized_ids]
+            _resequence_authors_locked(locked_pub, ordered_rows)
+            for row in ordered_rows:
+                row.updated_by = actor_user
+                row.save(update_fields=["updated_by", "updated_at"])
+            locked_pub.last_updated_by = actor_user
+            locked_pub.save(update_fields=["last_updated_by", "updated_at"])
+            return ordered_rows
+    except IntegrityError as exc:
+        if _get_constraint_name(exc) == "uq_pub_author_position":
+            raise ConflictError(
+                {"author_ids": "Concurrent update conflicted with author positions. Refresh and try again."}
+            ) from exc
+        raise
+
+
+def admin_assign_faculty_to_author(*, publication_id, author_id, faculty_profile_id, actor_user):
+    """Assign an active faculty profile to an unclaimed slot as APPROVED."""
+    from accounts.models import UserRole
+    from faculty.models import FacultyProfile
+
+    from .models import ApprovalStatus
+
+    try:
+        with transaction.atomic():
+            locked_pub, locked_authors = _lock_publication_for_admin(publication_id, actor_user)
+            target_row = next((row for row in locked_authors if str(row.id) == str(author_id)), None)
+            if target_row is None:
+                raise NotFound("Author position not found on this publication.")
+
+            faculty = (
+                FacultyProfile.objects.select_related("department", "user")
+                .filter(pk=faculty_profile_id)
+                .first()
+            )
+            if faculty is None:
+                raise NotFound("Faculty profile not found.")
+            if not faculty.is_active or not faculty.user.is_active:
+                raise ValidationError({"faculty_profile_id": "Cannot assign an inactive faculty profile."})
+            if actor_user.role == UserRole.DEPT_ADMIN and faculty.department_id != actor_user.department_id:
+                raise PermissionDenied("Department admins can only assign faculty from their own department.")
+
+            if target_row.faculty_id is not None:
+                raise ConflictError(
+                    {"author": "This author position is already claimed. Release or swap it instead."}
+                )
+
+            existing_other = next(
+                (row for row in locked_authors if row.faculty_id == faculty.id),
+                None,
+            )
+            if existing_other is not None:
+                raise ConflictError(
+                    {"faculty_profile_id": "This faculty member is already associated with another position on this publication."}
+                )
+
+            remove_faculty_suppression(target_row, faculty.id)
+            target_row.faculty = faculty
+            target_row.approval_status = ApprovalStatus.APPROVED
+            target_row.is_removed = False
+            target_row.updated_by = actor_user
+            target_row.save(
+                update_fields=[
+                    "faculty",
+                    "approval_status",
+                    "is_removed",
+                    "unclaimed_faculty_ids",
+                    "updated_by",
+                    "updated_at",
+                ]
+            )
+            locked_pub.last_updated_by = actor_user
+            locked_pub.save(update_fields=["last_updated_by", "updated_at"])
+            return target_row
+    except IntegrityError as exc:
+        constraint = _get_constraint_name(exc)
+        if constraint in {"uq_pub_author_faculty", "uq_pub_author_position"}:
+            raise ConflictError(
+                {"author": "Concurrent update modified this association. Refresh and try again."}
+            ) from exc
+        raise
+
+
+def admin_release_faculty_from_author(*, publication_id, author_id, actor_user):
+    """Release a faculty association from a slot while preserving the canonical author slot."""
+    with transaction.atomic():
+        locked_pub, locked_authors = _lock_publication_for_admin(publication_id, actor_user)
+        target_row = next((row for row in locked_authors if str(row.id) == str(author_id)), None)
+        if target_row is None:
+            raise NotFound("Author position not found on this publication.")
+        if target_row.faculty_id is None:
+            raise ValidationError({"author": "This author position is already unclaimed."})
+
+        target_row.faculty = None
+        target_row.approval_status = None
+        target_row.is_removed = False
+        target_row.updated_by = actor_user
+        target_row.save(
+            update_fields=["faculty", "approval_status", "is_removed", "updated_by", "updated_at"]
+        )
+        locked_pub.last_updated_by = actor_user
+        locked_pub.save(update_fields=["last_updated_by", "updated_at"])
+        return target_row
+
+
+def admin_reassign_faculty_author(*, publication_id, source_author_id, target_author_id, actor_user):
+    """Move an existing faculty association from source_author_id to an unclaimed target_author_id."""
+    try:
+        with transaction.atomic():
+            locked_pub, locked_authors = _lock_publication_for_admin(publication_id, actor_user)
+            source_row = next((row for row in locked_authors if str(row.id) == str(source_author_id)), None)
+            target_row = next((row for row in locked_authors if str(row.id) == str(target_author_id)), None)
+            if source_row is None or target_row is None:
+                raise NotFound("Author position not found on this publication.")
+            if source_row.id == target_row.id:
+                return target_row
+            if source_row.faculty_id is None:
+                raise ValidationError({"source_author_id": "Source author position has no faculty association."})
+            if target_row.faculty_id is not None:
+                raise ConflictError({"target_author_id": "Target author position is already occupied."})
+
+            moving_faculty = source_row.faculty
+            saved_status = source_row.approval_status
+            saved_removed = source_row.is_removed
+
+            source_row.faculty = None
+            source_row.approval_status = None
+            source_row.is_removed = False
+            source_row.updated_by = actor_user
+            source_row.save(
+                update_fields=["faculty", "approval_status", "is_removed", "updated_by", "updated_at"]
+            )
+
+            remove_faculty_suppression(target_row, moving_faculty.id)
+            target_row.faculty = moving_faculty
+            target_row.approval_status = saved_status
+            target_row.is_removed = saved_removed
+            target_row.updated_by = actor_user
+            target_row.save(
+                update_fields=[
+                    "faculty",
+                    "approval_status",
+                    "is_removed",
+                    "unclaimed_faculty_ids",
+                    "updated_by",
+                    "updated_at",
+                ]
+            )
+            locked_pub.last_updated_by = actor_user
+            locked_pub.save(update_fields=["last_updated_by", "updated_at"])
+            return target_row
+    except IntegrityError as exc:
+        constraint = _get_constraint_name(exc)
+        if constraint in {"uq_pub_author_faculty", "uq_pub_author_position"}:
+            raise ConflictError(
+                {"target_author_id": "Concurrent update modified this association. Refresh and try again."}
+            ) from exc
+        raise
+
+
+def admin_swap_faculty_authors(*, publication_id, author_id_a, author_id_b, actor_user):
+    """Atomically swap two claimed faculty associations between two slots on the same publication."""
+    if str(author_id_a) == str(author_id_b):
+        raise ValidationError({"author_id_b": "Select two distinct author positions to swap."})
+
+    try:
+        with transaction.atomic():
+            locked_pub, locked_authors = _lock_publication_for_admin(publication_id, actor_user)
+            row_a = next((row for row in locked_authors if str(row.id) == str(author_id_a)), None)
+            row_b = next((row for row in locked_authors if str(row.id) == str(author_id_b)), None)
+            if row_a is None or row_b is None:
+                raise NotFound("Author position not found on this publication.")
+            if row_a.faculty_id is None or row_b.faculty_id is None:
+                raise ValidationError(
+                    {"author_id_a": "Both author positions must be claimed to perform a swap."}
+                )
+
+            fac_a, status_a, rem_a = row_a.faculty, row_a.approval_status, row_a.is_removed
+            fac_b, status_b, rem_b = row_b.faculty, row_b.approval_status, row_b.is_removed
+
+            # Clear both rows first so uq_pub_author_faculty and chk_pub_author_faculty_approval stay valid.
+            for r in (row_a, row_b):
+                r.faculty = None
+                r.approval_status = None
+                r.is_removed = False
+                r.updated_by = actor_user
+                r.save(update_fields=["faculty", "approval_status", "is_removed", "updated_by", "updated_at"])
+
+            remove_faculty_suppression(row_a, fac_b.id)
+            row_a.faculty = fac_b
+            row_a.approval_status = status_b
+            row_a.is_removed = rem_b
+            row_a.updated_by = actor_user
+            row_a.save(
+                update_fields=[
+                    "faculty",
+                    "approval_status",
+                    "is_removed",
+                    "unclaimed_faculty_ids",
+                    "updated_by",
+                    "updated_at",
+                ]
+            )
+
+            remove_faculty_suppression(row_b, fac_a.id)
+            row_b.faculty = fac_a
+            row_b.approval_status = status_a
+            row_b.is_removed = rem_a
+            row_b.updated_by = actor_user
+            row_b.save(
+                update_fields=[
+                    "faculty",
+                    "approval_status",
+                    "is_removed",
+                    "unclaimed_faculty_ids",
+                    "updated_by",
+                    "updated_at",
+                ]
+            )
+            locked_pub.last_updated_by = actor_user
+            locked_pub.save(update_fields=["last_updated_by", "updated_at"])
+            return row_a, row_b
+    except IntegrityError as exc:
+        constraint = _get_constraint_name(exc)
+        if constraint in {"uq_pub_author_faculty", "uq_pub_author_position"}:
+            raise ConflictError(
+                {"author_id_a": "Concurrent update conflicted with this swap. Refresh and try again."}
+            ) from exc
+        raise
+
+
+def admin_update_association_status(*, publication_id, author_id, action: str, actor_user):
+    """Explicit admin approval/rejection/hide/restore on a claimed slot within admin scope."""
+    from .models import ApprovalStatus
+
+    clean_action = (action or "").strip().upper()
+    if clean_action not in {"APPROVE", "REJECT", "HIDE", "RESTORE"}:
+        raise ValidationError({"action": "action must be one of APPROVE, REJECT, HIDE, RESTORE."})
+
+    with transaction.atomic():
+        locked_pub, locked_authors = _lock_publication_for_admin(publication_id, actor_user)
+        target_row = next((row for row in locked_authors if str(row.id) == str(author_id)), None)
+        if target_row is None:
+            raise NotFound("Author position not found on this publication.")
+        if target_row.faculty_id is None:
+            raise ValidationError({"author": "Cannot change association status on an unclaimed position."})
+
+        if clean_action == "APPROVE":
+            if target_row.is_removed:
+                raise ValidationError({"is_removed": "Restore hidden association before approving."})
+            target_row.approval_status = ApprovalStatus.APPROVED
+        elif clean_action == "REJECT":
+            if target_row.is_removed:
+                raise ValidationError({"is_removed": "Restore hidden association before rejecting."})
+            if target_row.approval_status != ApprovalStatus.PENDING:
+                raise ValidationError({"approval_status": "Only PENDING associations can be rejected."})
+            add_faculty_suppression(target_row, target_row.faculty_id, action="REJECTED")
+            target_row.faculty = None
+            target_row.approval_status = None
+            target_row.is_removed = False
+        elif clean_action == "HIDE":
+            target_row.is_removed = True
+        elif clean_action == "RESTORE":
+            target_row.is_removed = False
+
+        target_row.updated_by = actor_user
+        target_row.save(
+            update_fields=[
+                "faculty",
+                "approval_status",
+                "is_removed",
+                "unclaimed_faculty_ids",
+                "updated_by",
+                "updated_at",
+            ]
+        )
+        locked_pub.last_updated_by = actor_user
+        locked_pub.save(update_fields=["last_updated_by", "updated_at"])
+        return target_row
+
+
 __all__ = [
     "ConflictError",
+    "admin_add_publication_author",
+    "admin_assign_faculty_to_author",
+    "admin_delete_unclaimed_author",
+    "admin_edit_publication_author_name",
+    "admin_reassign_faculty_author",
+    "admin_release_faculty_from_author",
+    "admin_reorder_publication_authors",
+    "admin_swap_faculty_authors",
+    "admin_update_association_status",
     "approve_faculty_association",
+    "assert_admin_can_manage_publication",
     "correct_faculty_author_position",
     "create_manual_publication",
     "filter_public_publications_queryset",
+    "get_admin_publications_queryset",
     "get_canonical_publications_queryset",
     "get_faculty_associations_queryset",
     "get_faculty_dismissed_queryset",

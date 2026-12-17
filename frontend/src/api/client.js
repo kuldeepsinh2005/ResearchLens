@@ -217,6 +217,26 @@ export const publicationsApi = {
   getPublicDetail: (id) => apiRequest(`/publications/${id}/`),
   listAdmin: (params = {}) => apiRequest(`/publications/admin/${toQueryString(params)}`, { auth: true }),
   getAdminDetail: (id) => apiRequest(`/publications/admin/${id}/`, { auth: true }),
+  updateAdminMetadata: (id, payload) =>
+    apiRequest(`/publications/admin/${id}/`, { method: "PATCH", body: payload, auth: true }),
+  adminAddAuthor: (pubId, payload) =>
+    apiRequest(`/publications/admin/${pubId}/authors/add/`, { method: "POST", body: payload, auth: true }),
+  adminEditAuthorName: (pubId, authorId, payload) =>
+    apiRequest(`/publications/admin/${pubId}/authors/${authorId}/`, { method: "PATCH", body: payload, auth: true }),
+  adminDeleteAuthor: (pubId, authorId) =>
+    apiRequest(`/publications/admin/${pubId}/authors/${authorId}/`, { method: "DELETE", auth: true }),
+  adminReorderAuthors: (pubId, payload) =>
+    apiRequest(`/publications/admin/${pubId}/authors/reorder/`, { method: "POST", body: payload, auth: true }),
+  adminAssignAuthor: (pubId, authorId, payload) =>
+    apiRequest(`/publications/admin/${pubId}/authors/${authorId}/assign/`, { method: "POST", body: payload, auth: true }),
+  adminReleaseAuthor: (pubId, authorId) =>
+    apiRequest(`/publications/admin/${pubId}/authors/${authorId}/release/`, { method: "POST", auth: true }),
+  adminReassignAuthor: (pubId, authorId, payload) =>
+    apiRequest(`/publications/admin/${pubId}/authors/${authorId}/reassign/`, { method: "POST", body: payload, auth: true }),
+  adminSwapAuthors: (pubId, payload) =>
+    apiRequest(`/publications/admin/${pubId}/authors/swap/`, { method: "POST", body: payload, auth: true }),
+  adminUpdateAuthorStatus: (pubId, authorId, payload) =>
+    apiRequest(`/publications/admin/${pubId}/authors/${authorId}/status/`, { method: "POST", body: payload, auth: true }),
   updateMetadata: (id, payload) =>
     apiRequest(`/publications/${id}/`, { method: "PATCH", body: payload, auth: true }),
   approveAssociation: (id) =>

@@ -286,14 +286,30 @@ class Batch4EndToEndLifecycleTests(TestCase):
         # Now remove C again to test re-import preservation of is_removed=True
         self.assertEqual(self.client.post(f"/api/v1/publications/{pub_id}/association/remove/").status_code, 200)
 
-        # A edits canonical metadata manually
+        # Faculty A cannot edit canonical metadata directly -> 403; Dept Admin edits canonical metadata
         self.client.force_authenticate(user=user_a)
+        self.assertEqual(
+            self.client.patch(
+                f"/api/v1/publications/{pub_id}/",
+                {"title": "Faculty Should Be Blocked"},
+                format="json",
+            ).status_code,
+            403,
+        )
+        dept_admin = User.objects.create_user(
+            email="e2e.deptadmin@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.DEPT_ADMIN,
+            department=self.dept_ce,
+        )
+        self.client.force_authenticate(user=dept_admin)
         patch_res = self.client.patch(
             f"/api/v1/publications/{pub_id}/",
             {"title": "Manually Corrected Title", "venue_name": "Curated Journal"},
             format="json",
         )
         self.assertEqual(patch_res.status_code, 200)
+        self.client.force_authenticate(user=user_a)
 
         # Repeat discovery import with stale metadata -> preserves all states and curated metadata
         reimport_res = self.client.post(

@@ -360,11 +360,18 @@ class Module4PublicationAndAssociationAPITests(TestCase):
             403,
         )
 
-        # Associated Faculty B (even while PENDING or REJECTED or removed) can edit shared metadata
+        # Associated Faculty B (even while APPROVED/PENDING/REJECTED/removed) CANNOT edit shared canonical metadata -> 403
         self.link_b.approval_status = ApprovalStatus.REJECTED
         self.link_b.is_removed = True
         self.link_b.save()
         self.client.force_authenticate(user=self.user_b)
+        self.assertEqual(
+            self.client.patch(f"/api/v1/publications/{self.pub.id}/", {"title": "Faculty Edit"}, format="json").status_code,
+            403,
+        )
+
+        # Department Admin for the publication's department CAN edit shared canonical metadata
+        self.client.force_authenticate(user=self.dept_admin)
 
         # Disallowed protected fields -> 400 with zero DB changes
         bad_patch = self.client.patch(
@@ -396,7 +403,7 @@ class Module4PublicationAndAssociationAPITests(TestCase):
         self.assertEqual(self.pub.normalized_title, "multi author systems study revised")
         self.assertEqual(self.pub.normalized_doi, "10.1109/shared.2025.99")
         self.assertEqual(self.pub.abstract, "Initial abstract")  # untouched field preserved
-        self.assertEqual(self.pub.last_updated_by_id, self.user_b.id)
+        self.assertEqual(self.pub.last_updated_by_id, self.dept_admin.id)
 
         # Reflects across co-author A's association & public profile
         self.link_a.approval_status = ApprovalStatus.APPROVED
@@ -409,7 +416,7 @@ class Module4PublicationAndAssociationAPITests(TestCase):
         self.assertTrue(Publication.objects.filter(pk=self.pub.id).exists())
 
     def test_publication_year_validation_normalized_protection_and_db_collision(self):
-        self.client.force_authenticate(user=self.user_a)
+        self.client.force_authenticate(user=self.dept_admin)
 
         # Invalid years rejected (0, negative, non-int); year 1 and modern year accepted
         for bad_year in (0, -5, "abc"):
@@ -2517,12 +2524,17 @@ class Module7PublicationSearchAndFilterTests(TestCase):
             )
             self.assertEqual(res_man_bad.status_code, 400)
 
+            admin_user = User.objects.filter(role=UserRole.SUPER_ADMIN).first() or User.objects.create_user(
+                email="m7.super@ddu.ac.in", password="Password123!", role=UserRole.SUPER_ADMIN
+            )
+            self.client.force_authenticate(user=admin_user)
             res_patch_bad = self.client.patch(
                 f"/api/v1/publications/{self.pub1.id}/",
                 {"title": bad_title},
                 format="json",
             )
             self.assertEqual(res_patch_bad.status_code, 400)
+            self.client.force_authenticate(user=self.user_ce)
 
         self.pub1.refresh_from_db()
         self.assertEqual(self.pub1.title, "Graph Neural Networks for Security")
@@ -4015,13 +4027,13 @@ class Batch1AssociationLifecycleAndSuppressionTests(TestCase):
         for author in item["publication"]["authors"]:
             self.assertNotIn("unclaimed_faculty_ids", author)
 
-        # Faculty cannot modify unclaimed_faculty_ids via publication metadata PATCH (20)
+        # Faculty cannot modify unclaimed_faculty_ids or canonical metadata via publication PATCH (20)
         patch_res = self.client.patch(
             f"/api/v1/publications/{self.pub.id}/",
             {"unclaimed_faculty_ids": []},
             format="json",
         )
-        self.assertEqual(patch_res.status_code, 400)
+        self.assertEqual(patch_res.status_code, 403)
 
 
 class Batch1ConcurrencyTests(TransactionTestCase):

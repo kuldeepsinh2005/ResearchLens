@@ -280,15 +280,20 @@ class Phase12RichDetailAndMetadataPreservationTests(TestCase):
             is_removed=False,
         )
 
-        # Unauthenticated -> 401; FACULTY & DEPT_ADMIN -> 403
+        # Unauthenticated -> 401; FACULTY -> 403; DEPT_ADMIN -> 200 (department-scoped)
         self.assertEqual(self.client.get("/api/v1/publications/admin/").status_code, 401)
-        for non_super in (self.user_app, dept_admin):
-            self.client.force_authenticate(user=non_super)
-            self.assertEqual(self.client.get("/api/v1/publications/admin/").status_code, 403)
-            self.assertEqual(
-                self.client.get(f"/api/v1/publications/admin/{hidden_pub.id}/").status_code,
-                403,
-            )
+        self.client.force_authenticate(user=self.user_app)
+        self.assertEqual(self.client.get("/api/v1/publications/admin/").status_code, 403)
+        self.assertEqual(
+            self.client.get(f"/api/v1/publications/admin/{hidden_pub.id}/").status_code,
+            403,
+        )
+        self.client.force_authenticate(user=dept_admin)
+        self.assertEqual(self.client.get("/api/v1/publications/admin/").status_code, 200)
+        self.assertEqual(
+            self.client.get(f"/api/v1/publications/admin/{hidden_pub.id}/").status_code,
+            200,
+        )
 
         # SUPER_ADMIN can search and inspect non-public canonical publication via ?q=, ?department=, and ?faculty=
         self.client.force_authenticate(user=super_admin)

@@ -246,6 +246,166 @@ class FacultyDismissedPublicationSerializer(serializers.ModelSerializer):
         return True
 
 
+class AdminAuthorSerializer(serializers.ModelSerializer):
+    """Admin-only ordered author serializer exposing slot ID, occupancy, and association state."""
+
+    is_claimed = serializers.SerializerMethodField()
+    faculty = serializers.SerializerMethodField()
+    is_publicly_visible = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = PublicationAuthor
+        fields = (
+            "id",
+            "author_name",
+            "author_position",
+            "is_claimed",
+            "faculty",
+            "approval_status",
+            "is_removed",
+            "is_publicly_visible",
+            "updated_at",
+        )
+        read_only_fields = fields
+
+    def get_is_claimed(self, obj: PublicationAuthor) -> bool:
+        return obj.faculty_id is not None
+
+    def get_faculty(self, obj: PublicationAuthor) -> dict | None:
+        if obj.faculty_id is None:
+            return None
+        fac = obj.faculty
+        return {
+            "id": str(fac.id),
+            "full_name": fac.full_name,
+            "designation": fac.designation,
+            "department_id": str(fac.department_id),
+            "department_code": fac.department.code,
+            "department_name": fac.department.name,
+            "is_active": fac.is_active,
+        }
+
+
+class AdminPublicationSerializer(serializers.ModelSerializer):
+    """Admin-only canonical publication serializer with full author/association details and scope flags."""
+
+    authors = AdminAuthorSerializer(many=True, read_only=True)
+    departments = serializers.SerializerMethodField()
+    is_cross_department = serializers.SerializerMethodField()
+    is_manageable = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Publication
+        fields = (
+            "id",
+            "title",
+            "doi",
+            "abstract",
+            "publication_year",
+            "publication_date",
+            "venue_name",
+            "venue_type",
+            "publisher",
+            "keywords",
+            "paper_url",
+            "source_url",
+            "metadata_source",
+            "authors",
+            "departments",
+            "is_cross_department",
+            "is_manageable",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = fields
+
+    def get_departments(self, obj: Publication) -> list[dict]:
+        seen = {}
+        for link in sorted(obj.authors.all(), key=lambda a: a.author_position):
+            if link.faculty_id is not None:
+                dept = link.faculty.department
+                if dept.id not in seen:
+                    seen[dept.id] = {
+                        "id": str(dept.id),
+                        "code": dept.code,
+                        "name": dept.name,
+                    }
+        return list(seen.values())
+
+    def get_is_cross_department(self, obj: Publication) -> bool:
+        dept_ids = {
+            link.faculty.department_id
+            for link in obj.authors.all()
+            if link.faculty_id is not None
+        }
+        return len(dept_ids) > 1
+
+    def get_is_manageable(self, obj: Publication) -> bool:
+        from accounts.models import UserRole
+
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if not user or not user.is_authenticated:
+            return False
+        if user.role == UserRole.SUPER_ADMIN:
+            return True
+        if user.role != UserRole.DEPT_ADMIN or user.department_id is None:
+            return False
+        dept_ids = {
+            link.faculty.department_id
+            for link in obj.authors.all()
+            if link.faculty_id is not None
+        }
+        return dept_ids == {user.department_id}
+
+
+class AdminAuthorNameSerializer(serializers.Serializer):
+    """Validate canonical author_name for admin add/edit."""
+
+    author_name = serializers.CharField(required=True, allow_blank=False, max_length=200)
+
+    def validate_author_name(self, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("author_name cannot be blank.")
+        return cleaned
+
+
+class AdminAuthorReorderSerializer(serializers.Serializer):
+    """Validate ordered list of PublicationAuthor UUIDs for atomic reordering."""
+
+    author_ids = serializers.ListField(
+        child=serializers.UUIDField(),
+        required=True,
+        allow_empty=False,
+    )
+
+
+class AdminAuthorAssignSerializer(serializers.Serializer):
+    """Validate faculty_profile_id for explicit admin slot assignment."""
+
+    faculty_profile_id = serializers.UUIDField(required=True)
+
+
+class AdminAuthorReassignSerializer(serializers.Serializer):
+    """Validate target_author_id for moving a faculty association to an unclaimed slot."""
+
+    target_author_id = serializers.UUIDField(required=True)
+
+
+class AdminAuthorSwapSerializer(serializers.Serializer):
+    """Validate two author slot UUIDs for atomic faculty swap."""
+
+    author_id_a = serializers.UUIDField(required=True)
+    author_id_b = serializers.UUIDField(required=True)
+
+
+class AdminAuthorStatusSerializer(serializers.Serializer):
+    """Validate explicit admin association lifecycle action."""
+
+    action = serializers.ChoiceField(choices=["APPROVE", "REJECT", "HIDE", "RESTORE"])
+
+
 class EnrichmentSearchSerializer(serializers.Serializer):
     """Validate DOI or bibliographic query input for external enrichment search."""
 

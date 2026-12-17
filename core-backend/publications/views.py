@@ -8,7 +8,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.permissions import IsAssociatedFaculty, IsFaculty, IsSuperAdmin
+from accounts.permissions import IsDeptAdminOrSuperAdmin, IsFaculty, IsSuperAdmin
 from faculty.models import FacultyProfile
 
 from .deduplication import merge_publications
@@ -24,6 +24,13 @@ from .models import Publication
 from .providers import search_enrichment_candidates
 from .nlp_client import extract_topics
 from .serializers import (
+    AdminAuthorAssignSerializer,
+    AdminAuthorNameSerializer,
+    AdminAuthorReassignSerializer,
+    AdminAuthorReorderSerializer,
+    AdminAuthorStatusSerializer,
+    AdminAuthorSwapSerializer,
+    AdminPublicationSerializer,
     CorrectAuthorPositionSerializer,
     DiscoveryImportSerializer,
     DiscoveryPreviewSerializer,
@@ -42,10 +49,22 @@ from .serializers import (
 )
 from .services import (
     _get_constraint_name,
+    _lock_publication_for_admin,
+    admin_add_publication_author,
+    admin_assign_faculty_to_author,
+    admin_delete_unclaimed_author,
+    admin_edit_publication_author_name,
+    admin_reassign_faculty_author,
+    admin_release_faculty_from_author,
+    admin_reorder_publication_authors,
+    admin_swap_faculty_authors,
+    admin_update_association_status,
     approve_faculty_association,
+    assert_admin_can_manage_publication,
     correct_faculty_author_position,
     create_manual_publication,
     filter_public_publications_queryset,
+    get_admin_publications_queryset,
     get_canonical_publications_queryset,
     get_faculty_associations_queryset,
     get_faculty_dismissed_queryset,
@@ -73,37 +92,78 @@ class PublicationListView(generics.ListAPIView):
 
 
 class AdminPublicationListView(generics.ListAPIView):
-    """Super-Admin-only canonical publication listing (includes non-public records for merge review)."""
+    """Admin canonical publication listing scoped to SUPER_ADMIN or department-exclusive DEPT_ADMIN."""
 
-    permission_classes = [IsSuperAdmin]
-    serializer_class = PublicPublicationSerializer
+    permission_classes = [IsDeptAdminOrSuperAdmin]
+    serializer_class = AdminPublicationSerializer
 
     def get_queryset(self):
         return filter_public_publications_queryset(
-            get_canonical_publications_queryset(),
+            get_admin_publications_queryset(self.request.user),
             self.request.query_params,
             enforce_public_visibility=False,
         )
 
 
-class AdminPublicationDetailView(generics.RetrieveAPIView):
-    """Super-Admin-only canonical publication detail (includes non-public records for merge review)."""
+def _save_admin_metadata_patch(*, publication_id, request_data, actor_user, partial=True):
+    try:
+        with transaction.atomic():
+            locked_pub, _ = _lock_publication_for_admin(publication_id, actor_user)
+            serializer = PublicationMetadataUpdateSerializer(
+                locked_pub, data=request_data, partial=partial
+            )
+            serializer.is_valid(raise_exception=True)
+            publication = serializer.save(last_updated_by=actor_user)
+    except IntegrityError as exc:
+        if _get_constraint_name(exc) == "uq_publication_normalized_doi":
+            raise ValidationError({"doi": ["A publication with this normalized DOI already exists."]}) from exc
+        raise
+    return get_canonical_publications_queryset().get(pk=publication.pk)
 
-    permission_classes = [IsSuperAdmin]
-    serializer_class = PublicPublicationSerializer
+
+class AdminPublicationDetailView(generics.RetrieveUpdateAPIView):
+    """Admin canonical publication detail (GET) and metadata edit (PATCH) with strict department scoping."""
+
+    http_method_names = ["get", "patch", "head", "options"]
+    permission_classes = [IsDeptAdminOrSuperAdmin]
 
     def get_queryset(self):
         return get_canonical_publications_queryset()
 
+    def get_serializer_class(self):
+        if self.request.method == "PATCH":
+            return PublicationMetadataUpdateSerializer
+        return AdminPublicationSerializer
+
+    def retrieve(self, request, *args, **kwargs):
+        instance = self.get_object()
+        assert_admin_can_manage_publication(request.user, list(instance.authors.all()))
+        return Response(
+            AdminPublicationSerializer(instance, context={"request": request}).data
+        )
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", True)
+        instance = self.get_object()
+        publication = _save_admin_metadata_patch(
+            publication_id=instance.pk,
+            request_data=request.data,
+            actor_user=request.user,
+            partial=partial,
+        )
+        return Response(
+            AdminPublicationSerializer(publication, context={"request": request}).data
+        )
+
 
 class PublicationDetailUpdateView(generics.RetrieveUpdateAPIView):
-    """Public read-only detail (GET) and associated-faculty shared metadata edit (PATCH)."""
+    """Public read-only detail (GET) and admin-only shared metadata edit (PATCH)."""
 
     http_method_names = ["get", "patch", "head", "options"]
 
     def get_permissions(self):
         if self.request.method == "PATCH":
-            return [IsAssociatedFaculty()]
+            return [IsDeptAdminOrSuperAdmin()]
         return [AllowAny()]
 
     def get_queryset(self):
@@ -122,17 +182,151 @@ class PublicationDetailUpdateView(generics.RetrieveUpdateAPIView):
     def update(self, request, *args, **kwargs):
         partial = kwargs.pop("partial", True)
         instance = self.get_object()
-        serializer = self.get_serializer(instance, data=request.data, partial=partial)
-        serializer.is_valid(raise_exception=True)
-        try:
-            with transaction.atomic():
-                publication = serializer.save(last_updated_by=request.user)
-        except IntegrityError as exc:
-            if _get_constraint_name(exc) == "uq_publication_normalized_doi":
-                raise ValidationError({"doi": ["A publication with this normalized DOI already exists."]}) from exc
-            raise
-        publication = get_canonical_publications_queryset().get(pk=publication.pk)
+        publication = _save_admin_metadata_patch(
+            publication_id=instance.pk,
+            request_data=request.data,
+            actor_user=request.user,
+            partial=partial,
+        )
         return Response(PublicPublicationSerializer(publication).data)
+
+
+class _BaseAdminAuthorView(APIView):
+    permission_classes = [IsDeptAdminOrSuperAdmin]
+
+    def _serialize_publication(self, publication_id, request):
+        pub = get_canonical_publications_queryset().get(pk=publication_id)
+        return Response(
+            AdminPublicationSerializer(pub, context={"request": request}).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class AdminPublicationAuthorAddView(_BaseAdminAuthorView):
+    """Add a new unclaimed canonical author position to a publication."""
+
+    def post(self, request, pk):
+        serializer = AdminAuthorNameSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        admin_add_publication_author(
+            publication_id=pk,
+            author_name=serializer.validated_data["author_name"],
+            actor_user=request.user,
+        )
+        pub = get_canonical_publications_queryset().get(pk=pk)
+        return Response(
+            AdminPublicationSerializer(pub, context={"request": request}).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class AdminPublicationAuthorUpdateView(_BaseAdminAuthorView):
+    """Edit canonical author_name (PATCH) or delete an unclaimed author slot (DELETE)."""
+
+    def patch(self, request, pk, author_id):
+        serializer = AdminAuthorNameSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        admin_edit_publication_author_name(
+            publication_id=pk,
+            author_id=author_id,
+            author_name=serializer.validated_data["author_name"],
+            actor_user=request.user,
+        )
+        return self._serialize_publication(pk, request)
+
+    def delete(self, request, pk, author_id):
+        admin_delete_unclaimed_author(
+            publication_id=pk,
+            author_id=author_id,
+            actor_user=request.user,
+        )
+        return self._serialize_publication(pk, request)
+
+
+class AdminPublicationAuthorReorderView(_BaseAdminAuthorView):
+    """Atomically reorder the complete canonical author list for a publication."""
+
+    def post(self, request, pk):
+        serializer = AdminAuthorReorderSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        admin_reorder_publication_authors(
+            publication_id=pk,
+            author_ids=serializer.validated_data["author_ids"],
+            actor_user=request.user,
+        )
+        return self._serialize_publication(pk, request)
+
+
+class AdminPublicationAuthorAssignView(_BaseAdminAuthorView):
+    """Assign an active faculty profile to an unclaimed author slot."""
+
+    def post(self, request, pk, author_id):
+        serializer = AdminAuthorAssignSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        admin_assign_faculty_to_author(
+            publication_id=pk,
+            author_id=author_id,
+            faculty_profile_id=serializer.validated_data["faculty_profile_id"],
+            actor_user=request.user,
+        )
+        return self._serialize_publication(pk, request)
+
+
+class AdminPublicationAuthorReleaseView(_BaseAdminAuthorView):
+    """Release a faculty association from an author slot without deleting the slot."""
+
+    def post(self, request, pk, author_id):
+        admin_release_faculty_from_author(
+            publication_id=pk,
+            author_id=author_id,
+            actor_user=request.user,
+        )
+        return self._serialize_publication(pk, request)
+
+
+class AdminPublicationAuthorReassignView(_BaseAdminAuthorView):
+    """Move a faculty association from one author slot to another unclaimed slot."""
+
+    def post(self, request, pk, author_id):
+        serializer = AdminAuthorReassignSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        admin_reassign_faculty_author(
+            publication_id=pk,
+            source_author_id=author_id,
+            target_author_id=serializer.validated_data["target_author_id"],
+            actor_user=request.user,
+        )
+        return self._serialize_publication(pk, request)
+
+
+class AdminPublicationAuthorSwapView(_BaseAdminAuthorView):
+    """Atomically swap two claimed faculty associations between two slots."""
+
+    def post(self, request, pk):
+        serializer = AdminAuthorSwapSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        admin_swap_faculty_authors(
+            publication_id=pk,
+            author_id_a=serializer.validated_data["author_id_a"],
+            author_id_b=serializer.validated_data["author_id_b"],
+            actor_user=request.user,
+        )
+        return self._serialize_publication(pk, request)
+
+
+class AdminPublicationAuthorStatusView(_BaseAdminAuthorView):
+    """Approve, reject, hide, or restore a faculty association within admin scope."""
+
+    def post(self, request, pk, author_id):
+        serializer = AdminAuthorStatusSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        admin_update_association_status(
+            publication_id=pk,
+            author_id=author_id,
+            action=serializer.validated_data["action"],
+            actor_user=request.user,
+        )
+        return self._serialize_publication(pk, request)
 
 
 class _BaseFacultyAssociationActionView(APIView):
