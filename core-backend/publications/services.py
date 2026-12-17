@@ -789,15 +789,23 @@ def create_manual_publication(*, faculty_profile, user, validated_data: dict):
 
 
 def get_faculty_dismissed_queryset(faculty_profile):
-    """Return PublicationAuthor rows where faculty_profile is suppressed (rejected/unclaimed/legacy)."""
+    """Return PublicationAuthor rows where faculty_profile is suppressed (rejected/unclaimed/legacy),
+    excluding publications where the faculty member already holds an association."""
+    from django.db.models import Exists, OuterRef
+
     from .models import PublicationAuthor
 
     fac_id_str = str(faculty_profile.id)
+    already_associated = PublicationAuthor.objects.filter(
+        publication_id=OuterRef("publication_id"),
+        faculty_id=faculty_profile.id,
+    )
     return (
         PublicationAuthor.objects.filter(
             Q(unclaimed_faculty_ids__contains=[{"faculty_id": fac_id_str}])
             | Q(unclaimed_faculty_ids__contains=[fac_id_str])
         )
+        .exclude(Exists(already_associated))
         .select_related("publication")
         .order_by("-publication__publication_year", "-updated_at", "author_position")
     )

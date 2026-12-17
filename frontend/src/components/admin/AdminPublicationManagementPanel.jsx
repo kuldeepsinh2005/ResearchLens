@@ -738,7 +738,7 @@ export default function AdminPublicationManagementPanel({ isSuperAdmin }) {
                                 Approve
                               </button>
                             )}
-                            {author.approval_status !== "REJECTED" && !author.is_removed && (
+                            {author.approval_status === "PENDING" && !author.is_removed && (
                               <button
                                 type="button"
                                 disabled={busy}
