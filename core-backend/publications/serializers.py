@@ -250,6 +250,11 @@ class AdminAuthorSerializer(serializers.ModelSerializer):
     """Admin-only ordered author serializer exposing slot ID, occupancy, and association state."""
 
     is_claimed = serializers.SerializerMethodField()
+    faculty_id = serializers.SerializerMethodField()
+    faculty_name = serializers.SerializerMethodField()
+    department_id = serializers.SerializerMethodField()
+    department_code = serializers.SerializerMethodField()
+    faculty_is_active = serializers.SerializerMethodField()
     faculty = serializers.SerializerMethodField()
     is_publicly_visible = serializers.BooleanField(read_only=True)
 
@@ -260,6 +265,11 @@ class AdminAuthorSerializer(serializers.ModelSerializer):
             "author_name",
             "author_position",
             "is_claimed",
+            "faculty_id",
+            "faculty_name",
+            "department_id",
+            "department_code",
+            "faculty_is_active",
             "faculty",
             "approval_status",
             "is_removed",
@@ -270,6 +280,21 @@ class AdminAuthorSerializer(serializers.ModelSerializer):
 
     def get_is_claimed(self, obj: PublicationAuthor) -> bool:
         return obj.faculty_id is not None
+
+    def get_faculty_id(self, obj: PublicationAuthor) -> str | None:
+        return str(obj.faculty_id) if obj.faculty_id is not None else None
+
+    def get_faculty_name(self, obj: PublicationAuthor) -> str | None:
+        return obj.faculty.full_name if obj.faculty_id is not None else None
+
+    def get_department_id(self, obj: PublicationAuthor) -> str | None:
+        return str(obj.faculty.department_id) if obj.faculty_id is not None else None
+
+    def get_department_code(self, obj: PublicationAuthor) -> str | None:
+        return obj.faculty.department.code if obj.faculty_id is not None else None
+
+    def get_faculty_is_active(self, obj: PublicationAuthor) -> bool | None:
+        return obj.faculty.is_active if obj.faculty_id is not None else None
 
     def get_faculty(self, obj: PublicationAuthor) -> dict | None:
         if obj.faculty_id is None:

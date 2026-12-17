@@ -1164,12 +1164,21 @@ def admin_release_faculty_from_author(*, publication_id, author_id, actor_user):
         if target_row.faculty_id is None:
             raise ValidationError({"author": "This author position is already unclaimed."})
 
+        released_faculty_id = target_row.faculty_id
+        add_faculty_suppression(target_row, released_faculty_id, action="UNCLAIMED")
         target_row.faculty = None
         target_row.approval_status = None
         target_row.is_removed = False
         target_row.updated_by = actor_user
         target_row.save(
-            update_fields=["faculty", "approval_status", "is_removed", "updated_by", "updated_at"]
+            update_fields=[
+                "faculty",
+                "approval_status",
+                "is_removed",
+                "unclaimed_faculty_ids",
+                "updated_by",
+                "updated_at",
+            ]
         )
         locked_pub.last_updated_by = actor_user
         locked_pub.save(update_fields=["last_updated_by", "updated_at"])
@@ -1196,12 +1205,20 @@ def admin_reassign_faculty_author(*, publication_id, source_author_id, target_au
             saved_status = source_row.approval_status
             saved_removed = source_row.is_removed
 
+            add_faculty_suppression(source_row, moving_faculty.id, action="UNCLAIMED")
             source_row.faculty = None
             source_row.approval_status = None
             source_row.is_removed = False
             source_row.updated_by = actor_user
             source_row.save(
-                update_fields=["faculty", "approval_status", "is_removed", "updated_by", "updated_at"]
+                update_fields=[
+                    "faculty",
+                    "approval_status",
+                    "is_removed",
+                    "unclaimed_faculty_ids",
+                    "updated_by",
+                    "updated_at",
+                ]
             )
 
             remove_faculty_suppression(target_row, moving_faculty.id)
@@ -1252,12 +1269,24 @@ def admin_swap_faculty_authors(*, publication_id, author_id_a, author_id_b, acto
             fac_b, status_b, rem_b = row_b.faculty, row_b.approval_status, row_b.is_removed
 
             # Clear both rows first so uq_pub_author_faculty and chk_pub_author_faculty_approval stay valid.
+            # Record suppression for each departing faculty on their source slot.
+            add_faculty_suppression(row_a, fac_a.id, action="UNCLAIMED")
+            add_faculty_suppression(row_b, fac_b.id, action="UNCLAIMED")
             for r in (row_a, row_b):
                 r.faculty = None
                 r.approval_status = None
                 r.is_removed = False
                 r.updated_by = actor_user
-                r.save(update_fields=["faculty", "approval_status", "is_removed", "updated_by", "updated_at"])
+                r.save(
+                    update_fields=[
+                        "faculty",
+                        "approval_status",
+                        "is_removed",
+                        "unclaimed_faculty_ids",
+                        "updated_by",
+                        "updated_at",
+                    ]
+                )
 
             remove_faculty_suppression(row_a, fac_b.id)
             row_a.faculty = fac_b
