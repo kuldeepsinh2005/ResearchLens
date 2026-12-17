@@ -42,6 +42,8 @@ export default function MyPublicationsTab() {
   const [editingPubId, setEditingPubId] = useState(null);
   const [correctingPubId, setCorrectingPubId] = useState(null);
   const [confirmUnclaimPubId, setConfirmUnclaimPubId] = useState(null);
+  const [readdSelections, setReaddSelections] = useState({});
+  const [confirmReaddKey, setConfirmReaddKey] = useState(null);
   const [editForm, setEditForm] = useState({});
   const [savingEdit, setSavingEdit] = useState(false);
 
@@ -71,20 +73,23 @@ export default function MyPublicationsTab() {
     loadAssociations();
   }, [loadAssociations]);
 
-  const handleReaddDismissed = async (item) => {
-    setBusyId(`${item.publication_id}-${item.author_position}`);
+  const handleReaddDismissed = async (item, chosenPosition) => {
+    const itemKey = `${item.publication_id}-${item.author_position}`;
+    setBusyId(itemKey);
     setError("");
     setSuccess("");
     try {
       await publicationsApi.readdDismissedAssociation(item.publication_id, {
-        author_position: item.author_position,
+        author_position: Number(chosenPosition),
       });
+      setConfirmReaddKey(null);
       setSuccess(
-        `Re-added "${item.title}" at position #${item.author_position}. Your association is now active.`
+        `Re-added "${item.title}" at position #${chosenPosition}. Your association is now active.`
       );
       await loadAssociations();
     } catch (err) {
       setError(err.message || "Failed to re-add publication.");
+      setConfirmReaddKey(null);
     } finally {
       setBusyId(null);
     }
@@ -223,10 +228,36 @@ export default function MyPublicationsTab() {
                 ? "bg-amber-50 text-amber-700 border-amber-200"
                 : "bg-slate-100 text-slate-700 border-slate-300";
 
+            const slots = Array.isArray(item.author_slots) && item.author_slots.length > 0
+              ? item.author_slots
+              : [
+                  {
+                    author_position: item.author_position,
+                    author_name: item.author_name,
+                    is_occupied: Boolean(item.is_position_occupied),
+                    is_dismissed_slot: true,
+                  },
+                ];
+            const availableSlots = slots.filter((s) => !s.is_occupied);
+            const defaultSlot =
+              availableSlots.find((s) => s.author_position === item.author_position) ||
+              availableSlots[0] ||
+              null;
+            const selectedPos =
+              readdSelections[itemKey] !== undefined
+                ? readdSelections[itemKey]
+                : defaultSlot
+                ? String(defaultSlot.author_position)
+                : "";
+            const selectedSlotObj = slots.find(
+              (s) => String(s.author_position) === String(selectedPos)
+            );
+            const isConfirming = confirmReaddKey === itemKey;
+
             return (
               <div
                 key={itemKey}
-                className="bg-white rounded-xl border border-slate-200 p-5 space-y-2"
+                className="bg-white rounded-xl border border-slate-200 p-5 space-y-3"
               >
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                   <div className="space-y-1">
@@ -235,7 +266,7 @@ export default function MyPublicationsTab() {
                         {actionLabel}
                       </span>
                       <span className="text-xs text-slate-500">
-                        Position #{item.author_position} ({item.author_name})
+                        Originally dismissed: Position #{item.author_position} ({item.author_name})
                       </span>
                     </div>
                     <div className="text-base font-semibold text-slate-900">
@@ -266,22 +297,113 @@ export default function MyPublicationsTab() {
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    {item.is_position_occupied ? (
+                    {availableSlots.length === 0 ? (
                       <span className="px-2.5 py-1.5 rounded-md text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200">
-                        Occupied — administrator resolution required
+                        No author position currently available
                       </span>
                     ) : (
                       <button
                         type="button"
-                        disabled={isBusy}
-                        onClick={() => handleReaddDismissed(item)}
+                        disabled={isBusy || !selectedPos}
+                        onClick={() => setConfirmReaddKey(isConfirming ? null : itemKey)}
                         className="px-3 py-1.5 rounded-md text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
                       >
-                        {isBusy ? "Re-adding..." : "Re-add"}
+                        {isBusy ? "Re-adding..." : isConfirming ? "Cancel" : "Re-add"}
                       </button>
                     )}
                   </div>
                 </div>
+
+                <div className="space-y-1.5 pt-2 border-t border-slate-100 text-xs">
+                  <div className="font-medium text-slate-700">
+                    Author Positions ({availableSlots.length} available):
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {slots.map((slot) => {
+                      const isUnavailable = Boolean(slot.is_occupied);
+                      const isSelected = String(selectedPos) === String(slot.author_position);
+                      return (
+                        <label
+                          key={slot.author_position}
+                          className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-1.5 ${
+                            isUnavailable
+                              ? "border-slate-200 bg-slate-100 text-slate-500 cursor-not-allowed"
+                              : isSelected
+                              ? "border-indigo-300 bg-indigo-50 text-indigo-900 cursor-pointer"
+                              : "border-slate-200 bg-white hover:bg-slate-50 cursor-pointer"
+                          }`}
+                        >
+                          <span className="flex items-center gap-2">
+                            <input
+                              type="radio"
+                              name={`readd-pos-${itemKey}`}
+                              value={slot.author_position}
+                              disabled={isUnavailable || isBusy}
+                              checked={isSelected}
+                              onChange={(e) => {
+                                setReaddSelections((prev) => ({
+                                  ...prev,
+                                  [itemKey]: e.target.value,
+                                }));
+                                setConfirmReaddKey(null);
+                              }}
+                            />
+                            <span className="font-medium">
+                              #{slot.author_position}. {slot.author_name}
+                            </span>
+                          </span>
+                          <span className="shrink-0">
+                            {isUnavailable ? (
+                              <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-700 font-medium">
+                                Occupied (Unavailable)
+                              </span>
+                            ) : slot.is_dismissed_slot ? (
+                              <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-medium">
+                                Available (Original)
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-medium">
+                                Available
+                              </span>
+                            )}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  {availableSlots.length === 0 && (
+                    <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded px-3 py-2">
+                      No author position is currently available on this publication. You can retry after an existing association is unclaimed.
+                    </p>
+                  )}
+                </div>
+
+                {isConfirming && selectedSlotObj && (
+                  <div className="rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-indigo-900">
+                      Confirm claiming position <strong>#{selectedSlotObj.author_position}</strong> (
+                      {selectedSlotObj.author_name}) to re-add this publication to your profile?
+                    </span>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => setConfirmReaddKey(null)}
+                        className="px-3 py-1.5 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleReaddDismissed(item, selectedSlotObj.author_position)}
+                        className="px-3 py-1.5 rounded bg-indigo-600 text-white font-medium hover:bg-indigo-700 disabled:opacity-50"
+                      >
+                        {isBusy ? "Confirming..." : "Confirm Re-add"}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })}

@@ -207,6 +207,7 @@ class FacultyDismissedPublicationSerializer(serializers.ModelSerializer):
     doi = serializers.CharField(source="publication.doi", read_only=True)
     action = serializers.SerializerMethodField()
     is_position_occupied = serializers.SerializerMethodField()
+    author_slots = serializers.SerializerMethodField()
 
     class Meta:
         model = PublicationAuthor
@@ -221,6 +222,7 @@ class FacultyDismissedPublicationSerializer(serializers.ModelSerializer):
             "author_name",
             "action",
             "is_position_occupied",
+            "author_slots",
         )
         read_only_fields = fields
 
@@ -239,6 +241,19 @@ class FacultyDismissedPublicationSerializer(serializers.ModelSerializer):
         if faculty_profile is not None and obj.faculty_id == faculty_profile.id:
             return False
         return True
+
+    def get_author_slots(self, obj: PublicationAuthor) -> list[dict]:
+        """Expose ordered canonical slots with occupancy flags without leaking other faculty identities."""
+        authors = sorted(obj.publication.authors.all(), key=lambda a: a.author_position)
+        return [
+            {
+                "author_position": author.author_position,
+                "author_name": author.author_name,
+                "is_occupied": author.faculty_id is not None,
+                "is_dismissed_slot": author.author_position == obj.author_position,
+            }
+            for author in authors
+        ]
 
 
 class EnrichmentSearchSerializer(serializers.Serializer):

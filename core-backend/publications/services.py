@@ -461,8 +461,7 @@ def restore_faculty_association(publication, faculty_profile, *, actor_user=None
 
 
 def correct_faculty_author_position(publication, faculty_profile, target_position: int, *, actor_user=None):
-    """Move a faculty member's association to an unclaimed matching canonical author slot."""
-    from .author_matching import author_names_match_for_slot
+    """Move a faculty member's association to an unclaimed canonical author slot."""
     from .models import Publication, PublicationAuthor
 
     if isinstance(target_position, bool) or not isinstance(target_position, int) or target_position < 1:
@@ -509,16 +508,6 @@ def correct_faculty_author_position(publication, faculty_profile, target_positio
                         "author_position": (
                             f"Author position {target_position} is occupied by another faculty member. "
                             "Administrator resolution is required."
-                        )
-                    }
-                )
-
-            if not author_names_match_for_slot(faculty_profile.full_name, target_row.author_name):
-                raise ValidationError(
-                    {
-                        "author_position": (
-                            f"Your profile name '{faculty_profile.full_name}' does not match canonical author "
-                            f"'{target_row.author_name}' at position {target_position}."
                         )
                     }
                 )
@@ -778,6 +767,12 @@ def get_faculty_dismissed_queryset(faculty_profile):
             | Q(unclaimed_faculty_ids__contains=[fac_id_str])
         )
         .select_related("publication")
+        .prefetch_related(
+            Prefetch(
+                "publication__authors",
+                queryset=PublicationAuthor.objects.order_by("author_position"),
+            )
+        )
         .order_by("-publication__publication_year", "-updated_at", "author_position")
     )
 
@@ -789,86 +784,122 @@ def readd_dismissed_publication(
     author_position: int | None = None,
     actor_user=None,
 ):
-    """Explicitly re-add a dismissed/unclaimed publication via the manual claim workflow."""
-    from .author_matching import author_names_match_for_slot
-    from .models import Publication, PublicationAuthor
+    """Explicitly re-add a dismissed/unclaimed publication without strict name matching."""
+    from .models import ApprovalStatus, Publication, PublicationAuthor
 
     if author_position is not None and (
         isinstance(author_position, bool) or not isinstance(author_position, int) or author_position < 1
     ):
         raise ValidationError({"author_position": "author_position must be an integer >= 1."})
 
-    with transaction.atomic():
-        locked_pub = Publication.objects.select_for_update().filter(pk=publication.pk).first()
-        if locked_pub is None:
-            raise NotFound("Publication not found.")
+    try:
+        with transaction.atomic():
+            locked_pub = Publication.objects.select_for_update().filter(pk=publication.pk).first()
+            if locked_pub is None:
+                raise NotFound("Publication not found.")
 
-        locked_authors = list(
-            PublicationAuthor.objects.select_for_update()
-            .filter(publication=locked_pub)
-            .order_by("id")
-        )
+            locked_authors = list(
+                PublicationAuthor.objects.select_for_update()
+                .filter(publication=locked_pub)
+                .order_by("id")
+            )
 
-        suppressed_rows = [
-            row for row in locked_authors if is_faculty_suppressed_on_slot(row, faculty_profile.id)
-        ]
-        if author_position is not None:
-            target_row = next((row for row in locked_authors if row.author_position == author_position), None)
-            if target_row is None:
-                raise ValidationError(
-                    {"author_position": f"Author position {author_position} does not exist on this publication."}
-                )
-            if not is_faculty_suppressed_on_slot(target_row, faculty_profile.id):
-                raise NotFound("No rejected or unclaimed record found at this author position.")
-        else:
+            suppressed_rows = [
+                row for row in locked_authors if is_faculty_suppressed_on_slot(row, faculty_profile.id)
+            ]
             if not suppressed_rows:
                 raise NotFound("No rejected or unclaimed record found for your profile on this publication.")
-            if len(suppressed_rows) > 1:
-                raise ValidationError(
+
+            existing_assoc = next(
+                (row for row in locked_authors if row.faculty_id == faculty_profile.id),
+                None,
+            )
+            if existing_assoc is not None:
+                raise ConflictError(
+                    {"detail": "You already have an active association on this publication."}
+                )
+
+            if author_position is not None:
+                target_row = next(
+                    (row for row in locked_authors if row.author_position == author_position),
+                    None,
+                )
+                if target_row is None:
+                    raise ValidationError(
+                        {"author_position": f"Author position {author_position} does not exist on this publication."}
+                    )
+            else:
+                if len(suppressed_rows) > 1:
+                    raise ValidationError(
+                        {
+                            "author_position": (
+                                "Multiple dismissed author positions exist on this publication; "
+                                "specify author_position."
+                            )
+                        }
+                    )
+                target_row = suppressed_rows[0]
+
+            if target_row.faculty_id is not None:
+                unclaimed_others = [
+                    row.author_position
+                    for row in locked_authors
+                    if row.faculty_id is None
+                ]
+                if not unclaimed_others:
+                    raise ConflictError(
+                        {
+                            "author_position": (
+                                "No author position is currently available on this publication. "
+                                "You can retry after an existing association is unclaimed."
+                            )
+                        }
+                    )
+                raise ConflictError(
                     {
                         "author_position": (
-                            "Multiple dismissed author positions exist on this publication; "
-                            "specify author_position."
+                            f"Author position {target_row.author_position} is currently occupied by another faculty member. "
+                            "Select another available author position or retry after it is unclaimed."
                         )
                     }
                 )
-            target_row = suppressed_rows[0]
 
-        existing_other = next(
-            (row for row in locked_authors if row.faculty_id == faculty_profile.id and row.id != target_row.id),
-            None,
-        )
-        if existing_other is not None:
-            raise ConflictError(
-                {"detail": "You already have an active association on another position of this publication."}
+            acting_user = actor_user if actor_user is not None else getattr(faculty_profile, "user", None)
+
+            # Clear caller's suppression entry from all suppressed slots on this publication
+            for sup_row in suppressed_rows:
+                if sup_row.id != target_row.id and remove_faculty_suppression(sup_row, faculty_profile.id):
+                    sup_row.updated_by = acting_user
+                    sup_row.save(update_fields=["unclaimed_faculty_ids", "updated_by", "updated_at"])
+
+            remove_faculty_suppression(target_row, faculty_profile.id)
+            target_row.faculty = faculty_profile
+            target_row.approval_status = ApprovalStatus.APPROVED
+            target_row.is_removed = False
+            target_row.updated_by = acting_user
+            target_row.save(
+                update_fields=[
+                    "faculty",
+                    "approval_status",
+                    "is_removed",
+                    "unclaimed_faculty_ids",
+                    "updated_by",
+                    "updated_at",
+                ]
             )
-
-        if target_row.faculty_id is not None and target_row.faculty_id != faculty_profile.id:
+            return target_row
+    except IntegrityError as exc:
+        constraint = _get_constraint_name(exc)
+        if constraint in {"uq_pub_author_faculty", "uq_pub_author_position"}:
             raise ConflictError(
                 {
                     "author_position": (
-                        f"Author position {target_row.author_position} is already claimed by another faculty member. "
-                        "Administrator resolution is required."
+                        "Concurrent update claimed this author position or created an association. "
+                        "Refresh and try again."
                     )
                 }
-            )
-
-        if not author_names_match_for_slot(faculty_profile.full_name, target_row.author_name):
-            raise ValidationError(
-                {
-                    "author_position": (
-                        f"Your profile name '{faculty_profile.full_name}' does not match canonical author "
-                        f"'{target_row.author_name}' at position {target_row.author_position}."
-                    )
-                }
-            )
-
-        return reuse_existing_publication_for_faculty(
-            publication_id=locked_pub.id,
-            faculty_profile=faculty_profile,
-            author_position=target_row.author_position,
-            author_name=faculty_profile.full_name,
-        )
+            ) from exc
+        raise
 
 
 __all__ = [

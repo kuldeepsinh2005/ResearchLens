@@ -61,7 +61,7 @@ export default function CorrectAuthorPositionPanel({
           <h4 className="font-semibold text-slate-900">Correct Author Position</h4>
           <p className="text-slate-600">
             Current position: <strong>#{currentPos}</strong> ({association?.author_name}). Select an
-            unclaimed position that matches your name.
+            unclaimed author position to move your association.
           </p>
         </div>
       </div>

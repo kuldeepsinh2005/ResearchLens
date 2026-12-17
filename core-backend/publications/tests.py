@@ -3568,12 +3568,20 @@ class AuthorPositionSelfCorrectionTests(TestCase):
             self.assertEqual(self.slot_3.approval_status, status_val)
             self.assertEqual(self.slot_3.is_removed, removed_val)
 
-    def test_name_mismatch_on_unclaimed_slot_rejected_without_mutation(self):
-        before = self._snapshot()
+    def test_position_correction_succeeds_after_faculty_name_change(self):
+        # Faculty profile name changed (e.g., after marriage) from canonical slot_4 author_name
+        self.fac_bhavika.full_name = "Dr. Bhavika NewSurname"
+        self.fac_bhavika.save(update_fields=["full_name"])
+
         self.client.force_authenticate(user=self.user_bhavika)
         res = self.client.post(self._url(), {"author_position": 4}, format="json")
-        self.assertEqual(res.status_code, 400)
-        self.assertEqual(self._snapshot(), before)
+        self.assertEqual(res.status_code, 200)
+        self.slot_2.refresh_from_db()
+        self.slot_4.refresh_from_db()
+        self.assertIsNone(self.slot_2.faculty_id)
+        self.assertEqual(self.slot_4.faculty_id, self.fac_bhavika.id)
+        self.assertEqual(self.slot_4.author_name, "Different Person")
+        self.assertEqual(self.slot_4.approval_status, ApprovalStatus.APPROVED)
 
     def test_occupied_position_returns_409_across_all_states(self):
         for occ_status, occ_removed in (
@@ -4226,27 +4234,38 @@ class Batch1FollowupDismissedAndReaddTests(TestCase):
         ]
         self.p1_slot_1.save(update_fields=["faculty", "approval_status", "unclaimed_faculty_ids"])
 
-        # Carol cannot re-add p1_slot_1 because her name ('Carol Patel') mismatches 'Alice Shah' (15)
-        self.client.force_authenticate(user=self.user_c)
-        mismatch_res = self.client.post(f"/api/v1/publications/{self.pub_1.id}/association/re-add/")
-        self.assertEqual(mismatch_res.status_code, 400)
-        self.p1_slot_1.refresh_from_db()
-        self.assertIsNone(self.p1_slot_1.faculty_id)
-        self.assertEqual(len(self.p1_slot_1.unclaimed_faculty_ids), 2)
-
-        # Alice re-adds her REJECTED pub -> succeeds, removes only Alice's suppression, keeps Carol's (10, 12, 13)
+        # Alice's profile name changed (e.g., after marriage); explicit re-add still succeeds (9)
+        self.fac_a.full_name = "Dr. Alice MarriedName"
+        self.fac_a.save(update_fields=["full_name"])
         self.client.force_authenticate(user=self.user_a)
         readd_a = self.client.post(f"/api/v1/publications/{self.pub_1.id}/association/re-add/")
         self.assertEqual(readd_a.status_code, 200)
         self.p1_slot_1.refresh_from_db()
         self.assertEqual(self.p1_slot_1.faculty_id, self.fac_a.id)
+        self.assertEqual(self.p1_slot_1.author_name, "Alice Shah")
         self.assertEqual(self.p1_slot_1.approval_status, ApprovalStatus.APPROVED)
         self.assertEqual(
             self.p1_slot_1.unclaimed_faculty_ids,
             [{"faculty_id": str(self.fac_c.id), "action": "UNCLAIMED"}],
         )
 
-        # Alice's dismissed list no longer contains pub_1
+        # Attempting to create a duplicate association when already linked returns 409 (8)
+        self.p1_slot_2.faculty = None
+        self.p1_slot_2.approval_status = None
+        self.p1_slot_2.unclaimed_faculty_ids = [
+            {"faculty_id": str(self.fac_a.id), "action": "UNCLAIMED"},
+        ]
+        self.p1_slot_2.save(update_fields=["faculty", "approval_status", "unclaimed_faculty_ids"])
+        dup_res = self.client.post(
+            f"/api/v1/publications/{self.pub_1.id}/association/re-add/",
+            {"author_position": 2},
+            format="json",
+        )
+        self.assertEqual(dup_res.status_code, 409)
+
+        # Alice's dismissed list no longer contains pub_1 (clean up temp slot_2 suppression for Alice)
+        self.p1_slot_2.unclaimed_faculty_ids = []
+        self.p1_slot_2.save(update_fields=["unclaimed_faculty_ids"])
         alice_dismissed = self.client.get("/api/v1/publications/my-dismissed/")
         self.assertEqual(
             [r["publication_id"] for r in alice_dismissed.data["results"]],
@@ -4257,27 +4276,42 @@ class Batch1FollowupDismissedAndReaddTests(TestCase):
         self.client.force_authenticate(user=self.user_b)
         self.assertEqual(self.client.post(f"/api/v1/publications/{self.pub_1.id}/association/re-add/").status_code, 404)
 
-        # If p1_slot_2 is suppressed for Bob AND occupied by Carol, Bob's re-add returns 409 Conflict (14)
-        self.p1_slot_2.faculty = self.fac_c
-        self.p1_slot_2.approval_status = ApprovalStatus.PENDING
-        self.p1_slot_2.unclaimed_faculty_ids = [
-            {"faculty_id": str(self.fac_b.id), "action": "UNCLAIMED"},
-        ]
-        self.p1_slot_2.save(update_fields=["faculty", "approval_status", "unclaimed_faculty_ids"])
-        conflict_res = self.client.post(f"/api/v1/publications/{self.pub_1.id}/association/re-add/")
-        self.assertEqual(conflict_res.status_code, 409)
+        # Case D: All positions occupied (p1_slot_1 by Alice, p1_slot_2 by Bob, Carol suppressed on p1_slot_1) -> 409
+        self.p1_slot_2.faculty = self.fac_b
+        self.p1_slot_2.approval_status = ApprovalStatus.APPROVED
+        self.p1_slot_2.save(update_fields=["faculty", "approval_status"])
+        self.client.force_authenticate(user=self.user_c)
+        all_occ_res = self.client.post(f"/api/v1/publications/{self.pub_1.id}/association/re-add/")
+        self.assertEqual(all_occ_res.status_code, 409)
+        self.assertIn("No author position is currently available", str(all_occ_res.data))
+
+        # Case C: Bob unclaims p1_slot_2 -> Carol can re-add by selecting available position 2
+        self.client.force_authenticate(user=self.user_b)
+        self.assertEqual(self.client.post(f"/api/v1/publications/{self.pub_1.id}/association/unclaim/").status_code, 200)
+        self.client.force_authenticate(user=self.user_c)
+        readd_c_pos2 = self.client.post(
+            f"/api/v1/publications/{self.pub_1.id}/association/re-add/",
+            {"author_position": 2},
+            format="json",
+        )
+        self.assertEqual(readd_c_pos2.status_code, 200)
+        self.p1_slot_1.refresh_from_db()
         self.p1_slot_2.refresh_from_db()
         self.assertEqual(self.p1_slot_2.faculty_id, self.fac_c.id)
+        self.assertEqual(self.p1_slot_2.author_name, "Bob Mehta")
+        self.assertEqual(self.p1_slot_1.unclaimed_faculty_ids, [])
 
-        # Unoccupy p1_slot_2 -> Bob can re-add his UNCLAIMED pub (11)
-        self.p1_slot_2.faculty = None
-        self.p1_slot_2.approval_status = None
-        self.p1_slot_2.save(update_fields=["faculty", "approval_status"])
+        # Case B: Carol unclaims p1_slot_2 -> Bob can re-add his original position 2
+        self.assertEqual(self.client.post(f"/api/v1/publications/{self.pub_1.id}/association/unclaim/").status_code, 200)
+        self.client.force_authenticate(user=self.user_b)
         readd_b = self.client.post(f"/api/v1/publications/{self.pub_1.id}/association/re-add/")
         self.assertEqual(readd_b.status_code, 200)
         self.p1_slot_2.refresh_from_db()
         self.assertEqual(self.p1_slot_2.faculty_id, self.fac_b.id)
-        self.assertEqual(self.p1_slot_2.unclaimed_faculty_ids, [])
+        self.assertEqual(
+            self.p1_slot_2.unclaimed_faculty_ids,
+            [{"faculty_id": str(self.fac_c.id), "action": "UNCLAIMED"}],
+        )
 
 
 class Batch1FollowupConcurrencyTests(TransactionTestCase):
@@ -4354,9 +4388,22 @@ class Batch1FollowupConcurrencyTests(TransactionTestCase):
         t1.join(timeout=15)
         t2.join(timeout=15)
 
+        self.assertEqual(Publication.objects.filter(pk=self.pub.pk).count(), 1)
         self.assertEqual(PublicationAuthor.objects.filter(publication=self.pub).count(), 1)
         self.assertIn(200, statuses.values())
         self.assertTrue(
             sorted(statuses.values()) in ([200, 400], [200, 409]),
             f"Unexpected concurrent statuses: {statuses}",
         )
+        self.slot.refresh_from_db()
+        self.assertFalse(self.slot.is_removed)
+        self.assertEqual(self.slot.approval_status, ApprovalStatus.APPROVED)
+        self.assertIn(self.slot.faculty_id, {self.fac_a.id, self.fac_b.id})
+        if self.slot.faculty_id == self.fac_a.id:
+            self.assertEqual(self.slot.unclaimed_faculty_ids, [])
+            self.assertEqual(self.slot.updated_by_id, self.user_a.id)
+        else:
+            self.assertEqual(
+                self.slot.unclaimed_faculty_ids,
+                [{"faculty_id": str(self.fac_a.id), "action": "UNCLAIMED"}],
+            )
