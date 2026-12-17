@@ -68,7 +68,14 @@ class PublicPublicationSerializer(serializers.ModelSerializer):
 
 
 class PublicationMetadataUpdateSerializer(serializers.ModelSerializer):
-    """Strict allowlist for shared canonical metadata edits by associated faculty."""
+    """Strict allowlist for admin canonical metadata edits."""
+
+    source_url = serializers.CharField(
+        max_length=1000,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+    )
 
     EDITABLE_FIELDS = {
         "title",
@@ -100,6 +107,11 @@ class PublicationMetadataUpdateSerializer(serializers.ModelSerializer):
             "source_url",
         )
 
+    def validate_source_url(self, value):
+        return value or ""
+
+    # Keep your existing validate_title(), validate_publication_year()
+    # and validate() methods unchanged.
     def validate_title(self, value: str) -> str:
         cleaned = value.strip()
         if not cleaned:

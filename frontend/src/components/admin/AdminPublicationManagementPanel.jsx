@@ -59,9 +59,8 @@ function AssociationBadge({ author }) {
   return (
     <span className="inline-flex items-center gap-1.5 flex-wrap">
       <span
-        className={`px-2 py-0.5 rounded border text-xs font-semibold ${
-          styles[author.approval_status] || "bg-slate-100 text-slate-700 border-slate-200"
-        }`}
+        className={`px-2 py-0.5 rounded border text-xs font-semibold ${styles[author.approval_status] || "bg-slate-100 text-slate-700 border-slate-200"
+          }`}
       >
         {author.approval_status}
       </span>
@@ -205,7 +204,7 @@ export default function AdminPublicationManagementPanel({ isSuperAdmin }) {
       venue_type: metaForm.venue_type || null,
       publisher: metaForm.publisher.trim() || null,
       paper_url: metaForm.paper_url.trim() || null,
-      source_url: metaForm.source_url.trim() || null,
+      source_url: metaForm.source_url.trim(),
       keywords: metaForm.keywords
         .split(",")
         .map((k) => k.trim())
@@ -345,9 +344,8 @@ export default function AdminPublicationManagementPanel({ isSuperAdmin }) {
             return (
               <div
                 key={pub.id}
-                className={`p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
-                  isSelected ? "bg-indigo-50/50" : "bg-white"
-                }`}
+                className={`p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${isSelected ? "bg-indigo-50/50" : "bg-white"
+                  }`}
               >
                 <div className="space-y-0.5">
                   <div className="flex items-center gap-2 flex-wrap">
