@@ -1082,7 +1082,8 @@ class ScholarConfirmedNewIndicesTests(TestCase):
         self.assertEqual(res_strong.data["items"][0]["action"], "REUSED_STRONG_MATCH")
         self.assertEqual(Publication.objects.count(), pub_before)
 
-        # 2. Exact DOI match reused inside ingest_publication_candidate (mocked classify returning EXACT_DOI_MATCH)
+        # 2. Deterministic mock of ingest_publication_candidate returning EXACT_DOI_MATCH / REUSED
+        #    (verifies import_discovered_records classification mapping without calling real ingestion)
         doi_pub = Publication.objects.create(
             title="DOI Match Canonical",
             publication_year=2024,
@@ -1096,13 +1097,17 @@ class ScholarConfirmedNewIndicesTests(TestCase):
             author_position=1,
         )
         from unittest.mock import patch as _patch
-        from publications.ingestion import ingest_publication_candidate as _real_ingest
 
-        def _fake_ingest(**kwargs):
-            out = _real_ingest(**kwargs)
-            return {**out, "action": "REUSED", "classification": "EXACT_DOI_MATCH", "publication_id": str(doi_pub.id)}
-
-        with _patch("publications.ingestion.ingest_publication_candidate", side_effect=_fake_ingest):
+        with _patch(
+            "publications.ingestion.ingest_publication_candidate",
+            return_value={
+                "action": "REUSED",
+                "classification": "EXACT_DOI_MATCH",
+                "publication_id": str(doi_pub.id),
+                "created_associations": [],
+                "preserved_associations": [],
+            },
+        ):
             res_doi = self.client.post(
                 "/api/v1/discovery/import/",
                 {
@@ -1145,3 +1150,42 @@ class ScholarConfirmedNewIndicesTests(TestCase):
         self.assertEqual(res_new.data["created_publications"], 1)
         self.assertEqual(res_new.data["items"][0]["action"], "CREATED")
         self.assertEqual(Publication.objects.count(), pub_before_new + 1)
+
+    def test_real_exact_doi_import_reuses_existing_without_duplicate(self):
+        doi_pub = Publication.objects.create(
+            title="Real Exact DOI Canonical Paper",
+            publication_year=2024,
+            doi="10.9000/real-exact-doi",
+            metadata_source=MetadataSource.CROSSREF,
+        )
+        PublicationAuthor.objects.create(
+            publication=doi_pub,
+            faculty=None,
+            author_name="Alice Patel",
+            author_position=1,
+        )
+        pub_before = Publication.objects.count()
+
+        res = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Real Exact DOI Canonical Paper (Scholar Export)",
+                        "publication_year": 2024,
+                        "doi": "https://doi.org/10.9000/REAL-EXACT-DOI",
+                        "authors": ["Alice Patel"],
+                    }
+                ],
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["created_publications"], 0)
+        self.assertEqual(res.data["reused_publications"], 1)
+        self.assertEqual(res.data["created_pending_associations"], 1)
+        self.assertEqual(res.data["items"][0]["classification"], "EXACT_DOI_MATCH")
+        self.assertEqual(res.data["items"][0]["action"], "REUSED_EXACT_DOI")
+        self.assertEqual(str(res.data["items"][0]["publication_id"]), str(doi_pub.id))
+        self.assertEqual(Publication.objects.count(), pub_before)

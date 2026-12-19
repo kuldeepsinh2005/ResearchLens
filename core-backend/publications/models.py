@@ -3,6 +3,8 @@
 import uuid
 
 from django.conf import settings
+from django.contrib.postgres.indexes import GinIndex
+from django.contrib.postgres.search import SearchVector
 from django.db import models
 from django.db.models import Q
 
@@ -105,6 +107,10 @@ class Publication(models.Model):
         ordering = ["-publication_year", "title"]
         indexes = [
             models.Index(fields=["normalized_title", "publication_year"], name="pub_norm_title_year_idx"),
+            GinIndex(
+                SearchVector("normalized_title", config="simple"),
+                name="idx_pub_norm_title_fts",
+            ),
         ]
         constraints = [
             models.UniqueConstraint(
