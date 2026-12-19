@@ -211,7 +211,7 @@ export default function AdminPublicationManagementPanel({ isSuperAdmin }) {
         .filter(Boolean),
       abstract: metaForm.abstract.trim() || null,
     };
-    (
+    runMutation(
       () => publicationsApi.updateAdminMetadata(selectedPub.id, payload),
       "Canonical publication metadata updated."
     );

@@ -157,7 +157,6 @@ export default function MyPublicationsTab() {
                 }
                 setStatusFilter(opt.value);
                 setPage(1);
-                setEditingPubId(null);
                 setCorrectingPubId(null);
                 setConfirmUnclaimPubId(null);
                 setConfirmReaddKey(null);
