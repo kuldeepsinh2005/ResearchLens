@@ -209,8 +209,13 @@ export default function DiscoveryImportTab({ onImported }) {
     try {
       const payload = buildPayload();
       const cleanMatches = {};
+      const confirmedNewIndices = [];
       for (const [k, v] of Object.entries(confirmedMatches)) {
-        if (v) cleanMatches[k] = v;
+        if (v === "__NEW__") {
+          confirmedNewIndices.push(Number(k));
+        } else if (v) {
+          cleanMatches[k] = v;
+        }
       }
       const cleanPositions = {};
       for (const [k, v] of Object.entries(authorPositions)) {
@@ -220,6 +225,7 @@ export default function DiscoveryImportTab({ onImported }) {
       const res = await discoveryApi.importRecords({
         ...payload,
         confirmed_matches: cleanMatches,
+        confirmed_new_indices: confirmedNewIndices,
         author_positions: cleanPositions,
       });
       setImportResult(res);
@@ -681,20 +687,86 @@ export default function DiscoveryImportTab({ onImported }) {
             </span>
           </div>
 
+          {(() => {
+            const preCounts = { ready: 0, needsConfirm: 0, willSkip: 0, invalid: 0 };
+            for (const item of previewData.items || []) {
+              const idxKey = String(item.index);
+              const decision = confirmedMatches[idxKey];
+              const hasPos = Boolean(authorPositions[idxKey]);
+              if (item.classification === "INVALID") {
+                preCounts.invalid += 1;
+              } else if (item.classification === "TITLE_YEAR_CANDIDATE") {
+                if (!decision) {
+                  preCounts.needsConfirm += 1;
+                  preCounts.willSkip += 1;
+                } else if (!hasPos) {
+                  preCounts.needsConfirm += 1;
+                  preCounts.willSkip += 1;
+                } else {
+                  preCounts.ready += 1;
+                }
+              } else if (item.classification === "NEW") {
+                if (hasPos) preCounts.ready += 1;
+                else {
+                  preCounts.needsConfirm += 1;
+                  preCounts.willSkip += 1;
+                }
+              } else if (item.classification === "EXACT_DOI_MATCH") {
+                if (hasPos) preCounts.ready += 1;
+                else {
+                  preCounts.needsConfirm += 1;
+                  preCounts.willSkip += 1;
+                }
+              }
+            }
+            return (
+              <div className="flex flex-wrap gap-2 text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                <span className="font-semibold text-slate-700">Pre-Import Summary:</span>
+                <span className="text-emerald-700 font-medium">Ready: {preCounts.ready}</span>
+                <span className="text-amber-800 font-medium">
+                  Needs Confirmation: {preCounts.needsConfirm}
+                </span>
+                <span className="text-slate-600 font-medium">
+                  Will Skip (if imported now): {preCounts.willSkip}
+                </span>
+                <span className="text-rose-700 font-medium">Invalid: {preCounts.invalid}</span>
+              </div>
+            );
+          })()}
+
           <div className="space-y-3">
             {(previewData.items || []).map((item) => {
               const idxKey = String(item.index);
               const candidateList = item.candidates || [];
               const parsedAuthors = item.record?.authors || [];
-              const selectedCandidate = candidateList.find(
-                (c) => c.id === confirmedMatches[idxKey]
-              );
+              const decision = confirmedMatches[idxKey] || "";
+              const isConfirmedNew = decision === "__NEW__";
+              const selectedCandidate = !isConfirmedNew
+                ? candidateList.find((c) => c.id === decision)
+                : null;
               const positionChoices =
                 item.classification === "EXACT_DOI_MATCH" && candidateList[0]
                   ? candidateList[0].authors || []
-                  : item.classification === "TITLE_YEAR_CANDIDATE" && selectedCandidate
-                  ? selectedCandidate.authors || []
+                  : item.classification === "TITLE_YEAR_CANDIDATE"
+                  ? isConfirmedNew
+                    ? parsedAuthors
+                    : selectedCandidate
+                    ? selectedCandidate.authors || []
+                    : []
                   : parsedAuthors;
+              const showPositionSelector =
+                item.classification !== "INVALID" &&
+                (item.classification !== "TITLE_YEAR_CANDIDATE" || Boolean(decision)) &&
+                positionChoices.length > 0;
+
+              const selectDecision = (nextValue) => {
+                setConfirmedMatches((m) => ({ ...m, [idxKey]: nextValue }));
+                setAuthorPositions((p) => {
+                  const next = { ...p };
+                  delete next[idxKey];
+                  return next;
+                });
+              };
 
               return (
                 <div
@@ -719,32 +791,45 @@ export default function DiscoveryImportTab({ onImported }) {
                   {item.classification === "TITLE_YEAR_CANDIDATE" && (
                     <div className="bg-amber-50 border border-amber-200 rounded p-3 space-y-2 text-xs">
                       <div className="font-semibold text-amber-900">
-                        Select matching canonical publication (or leave unselected to skip):
+                        Select matching canonical publication, import as new, or leave unselected to skip:
                       </div>
                       {candidateList.map((cand) => (
                         <label key={cand.id} className="flex items-start gap-2 cursor-pointer">
                           <input
                             type="radio"
                             name={`match-${idxKey}`}
-                            checked={confirmedMatches[idxKey] === cand.id}
-                            onChange={() =>
-                              setConfirmedMatches((m) => ({ ...m, [idxKey]: cand.id }))
-                            }
+                            checked={decision === cand.id}
+                            onChange={() => selectDecision(cand.id)}
                           />
                           <span>
-                            <strong>{cand.title}</strong> ({cand.publication_year})
+                            Reuse: <strong>{cand.title}</strong> ({cand.publication_year})
                             {cand.venue_name ? ` — ${cand.venue_name}` : ""}
                             {cand.doi ? ` — DOI: ${cand.doi}` : ""}
                           </span>
                         </label>
                       ))}
+                      <label className="flex items-start gap-2 cursor-pointer pt-1 border-t border-amber-200">
+                        <input
+                          type="radio"
+                          name={`match-${idxKey}`}
+                          checked={isConfirmedNew}
+                          onChange={() => selectDecision("__NEW__")}
+                        />
+                        <span>
+                          <strong>Import as new publication</strong> (different from the candidate(s) above)
+                        </span>
+                      </label>
                     </div>
                   )}
 
-                  {item.classification !== "INVALID" && positionChoices.length > 0 && (
+                  {showPositionSelector && (
                     <div className="pt-1 flex flex-wrap items-center gap-2 text-xs">
                       <label className="font-medium text-slate-700">
-                        Confirm your author position:
+                        Confirm your author position (
+                        {item.classification === "EXACT_DOI_MATCH" || selectedCandidate
+                          ? "canonical author list"
+                          : "parsed Scholar author list"}
+                        ):
                       </label>
                       <select
                         value={authorPositions[idxKey] || ""}

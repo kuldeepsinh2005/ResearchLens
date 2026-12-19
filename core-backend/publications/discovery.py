@@ -874,6 +874,7 @@ def _prevalidate_import_request(
     *,
     classified_items: list[dict[str, Any]],
     confirmed_matches: dict[str, str],
+    confirmed_new_indices: list[int],
     author_positions: dict[str, int],
 ) -> None:
     """Validate request-wide confirmation maps and UUID syntax before any DB writes."""
@@ -886,6 +887,40 @@ def _prevalidate_import_request(
                 {
                     "confirmed_matches": (
                         f"Item index {idx_key} is out of range for batch of size {total_items}."
+                    )
+                }
+            )
+
+    confirmed_new_keys: set[str] = set()
+    for idx_int in confirmed_new_indices:
+        if idx_int < 0 or idx_int >= total_items:
+            raise ValidationError(
+                {
+                    "confirmed_new_indices": (
+                        f"Item index {idx_int} is out of range for batch of size {total_items}."
+                    )
+                }
+            )
+        confirmed_new_keys.add(str(idx_int))
+
+    overlap = sorted(set(confirmed_matches.keys()) & confirmed_new_keys)
+    if overlap:
+        raise ValidationError(
+            {
+                "confirmed_new_indices": (
+                    "An item index cannot appear in both confirmed_matches and "
+                    f"confirmed_new_indices: {', '.join(overlap)}."
+                )
+            }
+        )
+
+    for idx_int in confirmed_new_indices:
+        classified = classified_items[idx_int]
+        if classified["classification"] != "TITLE_YEAR_CANDIDATE":
+            raise ValidationError(
+                {
+                    "confirmed_new_indices": (
+                        f"Item {idx_int} is not a TITLE_YEAR_CANDIDATE and cannot use confirmed_new_indices."
                     )
                 }
             )
@@ -1046,18 +1081,22 @@ def import_discovered_records(
     faculty_profile: FacultyProfile,
     user,
     confirmed_matches: dict[str, str] | None = None,
+    confirmed_new_indices: list[int] | None = None,
     author_positions: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Import discovery items with request-wide pre-validation and per-record transactions."""
     confirmed_matches = confirmed_matches or {}
+    confirmed_new_indices = confirmed_new_indices or []
     author_positions = author_positions or {}
 
     classified_items = [classify_record(item) for item in parsed_items]
     _prevalidate_import_request(
         classified_items=classified_items,
         confirmed_matches=confirmed_matches,
+        confirmed_new_indices=confirmed_new_indices,
         author_positions=author_positions,
     )
+    confirmed_new_set = {int(i) for i in confirmed_new_indices}
 
     results: list[dict[str, Any]] = []
     counts = {
@@ -1088,8 +1127,13 @@ def import_discovered_records(
 
         record = classified["record"]
         selected_candidate_id = confirmed_matches.get(idx_key)
+        is_confirmed_new = idx in confirmed_new_set
 
-        if classification == "TITLE_YEAR_CANDIDATE" and selected_candidate_id is None:
+        if (
+            classification == "TITLE_YEAR_CANDIDATE"
+            and selected_candidate_id is None
+            and not is_confirmed_new
+        ):
             counts["skipped_unconfirmed_candidates"] += 1
             results.append(
                 {
@@ -1097,7 +1141,10 @@ def import_discovered_records(
                     "classification": classification,
                     "action": "SKIPPED",
                     "candidate_publication_ids": classified["candidate_publication_ids"],
-                    "reason": "Confirmation required: select one candidate in confirmed_matches.",
+                    "reason": (
+                        "Confirmation required: select one candidate in confirmed_matches "
+                        "or confirm as a new publication in confirmed_new_indices."
+                    ),
                 }
             )
             continue
@@ -1121,7 +1168,9 @@ def import_discovered_records(
             )
             continue
 
-        if classification == "NEW":
+        if classification == "NEW" or (
+            classification == "TITLE_YEAR_CANDIDATE" and is_confirmed_new
+        ):
             authors = record["authors"]
             if confirmed_pos is None:
                 counts["skipped_unconfirmed_candidates"] += 1

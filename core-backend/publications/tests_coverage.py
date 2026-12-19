@@ -730,3 +730,247 @@ class DiscoveryCoverageComparisonTests(TestCase):
             res_partial.data["warnings"],
             [{"provider": MetadataSource.OPENALEX, "message": "OpenAlex pagination cap reached."}],
         )
+
+
+class ScholarConfirmedNewIndicesTests(TestCase):
+    """Phase 2C regression tests for Scholar discovery confirmed_new_indices and partial batches."""
+
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.user = User.objects.create_user(
+            email="p2c.fac@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.FACULTY,
+        )
+        self.faculty = FacultyProfile.objects.create(
+            user=self.user,
+            department=self.dept,
+            full_name="Alice Patel",
+            designation="Professor",
+        )
+        self.other_user = User.objects.create_user(
+            email="p2c.other@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.FACULTY,
+        )
+        self.other_faculty = FacultyProfile.objects.create(
+            user=self.other_user,
+            department=self.dept,
+            full_name="Bob Mehta",
+            designation="Assistant Professor",
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+        self.existing_pub = Publication.objects.create(
+            title="Shared Title Conference Paper",
+            publication_year=2025,
+            venue_name="IEEE Conference A",
+            metadata_source=MetadataSource.OPENALEX,
+        )
+        PublicationAuthor.objects.create(
+            publication=self.existing_pub,
+            faculty=self.other_faculty,
+            author_name="Bob Mehta",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+        )
+        PublicationAuthor.objects.create(
+            publication=self.existing_pub,
+            faculty=None,
+            author_name="Alice Patel",
+            author_position=2,
+            approval_status=None,
+        )
+
+    def test_confirmed_new_creates_separate_publication_and_pending_assoc(self):
+        pub_before = Publication.objects.count()
+        # Same title + year as existing_pub, but genuinely different authors and venue
+        res = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Shared Title Conference Paper",
+                        "publication_year": 2025,
+                        "venue_name": "ACM Workshop B",
+                        "authors": ["Alice Patel", "Carol Shah"],
+                    }
+                ],
+                "confirmed_new_indices": [0],
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["created_publications"], 1)
+        self.assertEqual(res.data["created_pending_associations"], 1)
+        self.assertEqual(Publication.objects.count(), pub_before + 1)
+        new_pub_id = res.data["items"][0]["publication_id"]
+        self.assertNotEqual(str(new_pub_id), str(self.existing_pub.id))
+        new_assoc = PublicationAuthor.objects.get(publication_id=new_pub_id, faculty=self.faculty)
+        self.assertEqual(new_assoc.approval_status, ApprovalStatus.PENDING)
+        self.assertEqual(new_assoc.author_position, 1)
+
+    def test_confirmed_existing_reuses_and_preserves_existing_association(self):
+        # First reuse links Alice as PENDING at canonical position 2
+        res1 = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Shared Title Conference Paper",
+                        "publication_year": 2025,
+                        "authors": ["Bob Mehta", "Alice Patel"],
+                    }
+                ],
+                "confirmed_matches": {"0": str(self.existing_pub.id)},
+                "author_positions": {"0": 2},
+            },
+            format="json",
+        )
+        self.assertEqual(res1.status_code, 200)
+        self.assertEqual(res1.data["reused_publications"], 1)
+        self.assertEqual(res1.data["created_pending_associations"], 1)
+
+        assoc = PublicationAuthor.objects.get(publication=self.existing_pub, faculty=self.faculty)
+        assoc.approval_status = ApprovalStatus.APPROVED
+        assoc.is_removed = True
+        assoc.save(update_fields=["approval_status", "is_removed"])
+
+        # Re-importing preserves APPROVED + is_removed with zero duplicate rows
+        res2 = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Shared Title Conference Paper",
+                        "publication_year": 2025,
+                        "authors": ["Alice Patel", "Bob Mehta"],
+                    }
+                ],
+                "confirmed_matches": {"0": str(self.existing_pub.id)},
+            },
+            format="json",
+        )
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.data["preserved_existing_associations"], 1)
+        self.assertEqual(
+            PublicationAuthor.objects.filter(publication=self.existing_pub, faculty=self.faculty).count(),
+            1,
+        )
+        assoc.refresh_from_db()
+        self.assertEqual(assoc.approval_status, ApprovalStatus.APPROVED)
+        self.assertTrue(assoc.is_removed)
+
+    def test_conflicting_and_invalid_confirmed_new_indices_rejected(self):
+        # Overlap between confirmed_matches and confirmed_new_indices -> 400
+        res_overlap = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Shared Title Conference Paper",
+                        "publication_year": 2025,
+                        "authors": ["Alice Patel", "Bob Mehta"],
+                    }
+                ],
+                "confirmed_matches": {"0": str(self.existing_pub.id)},
+                "confirmed_new_indices": [0],
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_overlap.status_code, 400)
+
+        # Out of range index -> 400
+        res_oob = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Shared Title Conference Paper",
+                        "publication_year": 2025,
+                        "authors": ["Alice Patel", "Bob Mehta"],
+                    }
+                ],
+                "confirmed_new_indices": [5],
+            },
+            format="json",
+        )
+        self.assertEqual(res_oob.status_code, 400)
+
+        # Using confirmed_new_indices on a NEW (non-TITLE_YEAR_CANDIDATE) record -> 400
+        res_wrong_class = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Completely Unique Paper",
+                        "publication_year": 2024,
+                        "authors": ["Alice Patel"],
+                    }
+                ],
+                "confirmed_new_indices": [0],
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_wrong_class.status_code, 400)
+
+    def test_stale_position_mismatch_duplicate_prevention_and_partial_batch(self):
+        # Stale/mismatched position on canonical reuse (pos 1 is Bob Mehta, not Alice Patel)
+        res_stale = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Shared Title Conference Paper",
+                        "publication_year": 2025,
+                        "authors": ["Alice Patel", "Bob Mehta"],
+                    }
+                ],
+                "confirmed_matches": {"0": str(self.existing_pub.id)},
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_stale.status_code, 200)
+        self.assertEqual(res_stale.data["errors"], 1)
+        self.assertFalse(
+            PublicationAuthor.objects.filter(publication=self.existing_pub, faculty=self.faculty).exists()
+        )
+
+        # Partial batch:
+        # 0: INVALID (missing year)
+        # 1: NEW with confirmed pos -> CREATED
+        # 2: TITLE_YEAR_CANDIDATE with no decision -> SKIPPED
+        # 3: TITLE_YEAR_CANDIDATE confirmed_new with out-of-range author_position -> ERROR
+        # 4: Strong exact duplicate confirmed_new -> safely reused (no duplicate publication)
+        pub_before = Publication.objects.count()
+        res_batch = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {"title": "Missing Year Entry", "authors": ["Alice Patel"]},
+                    {"title": "Brand New Valid Paper", "publication_year": 2024, "authors": ["Alice Patel"]},
+                    {"title": "Shared Title Conference Paper", "publication_year": 2025, "authors": ["Alice Patel"]},
+                    {"title": "Shared Title Conference Paper", "publication_year": 2025, "authors": ["Alice Patel"]},
+                    {
+                        "title": "Shared Title Conference Paper",
+                        "publication_year": 2025,
+                        "venue_name": "IEEE Conference A",
+                        "authors": ["Bob Mehta", "Alice Patel"],
+                    },
+                ],
+                "confirmed_new_indices": [3, 4],
+                "author_positions": {"1": 1, "3": 5, "4": 2},
+            },
+            format="json",
+        )
+        self.assertEqual(res_batch.status_code, 200)
+        self.assertEqual(res_batch.data["created_publications"], 1)
+        self.assertEqual(res_batch.data["reused_publications"], 1)
+        self.assertEqual(res_batch.data["skipped_unconfirmed_candidates"], 1)
+        self.assertEqual(res_batch.data["errors"], 2)
+        self.assertEqual(Publication.objects.count(), pub_before + 1)

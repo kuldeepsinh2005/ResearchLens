@@ -674,6 +674,11 @@ class DiscoveryImportSerializer(DiscoveryPreviewSerializer):
         required=False,
         default=dict,
     )
+    confirmed_new_indices = serializers.ListField(
+        child=serializers.IntegerField(min_value=0),
+        required=False,
+        default=list,
+    )
 
     def _normalize_index_map(self, mapping: dict, field_name: str) -> dict:
         normalized = {}
@@ -710,6 +715,45 @@ class DiscoveryImportSerializer(DiscoveryPreviewSerializer):
                         f"Position for key '{raw_k}' must be a positive integer."
                     )
         return self._normalize_index_map(value, "author_positions")
+
+    def validate_confirmed_new_indices(self, value):
+        raw_list = (
+            self.initial_data.get("confirmed_new_indices")
+            if isinstance(self.initial_data, dict)
+            else None
+        )
+        if isinstance(raw_list, list):
+            for raw_item in raw_list:
+                if isinstance(raw_item, bool) or not isinstance(raw_item, int):
+                    raise serializers.ValidationError(
+                        "confirmed_new_indices entries must be non-negative integers."
+                    )
+        seen = set()
+        normalized = []
+        for idx in value:
+            if idx in seen:
+                raise serializers.ValidationError(
+                    f"Duplicate item index '{idx}' in confirmed_new_indices."
+                )
+            seen.add(idx)
+            normalized.append(int(idx))
+        return normalized
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        matches = attrs.get("confirmed_matches") or {}
+        new_indices = attrs.get("confirmed_new_indices") or []
+        overlap = sorted(set(matches.keys()) & {str(i) for i in new_indices})
+        if overlap:
+            raise serializers.ValidationError(
+                {
+                    "confirmed_new_indices": (
+                        "An item index cannot appear in both confirmed_matches and "
+                        f"confirmed_new_indices: {', '.join(overlap)}."
+                    )
+                }
+            )
+        return attrs
 
 
 class FacultyWorksDiscoverySerializer(serializers.Serializer):
