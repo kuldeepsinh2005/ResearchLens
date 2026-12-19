@@ -688,7 +688,7 @@ export default function DiscoveryImportTab({ onImported }) {
           </div>
 
           {(() => {
-            const preCounts = { ready: 0, needsConfirm: 0, willSkip: 0, invalid: 0 };
+            const preCounts = { ready: 0, requiresReview: 0, invalid: 0 };
             for (const item of previewData.items || []) {
               const idxKey = String(item.index);
               const decision = confirmedMatches[idxKey];
@@ -696,40 +696,29 @@ export default function DiscoveryImportTab({ onImported }) {
               if (item.classification === "INVALID") {
                 preCounts.invalid += 1;
               } else if (item.classification === "TITLE_YEAR_CANDIDATE") {
-                if (!decision) {
-                  preCounts.needsConfirm += 1;
-                  preCounts.willSkip += 1;
-                } else if (!hasPos) {
-                  preCounts.needsConfirm += 1;
-                  preCounts.willSkip += 1;
-                } else {
-                  preCounts.ready += 1;
-                }
-              } else if (item.classification === "NEW") {
+                if (decision && hasPos) preCounts.ready += 1;
+                else preCounts.requiresReview += 1;
+              } else if (
+                item.classification === "NEW" ||
+                item.classification === "EXACT_DOI_MATCH"
+              ) {
                 if (hasPos) preCounts.ready += 1;
-                else {
-                  preCounts.needsConfirm += 1;
-                  preCounts.willSkip += 1;
-                }
-              } else if (item.classification === "EXACT_DOI_MATCH") {
-                if (hasPos) preCounts.ready += 1;
-                else {
-                  preCounts.needsConfirm += 1;
-                  preCounts.willSkip += 1;
-                }
+                else preCounts.requiresReview += 1;
               }
             }
             return (
-              <div className="flex flex-wrap gap-2 text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
                 <span className="font-semibold text-slate-700">Pre-Import Summary:</span>
                 <span className="text-emerald-700 font-medium">Ready: {preCounts.ready}</span>
                 <span className="text-amber-800 font-medium">
-                  Needs Confirmation: {preCounts.needsConfirm}
-                </span>
-                <span className="text-slate-600 font-medium">
-                  Will Skip (if imported now): {preCounts.willSkip}
+                  Requires Review: {preCounts.requiresReview}
                 </span>
                 <span className="text-rose-700 font-medium">Invalid: {preCounts.invalid}</span>
+                {preCounts.requiresReview > 0 && (
+                  <span className="text-slate-500">
+                    (Existing associations on matched publications are preserved automatically without selecting a position.)
+                  </span>
+                )}
               </div>
             );
           })()}

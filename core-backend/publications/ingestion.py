@@ -465,6 +465,7 @@ def ingest_publication_candidate(
     verified_orcids: set[str] | None = None,
     verified_openalex_ids: set[str] | None = None,
     fill_missing_metadata_on_reuse: bool = True,
+    validate_position_against_canonical: bool = False,
 ) -> dict[str, Any]:
     """Unified Phase 7 publication ingestion and independent association orchestrator."""
     title = (candidate.get("title") or "").strip()
@@ -477,7 +478,11 @@ def ingest_publication_candidate(
     normalized_authors = _validate_and_normalize_authors(
         raw_authors=candidate.get("authors"),
         actor_faculty=actor_faculty,
-        actor_author_position=actor_author_position,
+        actor_author_position=(
+            None
+            if (confirmed_publication_id is not None and validate_position_against_canonical)
+            else actor_author_position
+        ),
         ingestion_mode=ingestion_mode,
     )
 
@@ -539,9 +544,17 @@ def ingest_publication_candidate(
                         actor_user=actor_user,
                     )
                 expected_actor_name = (
-                    normalized_authors[actor_author_position - 1]["author_name"]
-                    if actor_author_position is not None
-                    else None
+                    actor_faculty.full_name
+                    if (
+                        confirmed_publication_id is not None
+                        and validate_position_against_canonical
+                        and actor_author_position is not None
+                    )
+                    else (
+                        normalized_authors[actor_author_position - 1]["author_name"]
+                        if actor_author_position is not None
+                        else None
+                    )
                 )
                 assoc, created = _link_or_preserve_faculty_on_reused_pub(
                     publication=pub,

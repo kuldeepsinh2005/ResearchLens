@@ -974,3 +974,174 @@ class ScholarConfirmedNewIndicesTests(TestCase):
         self.assertEqual(res_batch.data["skipped_unconfirmed_candidates"], 1)
         self.assertEqual(res_batch.data["errors"], 2)
         self.assertEqual(Publication.objects.count(), pub_before + 1)
+
+    def test_confirmed_reuse_allows_reordered_scholar_authors_and_rejects_wrong_canonical_pos(self):
+        reordered_pub = Publication.objects.create(
+            title="Reordered Authors Paper",
+            publication_year=2025,
+            venue_name="IEEE Venue",
+            metadata_source=MetadataSource.OPENALEX,
+        )
+        PublicationAuthor.objects.create(
+            publication=reordered_pub,
+            faculty=None,
+            author_name="Author A",
+            author_position=1,
+        )
+        PublicationAuthor.objects.create(
+            publication=reordered_pub,
+            faculty=None,
+            author_name="Alice Patel",
+            author_position=2,
+        )
+        PublicationAuthor.objects.create(
+            publication=reordered_pub,
+            faculty=None,
+            author_name="Author C",
+            author_position=3,
+        )
+
+        # Wrong canonical position (1 = Author A) must be rejected
+        res_bad = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Reordered Authors Paper",
+                        "publication_year": 2025,
+                        "authors": ["Alice Patel", "Author A", "Author C"],
+                    }
+                ],
+                "confirmed_matches": {"0": str(reordered_pub.id)},
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_bad.status_code, 200)
+        self.assertEqual(res_bad.data["errors"], 1)
+        self.assertFalse(
+            PublicationAuthor.objects.filter(publication=reordered_pub, faculty=self.faculty).exists()
+        )
+
+        # Correct canonical position (2 = Alice Patel) succeeds despite Scholar order differing
+        res_ok = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Reordered Authors Paper",
+                        "publication_year": 2025,
+                        "authors": ["Alice Patel", "Author A", "Author C"],
+                    }
+                ],
+                "confirmed_matches": {"0": str(reordered_pub.id)},
+                "author_positions": {"0": 2},
+            },
+            format="json",
+        )
+        self.assertEqual(res_ok.status_code, 200)
+        self.assertEqual(res_ok.data["reused_publications"], 1)
+        self.assertEqual(res_ok.data["created_pending_associations"], 1)
+
+        canonical_after = list(
+            PublicationAuthor.objects.filter(publication=reordered_pub)
+            .order_by("author_position")
+            .values_list("author_position", "author_name", "faculty_id")
+        )
+        self.assertEqual(
+            canonical_after,
+            [
+                (1, "Author A", None),
+                (2, "Alice Patel", self.faculty.id),
+                (3, "Author C", None),
+            ],
+        )
+
+    def test_confirmed_new_outcome_classification_distinguishes_created_exact_doi_and_strong_match(self):
+        # 1. Strong bibliographic match reused when confirmed_new is passed
+        pub_before = Publication.objects.count()
+        res_strong = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Shared Title Conference Paper",
+                        "publication_year": 2025,
+                        "venue_name": "IEEE Conference A",
+                        "authors": ["Bob Mehta", "Alice Patel"],
+                    }
+                ],
+                "confirmed_new_indices": [0],
+                "author_positions": {"0": 2},
+            },
+            format="json",
+        )
+        self.assertEqual(res_strong.status_code, 200)
+        self.assertEqual(res_strong.data["reused_publications"], 1)
+        self.assertEqual(res_strong.data["items"][0]["classification"], "STRONG_BIBLIOGRAPHIC_MATCH")
+        self.assertEqual(res_strong.data["items"][0]["action"], "REUSED_STRONG_MATCH")
+        self.assertEqual(Publication.objects.count(), pub_before)
+
+        # 2. Exact DOI match reused inside ingest_publication_candidate (mocked classify returning EXACT_DOI_MATCH)
+        doi_pub = Publication.objects.create(
+            title="DOI Match Canonical",
+            publication_year=2024,
+            doi="10.9000/exact-doi-test",
+            metadata_source=MetadataSource.CROSSREF,
+        )
+        PublicationAuthor.objects.create(
+            publication=doi_pub,
+            faculty=None,
+            author_name="Alice Patel",
+            author_position=1,
+        )
+        from unittest.mock import patch as _patch
+        from publications.ingestion import ingest_publication_candidate as _real_ingest
+
+        def _fake_ingest(**kwargs):
+            out = _real_ingest(**kwargs)
+            return {**out, "action": "REUSED", "classification": "EXACT_DOI_MATCH", "publication_id": str(doi_pub.id)}
+
+        with _patch("publications.ingestion.ingest_publication_candidate", side_effect=_fake_ingest):
+            res_doi = self.client.post(
+                "/api/v1/discovery/import/",
+                {
+                    "records": [
+                        {
+                            "title": "DOI Match Canonical",
+                            "publication_year": 2024,
+                            "doi": None,
+                            "authors": ["Alice Patel"],
+                        }
+                    ],
+                    "confirmed_new_indices": [0],
+                    "author_positions": {"0": 1},
+                },
+                format="json",
+            )
+        self.assertEqual(res_doi.status_code, 200)
+        self.assertEqual(res_doi.data["reused_publications"], 1)
+        self.assertEqual(res_doi.data["items"][0]["classification"], "EXACT_DOI_MATCH")
+        self.assertEqual(res_doi.data["items"][0]["action"], "REUSED_EXACT_DOI")
+
+        # 3. Genuinely new record creates a new publication with action=CREATED
+        pub_before_new = Publication.objects.count()
+        res_new = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Genuinely Distinct New Paper",
+                        "publication_year": 2024,
+                        "venue_name": "Different Venue",
+                        "authors": ["Alice Patel"],
+                    }
+                ],
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_new.status_code, 200)
+        self.assertEqual(res_new.data["created_publications"], 1)
+        self.assertEqual(res_new.data["items"][0]["action"], "CREATED")
+        self.assertEqual(Publication.objects.count(), pub_before_new + 1)

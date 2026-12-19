@@ -1243,11 +1243,21 @@ def import_discovered_records(
                 counts["preserved_existing_associations"] += len(
                     outcome.get("preserved_associations") or []
                 )
+                outcome_class = outcome.get("classification")
+                if outcome_class == "EXACT_DOI_MATCH":
+                    item_class = "EXACT_DOI_MATCH"
+                    item_action = "REUSED_EXACT_DOI"
+                elif outcome_class == "STRONG_BIBLIOGRAPHIC_MATCH":
+                    item_class = "STRONG_BIBLIOGRAPHIC_MATCH"
+                    item_action = "REUSED_STRONG_MATCH"
+                else:
+                    item_class = outcome_class or classification
+                    item_action = outcome.get("action") or "REUSED"
                 results.append(
                     {
                         "index": idx,
-                        "classification": "EXACT_DOI_MATCH",
-                        "action": "REUSED_EXACT_DOI",
+                        "classification": item_class,
+                        "action": item_action,
                         "publication_id": outcome["publication_id"],
                     }
                 )
@@ -1313,6 +1323,7 @@ def import_discovered_records(
                 confirmed_publication_id=target_pub_id,
                 actor_author_position=confirmed_pos,
                 fill_missing_metadata_on_reuse=True,
+                validate_position_against_canonical=True,
             )
             actor_link = PublicationAuthor.objects.filter(
                 publication_id=target_pub_id,
