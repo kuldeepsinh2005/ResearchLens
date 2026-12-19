@@ -634,3 +634,99 @@ class DiscoveryCoverageComparisonTests(TestCase):
         self.assertEqual(imp_res.data["errors"], 1)
         self.assertEqual(imp_res.data["items"][0]["classification"], "INVALID")
         self.assertEqual(Publication.objects.count(), pub_count_before)
+
+    @patch("publications.discovery.OpenAlexClient.fetch_author_works")
+    @patch("publications.discovery.verify_researcher_identifier")
+    def test_provider_status_failed_empty_success_and_partial(self, mock_verify, mock_fetch):
+        mock_verify.return_value = {
+            "status": "VERIFIED_MATCH",
+            "normalized_identifier": "A123456789",
+            "warning": None,
+        }
+        self.client.force_authenticate(user=self.faculty_user)
+        payload = {
+            "records": [
+                {
+                    "title": "Status Check Paper",
+                    "publication_year": 2024,
+                    "doi": "10.1000/status-check",
+                    "authors": ["Alice Patel"],
+                }
+            ]
+        }
+
+        # FAILED (actual OpenAlexClient.fetch_author_works return shape) -> OPENALEX_UNAVAILABLE
+        mock_fetch.return_value = {
+            "status": "FAILED",
+            "candidates": [],
+            "warnings": ["OpenAlex rate limit exceeded (HTTP 429)."],
+        }
+        res_failed = self.client.post("/api/v1/discovery/coverage/", payload, format="json")
+        self.assertEqual(res_failed.status_code, 200)
+        self.assertEqual(res_failed.data["openalex_status"], "FAILED")
+        self.assertFalse(res_failed.data["openalex_available"])
+        self.assertEqual(res_failed.data["summary"]["scholar_only"], 0)
+        self.assertEqual(res_failed.data["summary"]["openalex_unavailable"], 1)
+        self.assertEqual(res_failed.data["summary"]["missing_from_researchlens"], 1)
+        self.assertEqual(res_failed.data["items"][0]["coverage"], "OPENALEX_UNAVAILABLE")
+        self.assertEqual(res_failed.data["items"][0]["researchlens_status"], "MISSING")
+        self.assertEqual(
+            res_failed.data["warnings"],
+            [{"provider": MetadataSource.OPENALEX, "message": "OpenAlex rate limit exceeded (HTTP 429)."}],
+        )
+
+        # EMPTY -> available (successful retrieval with zero works) -> SCHOLAR_ONLY
+        mock_fetch.return_value = {
+            "status": "EMPTY",
+            "candidates": [],
+            "warnings": [],
+        }
+        res_empty = self.client.post("/api/v1/discovery/coverage/", payload, format="json")
+        self.assertEqual(res_empty.status_code, 200)
+        self.assertEqual(res_empty.data["openalex_status"], "EMPTY")
+        self.assertTrue(res_empty.data["openalex_available"])
+        self.assertEqual(res_empty.data["summary"]["scholar_only"], 1)
+        self.assertEqual(res_empty.data["summary"]["openalex_unavailable"], 0)
+        self.assertEqual(res_empty.data["items"][0]["coverage"], "SCHOLAR_ONLY")
+
+        # SUCCESS -> available -> normal comparison
+        mock_fetch.return_value = {
+            "status": "SUCCESS",
+            "candidates": [
+                _oa_candidate(
+                    title="Status Check Paper",
+                    year=2024,
+                    doi="10.1000/status-check",
+                )["candidate"]
+            ],
+            "warnings": [],
+        }
+        res_ok = self.client.post("/api/v1/discovery/coverage/", payload, format="json")
+        self.assertEqual(res_ok.status_code, 200)
+        self.assertEqual(res_ok.data["openalex_status"], "SUCCESS")
+        self.assertTrue(res_ok.data["openalex_available"])
+        self.assertEqual(res_ok.data["summary"]["in_both"], 1)
+        self.assertEqual(res_ok.data["summary"]["openalex_unavailable"], 0)
+
+        # PARTIAL -> available with warnings preserved
+        mock_fetch.return_value = {
+            "status": "PARTIAL",
+            "candidates": [
+                _oa_candidate(
+                    title="Status Check Paper",
+                    year=2024,
+                    doi="10.1000/status-check",
+                )["candidate"]
+            ],
+            "warnings": ["OpenAlex pagination cap reached."],
+        }
+        res_partial = self.client.post("/api/v1/discovery/coverage/", payload, format="json")
+        self.assertEqual(res_partial.status_code, 200)
+        self.assertEqual(res_partial.data["openalex_status"], "PARTIAL")
+        self.assertTrue(res_partial.data["openalex_available"])
+        self.assertEqual(res_partial.data["summary"]["in_both"], 1)
+        self.assertEqual(res_partial.data["summary"]["openalex_unavailable"], 0)
+        self.assertEqual(
+            res_partial.data["warnings"],
+            [{"provider": MetadataSource.OPENALEX, "message": "OpenAlex pagination cap reached."}],
+        )
