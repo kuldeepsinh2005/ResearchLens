@@ -11,8 +11,8 @@ from difflib import SequenceMatcher
 from itertools import combinations
 from typing import Any
 
-from django.contrib.postgres.search import SearchQuery, SearchVector
-from django.db.models import Case, IntegerField, Q, Value, When
+from django.contrib.postgres.search import SearchQuery, SearchRank, SearchVector
+from django.db.models import Case, F, FloatField, IntegerField, Q, Value, When
 
 from .author_matching import normalize_person_name
 from .models import Publication
@@ -259,13 +259,21 @@ def build_candidate_retrieval_queryset(
         else []
     )
 
+    rank_whens = []
+    if raw_tsquery:
+        rank_query = SearchQuery(" | ".join(tokens), search_type="raw", config="simple")
+        rank_expr = SearchRank(F("_title_fts"), rank_query)
+    else:
+        rank_expr = Value(0.0, output_field=FloatField())
+
     qs = (
         qs.annotate(
             _doi_rank=Case(*doi_whens, default=Value(1), output_field=IntegerField()),
             _title_rank=Case(*title_whens, default=Value(1), output_field=IntegerField()),
+            _fts_rank=rank_expr,
             _year_rank=Case(*year_whens, default=Value(2), output_field=IntegerField()),
         )
-        .order_by("_doi_rank", "_title_rank", "_year_rank", "created_at", "id")
+        .order_by("_doi_rank", "_title_rank", "-_fts_rank", "_year_rank", "created_at", "id")
         .prefetch_related("authors")[:max_candidates]
     )
     return qs
@@ -311,10 +319,10 @@ def evaluate_publication_pair(
         sig_b = {t for t in toks_b if len(t) >= 4 and t not in _STOPWORDS}
         min_tokens = min(len(toks_a), len(toks_b))
         min_sig_tokens = min(len(sig_a), len(sig_b))
-        union_len = len(toks_a | toks_b)
-        inter_len = len(toks_a & toks_b)
-        title_token_jaccard = inter_len / union_len if union_len else 0.0
-        title_token_containment = inter_len / min_tokens if min_tokens else 0.0
+        sig_union_len = len(sig_a | sig_b)
+        sig_inter_len = len(sig_a & sig_b)
+        title_token_jaccard = sig_inter_len / sig_union_len if sig_union_len else 0.0
+        title_token_containment = sig_inter_len / min_sig_tokens if min_sig_tokens else 0.0
     else:
         title_seq_ratio = 0.0
         title_token_jaccard = 0.0

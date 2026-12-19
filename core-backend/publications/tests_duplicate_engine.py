@@ -109,6 +109,33 @@ class DuplicateEngineRetrievalAndQueryTests(TestCase):
         results = list(qs)
         self.assertEqual(len(results), 5)
 
+    def test_relevance_ranking_with_over_100_candidates(self):
+        # Create 110 older publications matching 2 of the top-5 longest tokens (trajectories, detection)
+        for i in range(110):
+            _create_pub(
+                title=f"Unrelated Trajectories Detection Experiment Number {i}",
+                year=2025,
+                authors=["Other Author"],
+            )
+        # Create a newer publication matching ALL 5 significant tokens
+        best_match = _create_pub(
+            title="Behavioral Biometrics: Comparison of Keystroke Dynamics and Mouse Trajectories for Bot Detection",
+            year=2025,
+            authors=["Disha Modi", "Bhavika Gambhava"],
+        )
+
+        candidates = retrieve_duplicate_candidates(
+            {
+                "title": "Keystroke Dynamics vs Mouse Trajectories for Bot Detection: A Behavioral Biometrics Comparison",
+                "publication_year": 2025,
+                "authors": ["Disha Modi", "Bhavika Gambhava"],
+            },
+            max_candidates=MAX_CANDIDATES,
+        )
+        self.assertEqual(len(candidates), MAX_CANDIDATES)
+        # More relevant newer candidate must outrank the 110 older 2-token matches
+        self.assertEqual(candidates[0].id, best_match.id)
+
 
 class DuplicateEngineRegressionExamplesTests(TestCase):
     """Regression dataset covering Examples A-E, DOI discrepancies, and calibration boundaries."""
