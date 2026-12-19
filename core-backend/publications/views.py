@@ -13,6 +13,7 @@ from faculty.models import FacultyProfile
 
 from .deduplication import merge_publications
 from .discovery import (
+    compare_scholar_and_openalex_coverage,
     import_discovered_records,
     import_faculty_works_candidates,
     parse_bibtex_entries,
@@ -533,6 +534,57 @@ class DiscoveryPreviewView(APIView):
         parsed_items = _parse_discovery_payload(serializer.validated_data)
         return Response(
             preview_discovery_records(parsed_items),
+            status=status.HTTP_200_OK,
+        )
+
+
+class DiscoveryCoverageView(APIView):
+    """Read-only unified coverage comparison across Scholar export, OpenAlex, and ResearchLens."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request):
+        try:
+            faculty_profile = request.user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+        serializer = DiscoveryPreviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        parsed_items = _parse_discovery_payload(serializer.validated_data)
+        scholar_preview = preview_discovery_records(parsed_items)
+
+        try:
+            openalex_preview = preview_faculty_works_discovery(
+                faculty_profile,
+                enrich_incomplete=False,
+            )
+        except Exception:
+            openalex_preview = {
+                "status": "ERROR",
+                "message": (
+                    "OpenAlex retrieval failed unexpectedly. Scholar export results "
+                    "are still shown below against ResearchLens."
+                ),
+                "verified_identifiers": {"openalex_id": None, "orcid": None},
+                "summary": {
+                    "total": 0,
+                    "NEW": 0,
+                    "EXACT_DOI_MATCH": 0,
+                    "STRONG_BIBLIOGRAPHIC_MATCH": 0,
+                    "FUZZY_DUPLICATE_CANDIDATE": 0,
+                },
+                "candidates": [],
+                "warnings": [
+                    {
+                        "provider": "OPENALEX",
+                        "message": "OpenAlex retrieval failed unexpectedly.",
+                    }
+                ],
+            }
+
+        return Response(
+            compare_scholar_and_openalex_coverage(scholar_preview, openalex_preview),
             status=status.HTTP_200_OK,
         )
 

@@ -13,6 +13,12 @@ export default function DiscoveryImportTab({ onImported }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
+  // Phase 2B unified coverage comparison (Scholar export vs OpenAlex vs ResearchLens)
+  const [coverageData, setCoverageData] = useState(null);
+  const [coverageFilter, setCoverageFilter] = useState("ALL");
+  const [coverageLoading, setCoverageLoading] = useState(false);
+  const [coverageError, setCoverageError] = useState("");
+
   // Phase 9 automatic OpenAlex + Crossref historical works discovery
   const [autoData, setAutoData] = useState(null);
   const [autoSelected, setAutoSelected] = useState({});
@@ -102,6 +108,9 @@ export default function DiscoveryImportTab({ onImported }) {
     setConfirmedMatches({});
     setAuthorPositions({});
     setImportResult(null);
+    setCoverageData(null);
+    setCoverageFilter("ALL");
+    setCoverageError("");
   };
 
   const handleFormatChange = (nextFormat) => {
@@ -160,6 +169,37 @@ export default function DiscoveryImportTab({ onImported }) {
       setError(err.message || "Preview failed.");
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleCompareCoverage = async () => {
+    setCoverageError("");
+    setError("");
+    setImportResult(null);
+    setAutoImportRes(null);
+    setCoverageLoading(true);
+    try {
+      const payload = buildPayload();
+      const res = await discoveryApi.coverage(payload);
+      setCoverageData(res);
+      setCoverageFilter("ALL");
+      // Populate existing preview panels so faculty reuse existing import workflows.
+      if (res.scholar_preview) {
+        setPreviewData(res.scholar_preview);
+        setPreviewedSignature(currentSignature);
+        setConfirmedMatches({});
+        setAuthorPositions({});
+      }
+      if (res.openalex_preview) {
+        setAutoData(res.openalex_preview);
+        setAutoSelected({});
+        setAutoConfirmedMatches({});
+        setAutoPositions({});
+      }
+    } catch (err) {
+      setCoverageError(err.message || "Coverage comparison failed.");
+    } finally {
+      setCoverageLoading(false);
     }
   };
 
@@ -412,18 +452,26 @@ export default function DiscoveryImportTab({ onImported }) {
             className="w-full rounded-lg border border-slate-300 p-3 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
           />
 
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button
               type="submit"
-              disabled={loading}
+              disabled={loading || coverageLoading}
               className="rounded-lg bg-slate-900 text-white px-4 py-2 text-sm font-medium hover:bg-slate-800 disabled:opacity-50"
             >
               {loading ? "Processing..." : "Preview Matches"}
             </button>
+            <button
+              type="button"
+              disabled={loading || coverageLoading || !rawInput.trim()}
+              onClick={handleCompareCoverage}
+              className="rounded-lg bg-emerald-700 text-white px-4 py-2 text-sm font-medium hover:bg-emerald-800 disabled:opacity-50"
+            >
+              {coverageLoading ? "Comparing..." : "Compare Coverage (Scholar vs OpenAlex)"}
+            </button>
             {isPreviewCurrent && (
               <button
                 type="button"
-                disabled={loading}
+                disabled={loading || coverageLoading}
                 onClick={handleImport}
                 className="rounded-lg bg-indigo-600 text-white px-4 py-2 text-sm font-medium hover:bg-indigo-700 disabled:opacity-50"
               >
@@ -433,6 +481,159 @@ export default function DiscoveryImportTab({ onImported }) {
           </div>
         </form>
       </section>
+
+      <AlertBanner message={coverageError} onDismiss={() => setCoverageError("")} />
+
+      {coverageData && (
+        <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold text-slate-900">
+              Unified Publication Coverage Comparison
+            </h2>
+            <p className="text-xs text-slate-500">
+              Compares your uploaded Scholar export, the current OpenAlex retrieval (up to 200 works),
+              and ResearchLens. Source coverage and ResearchLens status are tracked independently.
+              Use the existing Scholar Import and OpenAlex Import Selected sections below to import missing works.
+            </p>
+          </div>
+
+          {coverageData.openalex_message && (
+            <div className="p-3 rounded-lg border border-amber-200 bg-amber-50 text-xs text-amber-900">
+              {coverageData.openalex_message}
+            </div>
+          )}
+          {(coverageData.warnings || []).map((w, i) => (
+            <div key={i} className="p-2.5 rounded border border-amber-200 bg-amber-50 text-xs text-amber-800">
+              <strong>{w.provider}:</strong> {w.message}
+            </div>
+          ))}
+
+          <div className="flex flex-wrap gap-2 text-xs font-semibold">
+            <span className="px-2.5 py-1 rounded bg-emerald-50 text-emerald-800">
+              Both Sources: {coverageData.summary?.in_both ?? 0}
+            </span>
+            <span className="px-2.5 py-1 rounded bg-indigo-50 text-indigo-800">
+              Scholar Only: {coverageData.summary?.scholar_only ?? 0}
+            </span>
+            <span className="px-2.5 py-1 rounded bg-sky-50 text-sky-800">
+              OpenAlex Only: {coverageData.summary?.openalex_only ?? 0}
+            </span>
+            <span className="px-2.5 py-1 rounded bg-slate-100 text-slate-800">
+              Present in ResearchLens: {coverageData.summary?.present_in_researchlens ?? 0}
+            </span>
+            <span className="px-2.5 py-1 rounded bg-rose-50 text-rose-800">
+              Missing from ResearchLens: {coverageData.summary?.missing_from_researchlens ?? 0}
+            </span>
+            <span className="px-2.5 py-1 rounded bg-amber-50 text-amber-800">
+              Needs Review: {coverageData.summary?.needs_review ?? 0}
+            </span>
+            {(coverageData.summary?.scholar_invalid ?? 0) > 0 && (
+              <span className="px-2.5 py-1 rounded bg-red-100 text-red-800">
+                Invalid Scholar Entries: {coverageData.summary.scholar_invalid}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-1.5 text-xs">
+            {[
+              { key: "ALL", label: "All" },
+              { key: "IN_BOTH", label: "Both Sources" },
+              { key: "SCHOLAR_ONLY", label: "Scholar Only" },
+              { key: "OPENALEX_ONLY", label: "OpenAlex Only" },
+              { key: "MISSING_RL", label: "Missing from ResearchLens" },
+              { key: "PRESENT_RL", label: "Present in ResearchLens" },
+              { key: "NEEDS_REVIEW", label: "Needs Review" },
+              { key: "INVALID", label: "Invalid" },
+            ].map((f) => (
+              <button
+                key={f.key}
+                type="button"
+                onClick={() => setCoverageFilter(f.key)}
+                className={`px-2.5 py-1 rounded border font-medium ${
+                  coverageFilter === f.key
+                    ? "bg-slate-900 text-white border-slate-900"
+                    : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="space-y-2">
+            {(coverageData.items || [])
+              .filter((entry) => {
+                if (coverageFilter === "ALL") return true;
+                if (coverageFilter === "MISSING_RL") return entry.researchlens_status === "MISSING";
+                if (coverageFilter === "PRESENT_RL") return entry.researchlens_status === "PRESENT";
+                if (coverageFilter === "NEEDS_REVIEW") return Boolean(entry.needs_review);
+                return entry.coverage === coverageFilter;
+              })
+              .map((entry, idx) => {
+                const sRec = entry.scholar_item?.record;
+                const oaCand = entry.openalex_item?.candidate;
+                const title = sRec?.title || oaCand?.title || "Untitled / Invalid Entry";
+                const year = sRec?.publication_year ?? oaCand?.publication_year ?? "Year missing";
+                const doi = sRec?.doi || oaCand?.doi || null;
+                const venue = sRec?.venue_name || oaCand?.venue_name || null;
+
+                const coverageLabel =
+                  entry.coverage === "IN_BOTH"
+                    ? "Both Sources"
+                    : entry.coverage === "SCHOLAR_ONLY"
+                    ? "Not found in current OpenAlex retrieval"
+                    : entry.coverage === "OPENALEX_ONLY"
+                    ? "Not found in uploaded Scholar export"
+                    : "Invalid Scholar Entry";
+
+                return (
+                  <div key={idx} className="rounded-lg border border-slate-200 p-3 space-y-1 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold text-slate-900">
+                        {title} ({year})
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <span className="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-700 font-medium">
+                          {coverageLabel}
+                        </span>
+                        {entry.researchlens_status && (
+                          <span
+                            className={`px-2 py-0.5 rounded border font-semibold ${
+                              entry.researchlens_status === "PRESENT"
+                                ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                : entry.researchlens_status === "NEEDS_REVIEW"
+                                ? "bg-amber-50 text-amber-800 border-amber-200"
+                                : "bg-rose-50 text-rose-700 border-rose-200"
+                            }`}
+                          >
+                            ResearchLens: {entry.researchlens_status}
+                          </span>
+                        )}
+                        {entry.is_ambiguous && (
+                          <span className="px-2 py-0.5 rounded border border-amber-300 bg-amber-100 text-amber-900 font-medium">
+                            Ambiguous ({entry.match_basis})
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="text-slate-600">
+                      {venue || "No venue"}
+                      {doi ? ` • DOI: ${doi}` : ""}
+                      {entry.match_basis && entry.match_basis !== "NONE"
+                        ? ` • Match: ${entry.match_basis}`
+                        : ""}
+                    </div>
+                    {entry.coverage === "INVALID" && (entry.scholar_item?.errors || []).length > 0 && (
+                      <div className="text-rose-700">
+                        Errors: {entry.scholar_item.errors.join("; ")}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+          </div>
+        </section>
+      )}
 
       {previewData && (
         <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
