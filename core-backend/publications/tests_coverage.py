@@ -292,7 +292,7 @@ class DiscoveryCoverageComparisonTests(TestCase):
             "bibtex": "@article{p1, title={My Scholar Paper}, author={Alice Patel}, year={2024}, journal={IEEE}}"
         }
 
-        # Missing/unverified identifiers
+        # Missing/unverified identifiers -> OPENALEX_UNAVAILABLE (never SCHOLAR_ONLY)
         mock_oa.return_value = _mock_oa_preview(
             [],
             status="UNVERIFIED_IDENTIFIERS",
@@ -303,16 +303,38 @@ class DiscoveryCoverageComparisonTests(TestCase):
         res1 = self.client.post("/api/v1/discovery/coverage/", payload, format="json")
         self.assertEqual(res1.status_code, 200)
         self.assertEqual(res1.data["openalex_status"], "UNVERIFIED_IDENTIFIERS")
-        self.assertEqual(res1.data["summary"]["scholar_only"], 1)
+        self.assertFalse(res1.data["openalex_available"])
+        self.assertEqual(res1.data["summary"]["scholar_only"], 0)
+        self.assertEqual(res1.data["summary"]["openalex_unavailable"], 1)
         self.assertEqual(res1.data["summary"]["missing_from_researchlens"], 1)
+        self.assertEqual(res1.data["items"][0]["coverage"], "OPENALEX_UNAVAILABLE")
         self.assertEqual(len(res1.data["warnings"]), 1)
 
-        # Unexpected OpenAlex provider failure still returns Scholar comparison
+        # Missing identifiers (IDENTIFIER_REQUIRED) -> OPENALEX_UNAVAILABLE
+        mock_oa.return_value = _mock_oa_preview(
+            [],
+            status="IDENTIFIER_REQUIRED",
+            message="Configure and verify an OpenAlex ID or ORCID.",
+            warnings=[],
+            oa_id=None,
+        )
+        res_id = self.client.post("/api/v1/discovery/coverage/", payload, format="json")
+        self.assertEqual(res_id.status_code, 200)
+        self.assertEqual(res_id.data["openalex_status"], "IDENTIFIER_REQUIRED")
+        self.assertFalse(res_id.data["openalex_available"])
+        self.assertEqual(res_id.data["summary"]["scholar_only"], 0)
+        self.assertEqual(res_id.data["summary"]["openalex_unavailable"], 1)
+        self.assertEqual(res_id.data["summary"]["missing_from_researchlens"], 1)
+
+        # Unexpected OpenAlex provider failure -> OPENALEX_UNAVAILABLE (still preserves RL status)
         mock_oa.side_effect = RuntimeError("OpenAlex timeout")
         res2 = self.client.post("/api/v1/discovery/coverage/", payload, format="json")
         self.assertEqual(res2.status_code, 200)
         self.assertEqual(res2.data["openalex_status"], "ERROR")
-        self.assertEqual(res2.data["summary"]["scholar_only"], 1)
+        self.assertFalse(res2.data["openalex_available"])
+        self.assertEqual(res2.data["summary"]["scholar_only"], 0)
+        self.assertEqual(res2.data["summary"]["openalex_unavailable"], 1)
+        self.assertEqual(res2.data["summary"]["missing_from_researchlens"], 1)
         self.assertTrue(res2.data["warnings"])
 
     @patch("publications.views.preview_faculty_works_discovery")
@@ -430,23 +452,29 @@ class DiscoveryCoverageComparisonTests(TestCase):
 
         summary = res.data["summary"]
         self.assertEqual(summary["scholar_total"], 7)
-        self.assertEqual(summary["scholar_valid"], 5)
-        self.assertEqual(summary["scholar_invalid"], 2)
+        # Missing-year records remain eligible for coverage comparison (not silently marked INVALID).
+        self.assertEqual(summary["scholar_valid"], 7)
+        self.assertEqual(summary["scholar_invalid"], 0)
+        self.assertEqual(summary["missing_year"], 2)
         self.assertEqual(summary["openalex_total"], 2)
         # Only anon2024multiline matches via TITLE_YEAR_EXACT.
         # anon2025orgdoi must NOT silently promote `organization` to `doi` and auto-match.
         self.assertEqual(summary["in_both"], 1)
-        self.assertEqual(summary["scholar_only"], 4)
+        self.assertEqual(summary["scholar_only"], 6)
         self.assertEqual(summary["openalex_only"], 1)
-        self.assertEqual(summary["total_entries"], 6)
+        self.assertEqual(summary["total_entries"], 8)
 
         items = res.data["items"]
-        invalid_items = [e for e in items if e["coverage"] == "INVALID"]
-        self.assertEqual(len(invalid_items), 2)
-        for inv in invalid_items:
+        missing_year_items = [e for e in items if e["missing_year"]]
+        self.assertEqual(len(missing_year_items), 2)
+        for my_item in missing_year_items:
+            self.assertEqual(my_item["coverage"], "SCHOLAR_ONLY")
+            self.assertEqual(my_item["researchlens_status"], "NEEDS_REVIEW")
+            self.assertTrue(my_item["year_required_for_import"])
+            self.assertTrue(my_item["needs_review"])
             self.assertIn(
                 "A valid publication_year >= 1 is required.",
-                inv["scholar_item"]["errors"],
+                my_item["scholar_item"]["errors"],
             )
 
         # Multiline title matched cleanly via TITLE_YEAR_EXACT
@@ -496,3 +524,113 @@ class DiscoveryCoverageComparisonTests(TestCase):
         # Zero DB writes
         self.assertEqual(Publication.objects.count(), pub_count_before)
         self.assertEqual(PublicationAuthor.objects.count(), assoc_count_before)
+
+    @patch("publications.views.preview_faculty_works_discovery")
+    def test_missing_year_doi_match_no_title_only_and_import_guard(self, mock_oa):
+        existing_pub = Publication.objects.create(
+            title="Existing Paper Matched By DOI",
+            publication_year=2022,
+            doi="10.5555/my-doi-paper",
+            metadata_source=MetadataSource.CROSSREF,
+        )
+        PublicationAuthor.objects.create(
+            publication=existing_pub,
+            faculty=self.faculty,
+            author_name="Alice Patel",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+        )
+        pub_count_before = Publication.objects.count()
+
+        mock_oa.return_value = _mock_oa_preview(
+            [
+                _oa_candidate(
+                    title="Existing Paper Matched By DOI",
+                    year=2022,
+                    doi="https://doi.org/10.5555/MY-DOI-PAPER",
+                    dedup_class="EXACT_DOI_MATCH",
+                ),
+                {
+                    "candidate": {
+                        "title": "Same Title Without Year Or DOI",
+                        "publication_year": None,
+                        "doi": None,
+                        "authors": [{"author_name": "Alice Patel", "author_position": 1}],
+                        "metadata_source": MetadataSource.OPENALEX,
+                        "source_url": "https://openalex.org/W_NOYEAR",
+                    },
+                    "author_matches": [],
+                    "deduplication": {
+                        "classification": "NEW",
+                        "requires_review": False,
+                        "candidates": [],
+                    },
+                    "requires_confirmation": False,
+                },
+            ]
+        )
+
+        bibtex = """
+@article{my_with_doi,
+  title={Existing Paper Matched By DOI},
+  author={Alice Patel},
+  doi={10.5555/my-doi-paper}
+}
+
+@article{my_without_doi,
+  title={Same Title Without Year Or DOI},
+  author={Alice Patel}
+}
+
+@article{structurally_bad,
+  title={Missing Both Year And Author}
+}
+"""
+        self.client.force_authenticate(user=self.faculty_user)
+        res = self.client.post(
+            "/api/v1/discovery/coverage/",
+            {"bibtex": bibtex},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        summary = res.data["summary"]
+        self.assertEqual(summary["scholar_total"], 3)
+        self.assertEqual(summary["scholar_valid"], 2)
+        self.assertEqual(summary["scholar_invalid"], 1)  # missing author stays INVALID
+        # Only my_with_doi matches via DOI_EXACT; no title-only matching!
+        self.assertEqual(summary["in_both"], 1)
+        self.assertEqual(summary["scholar_only"], 1)
+        self.assertEqual(summary["openalex_only"], 1)
+
+        doi_entry = next(e for e in res.data["items"] if e["coverage"] == "IN_BOTH")
+        self.assertEqual(doi_entry["match_basis"], "DOI_EXACT")
+        self.assertEqual(doi_entry["researchlens_status"], "PRESENT")
+        self.assertTrue(doi_entry["missing_year"])
+        self.assertFalse(doi_entry["year_required_for_import"])
+
+        # Both sides missing year & DOI remain separate and flagged for manual review
+        no_doi_scholar = next(e for e in res.data["items"] if e["coverage"] == "SCHOLAR_ONLY")
+        self.assertEqual(no_doi_scholar["match_basis"], "NONE")
+        self.assertEqual(no_doi_scholar["researchlens_status"], "NEEDS_REVIEW")
+        self.assertTrue(no_doi_scholar["missing_year"])
+        self.assertTrue(no_doi_scholar["year_required_for_import"])
+        self.assertTrue(no_doi_scholar["needs_review"])
+
+        no_doi_oa = next(e for e in res.data["items"] if e["coverage"] == "OPENALEX_ONLY")
+        self.assertEqual(no_doi_oa["match_basis"], "NONE")
+        self.assertTrue(no_doi_oa["missing_year"])
+        self.assertTrue(no_doi_oa["needs_review"])
+
+        # Missing-year record CANNOT be imported as a new canonical publication without resolving year
+        imp_res = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "bibtex": "@article{my_without_doi, title={Same Title Without Year Or DOI}, author={Alice Patel}}",
+            },
+            format="json",
+        )
+        self.assertEqual(imp_res.status_code, 200)
+        self.assertEqual(imp_res.data["created_publications"], 0)
+        self.assertEqual(imp_res.data["errors"], 1)
+        self.assertEqual(imp_res.data["items"][0]["classification"], "INVALID")
+        self.assertEqual(Publication.objects.count(), pub_count_before)

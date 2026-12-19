@@ -509,15 +509,23 @@ export default function DiscoveryImportTab({ onImported }) {
           ))}
 
           <div className="flex flex-wrap gap-2 text-xs font-semibold">
-            <span className="px-2.5 py-1 rounded bg-emerald-50 text-emerald-800">
-              Both Sources: {coverageData.summary?.in_both ?? 0}
-            </span>
-            <span className="px-2.5 py-1 rounded bg-indigo-50 text-indigo-800">
-              Scholar Only: {coverageData.summary?.scholar_only ?? 0}
-            </span>
-            <span className="px-2.5 py-1 rounded bg-sky-50 text-sky-800">
-              OpenAlex Only: {coverageData.summary?.openalex_only ?? 0}
-            </span>
+            {coverageData.openalex_available !== false ? (
+              <>
+                <span className="px-2.5 py-1 rounded bg-emerald-50 text-emerald-800">
+                  Both Sources: {coverageData.summary?.in_both ?? 0}
+                </span>
+                <span className="px-2.5 py-1 rounded bg-indigo-50 text-indigo-800">
+                  Scholar Only: {coverageData.summary?.scholar_only ?? 0}
+                </span>
+                <span className="px-2.5 py-1 rounded bg-sky-50 text-sky-800">
+                  OpenAlex Only: {coverageData.summary?.openalex_only ?? 0}
+                </span>
+              </>
+            ) : (
+              <span className="px-2.5 py-1 rounded bg-amber-100 text-amber-900">
+                OpenAlex Coverage Unavailable: {coverageData.summary?.openalex_unavailable ?? 0}
+              </span>
+            )}
             <span className="px-2.5 py-1 rounded bg-slate-100 text-slate-800">
               Present in ResearchLens: {coverageData.summary?.present_in_researchlens ?? 0}
             </span>
@@ -527,6 +535,11 @@ export default function DiscoveryImportTab({ onImported }) {
             <span className="px-2.5 py-1 rounded bg-amber-50 text-amber-800">
               Needs Review: {coverageData.summary?.needs_review ?? 0}
             </span>
+            {(coverageData.summary?.missing_year ?? 0) > 0 && (
+              <span className="px-2.5 py-1 rounded bg-amber-50 text-amber-900 border border-amber-200">
+                Missing Year: {coverageData.summary.missing_year}
+              </span>
+            )}
             {(coverageData.summary?.scholar_invalid ?? 0) > 0 && (
               <span className="px-2.5 py-1 rounded bg-red-100 text-red-800">
                 Invalid Scholar Entries: {coverageData.summary.scholar_invalid}
@@ -537,9 +550,13 @@ export default function DiscoveryImportTab({ onImported }) {
           <div className="flex flex-wrap gap-1.5 text-xs">
             {[
               { key: "ALL", label: "All" },
-              { key: "IN_BOTH", label: "Both Sources" },
-              { key: "SCHOLAR_ONLY", label: "Scholar Only" },
-              { key: "OPENALEX_ONLY", label: "OpenAlex Only" },
+              ...(coverageData.openalex_available !== false
+                ? [
+                    { key: "IN_BOTH", label: "Both Sources" },
+                    { key: "SCHOLAR_ONLY", label: "Scholar Only" },
+                    { key: "OPENALEX_ONLY", label: "OpenAlex Only" },
+                  ]
+                : [{ key: "OPENALEX_UNAVAILABLE", label: "OpenAlex Unavailable" }]),
               { key: "MISSING_RL", label: "Missing from ResearchLens" },
               { key: "PRESENT_RL", label: "Present in ResearchLens" },
               { key: "NEEDS_REVIEW", label: "Needs Review" },
@@ -584,6 +601,8 @@ export default function DiscoveryImportTab({ onImported }) {
                     ? "Not found in current OpenAlex retrieval"
                     : entry.coverage === "OPENALEX_ONLY"
                     ? "Not found in uploaded Scholar export"
+                    : entry.coverage === "OPENALEX_UNAVAILABLE"
+                    ? "OpenAlex coverage unavailable"
                     : "Invalid Scholar Entry";
 
                 return (
@@ -596,6 +615,13 @@ export default function DiscoveryImportTab({ onImported }) {
                         <span className="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-700 font-medium">
                           {coverageLabel}
                         </span>
+                        {entry.missing_year && (
+                          <span className="px-2 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-900 font-medium">
+                            {entry.year_required_for_import
+                              ? "Missing Year (required to import)"
+                              : "Missing Year in one source"}
+                          </span>
+                        )}
                         {entry.researchlens_status && (
                           <span
                             className={`px-2 py-0.5 rounded border font-semibold ${
