@@ -1549,6 +1549,15 @@ def import_faculty_works_candidates(
             )
         cand = sanitized_by_idx[idx_int]
         dedup = classify_candidate(cand)
+        if dedup["classification"] == "EXACT_DOI_MATCH" and dedup.get("requires_review"):
+            raise ValidationError(
+                {
+                    "confirmed_matches": (
+                        f"Item {idx_key} matches an existing DOI with metadata discrepancies "
+                        "and cannot be reused via confirmed_matches."
+                    )
+                }
+            )
         if str(selected_pub_id) not in dedup["candidate_publication_ids"]:
             raise ValidationError(
                 {
@@ -1596,8 +1605,17 @@ def import_faculty_works_candidates(
         # Revalidate confirmed_matches against current DB state right before write.
         if confirmed_pub_id is not None:
             current_dedup = classify_candidate(cand)
-            if str(confirmed_pub_id) not in current_dedup["candidate_publication_ids"]:
+            is_discrepant_doi = (
+                current_dedup["classification"] == "EXACT_DOI_MATCH"
+                and bool(current_dedup.get("requires_review"))
+            )
+            if is_discrepant_doi or str(confirmed_pub_id) not in current_dedup["candidate_publication_ids"]:
                 counts["confirmation_required"] += 1
+                warning_msg = (
+                    current_dedup["reason"]
+                    if is_discrepant_doi
+                    else "Repository state changed since preview; confirmed publication no longer matches this candidate."
+                )
                 results.append(
                     {
                         "index": idx,
@@ -1613,9 +1631,7 @@ def import_faculty_works_candidates(
                         "preserved_associations": [],
                         "ambiguous_authors": [],
                         "external_authors": [],
-                        "warnings": [
-                            "Repository state changed since preview; confirmed publication no longer matches this candidate."
-                        ],
+                        "warnings": [warning_msg],
                     }
                 )
                 continue

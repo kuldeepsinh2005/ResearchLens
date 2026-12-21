@@ -415,3 +415,150 @@ class HistoricalDiscoveryDuplicateIntegrationTests(TestCase):
         self.assertTrue(
             any(w["provider"] == MetadataSource.CROSSREF for w in res.data["warnings"])
         )
+
+    def test_confirmed_fuzzy_match_reusable_and_discrepant_doi_blocked_via_confirmed_matches(self):
+        from publications.ingestion import ingest_publication_candidate
+
+        pub_before = Publication.objects.count()
+        # 1. Discrepant EXACT_DOI_MATCH via confirmed_matches -> HTTP 400, zero writes
+        discrepant_cand = _oa_work(
+            title="Completely Unrelated Paper Title",
+            doi="10.1000/hd-ksd-2025",
+            publication_year=2020,
+            venue_name="Different Venue",
+            authors=[{"name": "Alice Patel", "author_name": "Alice Patel", "author_position": 1}],
+        )
+        res_blocked = self.client.post(
+            "/api/v1/discovery/faculty-works/import/",
+            {
+                "candidates": [discrepant_cand],
+                "confirmed_matches": {"0": str(self.pub_doi.id)},
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_blocked.status_code, 400)
+        self.assertIn("confirmed_matches", res_blocked.data)
+        self.assertEqual(Publication.objects.count(), pub_before)
+
+        # Direct ingestion call with confirmed_publication_id + use_centralized_dedup=True also blocks it
+        direct_blocked = ingest_publication_candidate(
+            candidate=discrepant_cand,
+            actor_faculty=self.fac_a,
+            actor_user=self.user_a,
+            ingestion_mode="DISCOVERY_IMPORT",
+            confirmed_publication_id=self.pub_doi.id,
+            actor_author_position=1,
+            use_centralized_dedup=True,
+        )
+        self.assertEqual(direct_blocked["action"], "CONFIRMATION_REQUIRED")
+        self.assertEqual(direct_blocked["classification"], "EXACT_DOI_MATCH")
+        self.assertTrue(direct_blocked["requires_review"])
+        self.assertFalse(direct_blocked["safe_to_reuse"])
+
+        # 2. Explicit confirmed FUZZY_DUPLICATE_CANDIDATE -> REUSED & preserves Bob's state
+        fuzzy_cand = _oa_work(
+            title="Keystroke Dynamics and Behavioral Biometrics via Deep Learnings",
+            doi=None,
+            publication_year=2025,
+            venue_name="COMS2",
+            authors=[
+                {"name": "Bob Mehta", "author_name": "Bob Mehta", "author_position": 1},
+                {"name": "Alice Patel", "author_name": "Alice Patel", "author_position": 2},
+            ],
+        )
+        res_fuzzy = self.client.post(
+            "/api/v1/discovery/faculty-works/import/",
+            {
+                "candidates": [fuzzy_cand],
+                "confirmed_matches": {"0": str(self.pub_doi.id)},
+                "author_positions": {"0": 2},
+            },
+            format="json",
+        )
+        self.assertEqual(res_fuzzy.status_code, 200)
+        self.assertEqual(Publication.objects.count(), pub_before)
+        self.assertEqual(res_fuzzy.data["summary"]["reused_publications"], 1)
+        self.assertEqual(res_fuzzy.data["results"][0]["action"], "REUSED")
+        self.assertEqual(res_fuzzy.data["results"][0]["publication_id"], str(self.pub_doi.id))
+
+        bob_link = PublicationAuthor.objects.get(publication=self.pub_doi, faculty=self.fac_b)
+        self.assertEqual(bob_link.approval_status, ApprovalStatus.APPROVED)
+        self.assertTrue(bob_link.is_removed)
+        alice_link = PublicationAuthor.objects.get(publication=self.pub_doi, faculty=self.fac_a)
+        self.assertEqual(alice_link.approval_status, ApprovalStatus.PENDING)
+        self.assertFalse(alice_link.is_removed)
+
+        # 3. Clean EXACT_DOI_MATCH reuse still works without altering existing states
+        clean_doi_cand = _oa_work(
+            title=self.pub_doi.title,
+            doi="https://doi.org/10.1000/HD-KSD-2025",
+            publication_year=2025,
+            venue_name="COMS2",
+        )
+        res_clean = self.client.post(
+            "/api/v1/discovery/faculty-works/import/",
+            {"candidates": [clean_doi_cand], "author_positions": {"0": 2}},
+            format="json",
+        )
+        self.assertEqual(res_clean.status_code, 200)
+        self.assertEqual(res_clean.data["results"][0]["action"], "REUSED")
+        self.assertEqual(res_clean.data["results"][0]["classification"], "EXACT_DOI_MATCH")
+        bob_link.refresh_from_db()
+        self.assertEqual(bob_link.approval_status, ApprovalStatus.APPROVED)
+        self.assertTrue(bob_link.is_removed)
+
+    def test_reuse_revalidates_compatibility_inside_transaction_after_lock(self):
+        from publications.duplicate_engine import classify_candidate as real_classify_candidate
+        from publications.ingestion import ingest_publication_candidate
+
+        cand = _oa_work(
+            title=self.pub_doi.title,
+            doi="10.1000/hd-ksd-2025",
+            publication_year=2025,
+            venue_name="COMS2",
+            abstract="Should not be written when locked check fails.",
+        )
+
+        # Outer check sees clean EXACT_DOI_MATCH; after select_for_update() lock, simulate
+        # concurrent change that makes it a discrepant EXACT_DOI_MATCH.
+        call_count = {"n": 0}
+
+        def shifting_classify(payload):
+            call_count["n"] += 1
+            res = real_classify_candidate(payload)
+            if call_count["n"] >= 2:
+                return {
+                    **res,
+                    "classification": "EXACT_DOI_MATCH",
+                    "safe_to_reuse": False,
+                    "requires_review": True,
+                    "reason": "Simulated concurrent DOI metadata conflict under lock.",
+                }
+            return res
+
+        with patch("publications.ingestion.classify_candidate", side_effect=shifting_classify):
+            outcome = ingest_publication_candidate(
+                candidate=cand,
+                actor_faculty=self.fac_a,
+                actor_user=self.user_a,
+                ingestion_mode="DISCOVERY_IMPORT",
+                actor_author_position=2,
+                fill_missing_metadata_on_reuse=True,
+                use_centralized_dedup=True,
+            )
+
+        self.assertEqual(call_count["n"], 2)
+        self.assertEqual(outcome["action"], "CONFIRMATION_REQUIRED")
+        self.assertEqual(outcome["classification"], "EXACT_DOI_MATCH")
+        self.assertFalse(outcome["safe_to_reuse"])
+        self.assertTrue(outcome["requires_review"])
+        # No metadata was filled and no new association was created.
+        self.pub_doi.refresh_from_db()
+        self.assertFalse(self.pub_doi.abstract)
+        self.assertFalse(
+            PublicationAuthor.objects.filter(publication=self.pub_doi, faculty=self.fac_a).exists()
+        )
+        bob_link = PublicationAuthor.objects.get(publication=self.pub_doi, faculty=self.fac_b)
+        self.assertEqual(bob_link.approval_status, ApprovalStatus.APPROVED)
+        self.assertTrue(bob_link.is_removed)

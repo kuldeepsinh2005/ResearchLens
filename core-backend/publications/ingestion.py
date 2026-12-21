@@ -496,18 +496,44 @@ def ingest_publication_candidate(
 
     norm_doi_val = normalize_doi(candidate.get("doi"))
     dedup = (
-        None
-        if confirmed_publication_id is not None
+        classify_candidate({**candidate, "authors": normalized_authors})
+        if use_centralized_dedup
         else (
-            classify_candidate({**candidate, "authors": normalized_authors})
-            if use_centralized_dedup
+            None
+            if confirmed_publication_id is not None
             else classify_publication_candidate(
                 {**candidate, "authors": normalized_authors}
             )
         )
     )
 
-    if dedup is not None and dedup.get("requires_review"):
+    if use_centralized_dedup and confirmed_publication_id is not None and dedup is not None:
+        is_discrepant_doi = (
+            dedup["classification"] == "EXACT_DOI_MATCH" and bool(dedup.get("requires_review"))
+        )
+        if is_discrepant_doi or str(confirmed_publication_id) not in dedup["candidate_publication_ids"]:
+            warning_msg = (
+                dedup["reason"]
+                if is_discrepant_doi
+                else "Confirmed publication no longer matches this candidate against current repository state."
+            )
+            return {
+                "action": "CONFIRMATION_REQUIRED",
+                "classification": dedup["classification"],
+                "publication_id": None,
+                "safe_to_reuse": False,
+                "requires_review": True,
+                "requires_confirmation": True,
+                "candidates": dedup["candidates"],
+                "evidence": dedup.get("evidence"),
+                "created_associations": [],
+                "preserved_associations": [],
+                "ambiguous_authors": [],
+                "external_authors": [],
+                "warnings": [warning_msg],
+            }
+
+    if confirmed_publication_id is None and dedup is not None and dedup.get("requires_review"):
         is_fuzzy_allowed_new = (
             dedup["classification"] == "FUZZY_DUPLICATE_CANDIDATE"
             and (ingestion_mode == "MANUAL_CREATE" or allow_fuzzy_as_new)
@@ -554,6 +580,46 @@ def ingest_publication_candidate(
                     raise ValidationError(
                         {"doi": "Candidate DOI conflicts with the target canonical publication."}
                     )
+                if use_centralized_dedup:
+                    locked_dedup = classify_candidate(
+                        {**candidate, "authors": normalized_authors}
+                    )
+                    is_discrepant_doi = (
+                        locked_dedup["classification"] == "EXACT_DOI_MATCH"
+                        and bool(locked_dedup.get("requires_review"))
+                    )
+                    target_still_matches = (
+                        str(pub.id) in locked_dedup["candidate_publication_ids"]
+                    )
+                    unconfirmed_unsafe = (
+                        confirmed_publication_id is None
+                        and not (
+                            locked_dedup["safe_to_reuse"]
+                            and not locked_dedup.get("requires_review")
+                        )
+                    )
+                    if is_discrepant_doi or not target_still_matches or unconfirmed_unsafe:
+                        warning_msg = (
+                            locked_dedup["reason"]
+                            if (is_discrepant_doi or unconfirmed_unsafe)
+                            else "Selected publication no longer matches this candidate under current repository state."
+                        )
+                        return {
+                            "action": "CONFIRMATION_REQUIRED",
+                            "classification": locked_dedup["classification"],
+                            "publication_id": None,
+                            "safe_to_reuse": False,
+                            "requires_review": True,
+                            "requires_confirmation": True,
+                            "candidates": locked_dedup["candidates"],
+                            "evidence": locked_dedup.get("evidence"),
+                            "created_associations": [],
+                            "preserved_associations": [],
+                            "ambiguous_authors": [],
+                            "external_authors": [],
+                            "warnings": [warning_msg],
+                        }
+                    dedup = locked_dedup
                 if fill_missing_metadata_on_reuse:
                     _fill_missing_publication_metadata(
                         publication=pub,
