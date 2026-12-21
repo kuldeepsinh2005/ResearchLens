@@ -17,7 +17,7 @@ from faculty.identifiers import verify_researcher_identifier
 from faculty.models import FacultyProfile
 
 from .author_matching import get_active_faculty_profiles, match_authors_to_faculty
-from .deduplication import classify_publication_candidate
+from .duplicate_engine import classify_candidate
 from .models import ApprovalStatus, MetadataSource, Publication, PublicationAuthor, VenueType
 from .providers import CrossrefClient, OpenAlexClient
 from .services import _get_constraint_name, normalize_doi, normalize_title
@@ -769,9 +769,6 @@ def preview_faculty_works_discovery(
                     warnings.append({"provider": MetadataSource.CROSSREF, "message": cr_warn})
 
     active_profiles = get_active_faculty_profiles()
-    existing_pubs = list(
-        Publication.objects.prefetch_related("authors").order_by("created_at", "id")
-    )
 
     verified_orcid_set = {verified_orcid.upper()} if verified_orcid else set()
     verified_oa_set = {verified_oa_id.upper()} if verified_oa_id else set()
@@ -784,10 +781,7 @@ def preview_faculty_works_discovery(
             verified_orcids=verified_orcid_set,
             verified_openalex_ids=verified_oa_set,
         )
-        dedup = classify_publication_candidate(
-            candidate,
-            existing_publications=existing_pubs,
-        )
+        dedup = classify_candidate(candidate)
         has_ambiguous_author = any(
             m["outcome"] == "AMBIGUOUS_MATCH" for m in author_matches
         )
@@ -1554,7 +1548,7 @@ def import_faculty_works_candidates(
                 {"confirmed_matches": f"Item {idx_key} has invalid candidate metadata."}
             )
         cand = sanitized_by_idx[idx_int]
-        dedup = classify_publication_candidate(cand)
+        dedup = classify_candidate(cand)
         if str(selected_pub_id) not in dedup["candidate_publication_ids"]:
             raise ValidationError(
                 {
@@ -1598,6 +1592,34 @@ def import_faculty_works_candidates(
         cand = sanitized_by_idx[idx]
         confirmed_pub_id = confirmed_matches.get(idx_key)
         actor_pos = author_positions.get(idx_key)
+
+        # Revalidate confirmed_matches against current DB state right before write.
+        if confirmed_pub_id is not None:
+            current_dedup = classify_candidate(cand)
+            if str(confirmed_pub_id) not in current_dedup["candidate_publication_ids"]:
+                counts["confirmation_required"] += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "action": "CONFIRMATION_REQUIRED",
+                        "classification": current_dedup["classification"],
+                        "publication_id": None,
+                        "safe_to_reuse": False,
+                        "requires_review": True,
+                        "requires_confirmation": True,
+                        "candidates": current_dedup["candidates"],
+                        "evidence": current_dedup.get("evidence"),
+                        "created_associations": [],
+                        "preserved_associations": [],
+                        "ambiguous_authors": [],
+                        "external_authors": [],
+                        "warnings": [
+                            "Repository state changed since preview; confirmed publication no longer matches this candidate."
+                        ],
+                    }
+                )
+                continue
+
         try:
             outcome = ingest_publication_candidate(
                 candidate=cand,
@@ -1608,6 +1630,7 @@ def import_faculty_works_candidates(
                 allow_fuzzy_as_new=(idx in confirmed_new_set),
                 actor_author_position=actor_pos,
                 fill_missing_metadata_on_reuse=True,
+                use_centralized_dedup=True,
             )
             action = outcome["action"]
             if action == "CREATED":

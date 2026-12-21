@@ -2,6 +2,53 @@ import { useState } from "react";
 import { discoveryApi } from "../../api/client.js";
 import AlertBanner from "../AlertBanner.jsx";
 
+function canSafelyReuseAutoCandidate(dedup) {
+  if (!dedup || !dedup.safe_to_reuse || dedup.requires_review) return false;
+  return (
+    dedup.classification === "EXACT_DOI_MATCH" ||
+    dedup.classification === "STRONG_BIBLIOGRAPHIC_MATCH"
+  );
+}
+
+function isDiscrepantDoiCandidate(dedup) {
+  return dedup?.classification === "EXACT_DOI_MATCH" && Boolean(dedup?.requires_review);
+}
+
+function getAutoClassificationBadge(dedup) {
+  if (!dedup?.classification) return null;
+  if (dedup.classification === "NEW") {
+    return {
+      label: "New publication",
+      className: "bg-indigo-50 text-indigo-800 border-indigo-200",
+    };
+  }
+  if (canSafelyReuseAutoCandidate(dedup)) {
+    return {
+      label:
+        dedup.classification === "EXACT_DOI_MATCH"
+          ? "Existing DOI match (safe to reuse)"
+          : "Strong match (safe to reuse)",
+      className: "bg-emerald-50 text-emerald-800 border-emerald-200",
+    };
+  }
+  if (isDiscrepantDoiCandidate(dedup)) {
+    return {
+      label: "DOI match — conflicting metadata (review required)",
+      className: "bg-amber-50 text-amber-900 border-amber-300",
+    };
+  }
+  if (dedup.classification === "FUZZY_DUPLICATE_CANDIDATE") {
+    return {
+      label: "Possible duplicate — verification required",
+      className: "bg-amber-50 text-amber-900 border-amber-300",
+    };
+  }
+  return {
+    label: dedup.classification,
+    className: "bg-slate-100 text-slate-700 border-slate-200",
+  };
+}
+
 export default function DiscoveryImportTab({ onImported }) {
   const [format, setFormat] = useState("bibtex"); // "bibtex" | "records"
   const [rawInput, setRawInput] = useState("");
@@ -61,6 +108,12 @@ export default function DiscoveryImportTab({ onImported }) {
     for (let newIdx = 0; newIdx < selectedIndices.length; newIdx += 1) {
       const origIdx = selectedIndices[newIdx];
       const item = autoData.candidates[origIdx];
+      if (isDiscrepantDoiCandidate(item?.deduplication)) {
+        setAutoError(
+          `Review required: "${item.candidate?.title || `Candidate #${origIdx + 1}`}" matches an existing DOI with conflicting metadata and cannot be imported directly.`
+        );
+        return;
+      }
       if (item?.deduplication?.classification === "FUZZY_DUPLICATE_CANDIDATE") {
         const choice = autoConfirmedMatches[origIdx];
         if (!choice) {
@@ -294,19 +347,39 @@ export default function DiscoveryImportTab({ onImported }) {
                   {autoData.candidates.map((item, idx) => {
                     const c = item.candidate;
                     const dedup = item.deduplication;
+                    const badge = getAutoClassificationBadge(dedup);
+                    const isDiscrepantDoi = isDiscrepantDoiCandidate(dedup);
+                    const isFuzzy = dedup?.classification === "FUZZY_DUPLICATE_CANDIDATE";
+                    const hasFuzzyDecision = Boolean(autoConfirmedMatches[idx]);
+                    const checkboxDisabled = isDiscrepantDoi || (isFuzzy && !hasFuzzyDecision);
+                    const discrepancies = dedup?.evidence?.metadata_discrepancies || [];
                     return (
                       <div key={idx} className="rounded-lg border border-slate-200 p-3 space-y-1.5">
-                        <label className="flex items-start gap-2 cursor-pointer">
+                        <label
+                          className={`flex items-start gap-2 ${
+                            checkboxDisabled ? "cursor-not-allowed opacity-80" : "cursor-pointer"
+                          }`}
+                        >
                           <input
                             type="checkbox"
-                            checked={Boolean(autoSelected[idx])}
+                            disabled={checkboxDisabled}
+                            checked={Boolean(autoSelected[idx]) && !checkboxDisabled}
                             onChange={(e) =>
                               setAutoSelected((s) => ({ ...s, [idx]: e.target.checked }))
                             }
                           />
-                          <div className="flex-1">
-                            <div className="font-semibold text-slate-900">
-                              {c.title} ({c.publication_year || "Year missing"})
+                          <div className="flex-1 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-slate-900">
+                                {c.title} ({c.publication_year || "Year missing"})
+                              </span>
+                              {badge && (
+                                <span
+                                  className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${badge.className}`}
+                                >
+                                  {badge.label}
+                                </span>
+                              )}
                             </div>
                             <div className="text-slate-600">
                               {c.venue_name || "No venue"}
@@ -316,13 +389,53 @@ export default function DiscoveryImportTab({ onImported }) {
                               Classification: <strong>{dedup?.classification}</strong>
                               {item.requires_confirmation ? " (Review required)" : ""}
                             </div>
+                            {dedup?.evidence?.summary && !isDiscrepantDoi && !isFuzzy && (
+                              <div className="text-slate-500">{dedup.evidence.summary}</div>
+                            )}
                           </div>
                         </label>
-                        {dedup?.classification === "FUZZY_DUPLICATE_CANDIDATE" && (
+                        {isDiscrepantDoi && (
+                          <div className="ml-6 rounded bg-amber-50 border border-amber-200 p-2.5 space-y-1.5 text-amber-900">
+                            <div className="font-medium">
+                              Metadata discrepancy — review required before reusing. Direct import is disabled.
+                            </div>
+                            {dedup?.reason && <div>{dedup.reason}</div>}
+                            {discrepancies.length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {discrepancies.map((code) => (
+                                  <span
+                                    key={code}
+                                    className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-[10px] font-semibold"
+                                  >
+                                    {code}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            {(dedup.candidates || []).map((cand) => (
+                              <div
+                                key={cand.id}
+                                className="rounded border border-amber-200 bg-white p-2 text-slate-800"
+                              >
+                                <div className="font-medium">
+                                  Existing record: {cand.title} ({cand.publication_year || "Year missing"})
+                                </div>
+                                <div className="text-slate-600">
+                                  {cand.venue_name || "No venue"}
+                                  {cand.doi ? ` • DOI: ${cand.doi}` : ""}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {isFuzzy && (
                           <div className="ml-6 rounded bg-amber-50 border border-amber-200 p-2.5 space-y-1.5">
                             <div className="font-medium text-amber-900">
-                              Potential duplicate found. Choose an action:
+                              Possible duplicate — verification required (not a confirmed duplicate). Choose an option to enable import:
                             </div>
+                            {dedup?.evidence?.summary && (
+                              <div className="text-amber-800">{dedup.evidence.summary}</div>
+                            )}
                             {(dedup.candidates || []).map((cand) => (
                               <label key={cand.id} className="flex items-start gap-2 cursor-pointer text-slate-800">
                                 <input
@@ -353,7 +466,7 @@ export default function DiscoveryImportTab({ onImported }) {
                             </label>
                           </div>
                         )}
-                        {Array.isArray(c.authors) && c.authors.length > 0 && (
+                        {Array.isArray(c.authors) && c.authors.length > 0 && !isDiscrepantDoi && (
                           <div className="pl-6 flex flex-wrap items-center gap-2">
                             <span className="text-slate-500">Your position:</span>
                             <select
@@ -382,7 +495,8 @@ export default function DiscoveryImportTab({ onImported }) {
               <div className="space-y-2">
                 <div className="p-3 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800">
                   Imported: Created {autoImportRes.summary?.created_publications ?? 0}, Reused{" "}
-                  {autoImportRes.summary?.reused_publications ?? 0}, Associations Created{" "}
+                  {autoImportRes.summary?.reused_publications ?? 0}, Review Required{" "}
+                  {autoImportRes.summary?.confirmation_required ?? 0}, Associations Created{" "}
                   {autoImportRes.summary?.created_associations ?? 0}, Preserved{" "}
                   {autoImportRes.summary?.preserved_existing_associations ?? 0}, Errors{" "}
                   {autoImportRes.summary?.errors ?? 0}.
@@ -393,12 +507,16 @@ export default function DiscoveryImportTab({ onImported }) {
                     className={`p-2 rounded border ${
                       it.action === "ERROR"
                         ? "border-rose-200 bg-rose-50 text-rose-800"
+                        : it.action === "CONFIRMATION_REQUIRED"
+                        ? "border-amber-200 bg-amber-50 text-amber-900"
                         : "border-slate-200 bg-slate-50 text-slate-700"
                     }`}
                   >
                     Item #{it.index + 1}: <strong>{it.action}</strong>
+                    {it.classification ? ` (${it.classification})` : ""}
                     {it.errors?.length ? ` — ${it.errors.join(", ")}` : ""}
                     {it.warnings?.length ? ` — ${it.warnings.join(", ")}` : ""}
+                    {it.evidence?.summary ? ` — ${it.evidence.summary}` : ""}
                   </div>
                 ))}
               </div>

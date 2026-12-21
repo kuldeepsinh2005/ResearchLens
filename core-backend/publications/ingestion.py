@@ -12,6 +12,7 @@ from faculty.models import FacultyProfile
 
 from .author_matching import author_names_match_for_slot, get_active_faculty_profiles, match_authors_to_faculty
 from .deduplication import classify_publication_candidate
+from .duplicate_engine import classify_candidate
 from .models import ApprovalStatus, MetadataSource, Publication, PublicationAuthor
 from .services import (
     _get_constraint_name,
@@ -466,6 +467,7 @@ def ingest_publication_candidate(
     verified_openalex_ids: set[str] | None = None,
     fill_missing_metadata_on_reuse: bool = True,
     validate_position_against_canonical: bool = False,
+    use_centralized_dedup: bool = False,
 ) -> dict[str, Any]:
     """Unified Phase 7 publication ingestion and independent association orchestrator."""
     title = (candidate.get("title") or "").strip()
@@ -496,19 +498,30 @@ def ingest_publication_candidate(
     dedup = (
         None
         if confirmed_publication_id is not None
-        else classify_publication_candidate(
-            {**candidate, "authors": normalized_authors}
+        else (
+            classify_candidate({**candidate, "authors": normalized_authors})
+            if use_centralized_dedup
+            else classify_publication_candidate(
+                {**candidate, "authors": normalized_authors}
+            )
         )
     )
 
-    if dedup is not None and dedup["classification"] == "FUZZY_DUPLICATE_CANDIDATE":
-        if ingestion_mode != "MANUAL_CREATE" and not allow_fuzzy_as_new:
+    if dedup is not None and dedup.get("requires_review"):
+        is_fuzzy_allowed_new = (
+            dedup["classification"] == "FUZZY_DUPLICATE_CANDIDATE"
+            and (ingestion_mode == "MANUAL_CREATE" or allow_fuzzy_as_new)
+        )
+        if not is_fuzzy_allowed_new:
             return {
                 "action": "CONFIRMATION_REQUIRED",
-                "classification": "FUZZY_DUPLICATE_CANDIDATE",
+                "classification": dedup["classification"],
                 "publication_id": None,
+                "safe_to_reuse": False,
+                "requires_review": True,
                 "requires_confirmation": True,
                 "candidates": dedup["candidates"],
+                "evidence": dedup.get("evidence"),
                 "created_associations": [],
                 "preserved_associations": [],
                 "ambiguous_authors": [],
@@ -519,7 +532,11 @@ def ingest_publication_candidate(
     reuse_pub_id = (
         str(confirmed_publication_id)
         if confirmed_publication_id is not None
-        else (dedup["matching_publication_id"] if dedup and dedup["safe_to_reuse"] else None)
+        else (
+            dedup["matching_publication_id"]
+            if dedup and dedup["safe_to_reuse"] and not dedup.get("requires_review")
+            else None
+        )
     )
     classification_label = (
         "CONFIRMED_REUSE"
@@ -595,7 +612,10 @@ def ingest_publication_candidate(
             "action": "REUSED",
             "classification": classification_label,
             "publication_id": str(pub.id),
+            "safe_to_reuse": bool(dedup["safe_to_reuse"]) if dedup else True,
+            "requires_review": bool(dedup.get("requires_review")) if dedup else False,
             "requires_confirmation": False,
+            "evidence": dedup.get("evidence") if (use_centralized_dedup and dedup) else None,
             "created_associations": created_assocs,
             "preserved_associations": preserved_assocs,
             "ambiguous_authors": ambiguous_authors,
@@ -651,7 +671,10 @@ def ingest_publication_candidate(
             "action": "CREATED",
             "classification": "NEW",
             "publication_id": str(pub.id),
+            "safe_to_reuse": False,
+            "requires_review": False,
             "requires_confirmation": False,
+            "evidence": dedup.get("evidence") if (use_centralized_dedup and dedup) else None,
             "created_associations": created_assocs,
             "preserved_associations": [],
             "ambiguous_authors": ambiguous_authors,
@@ -667,6 +690,24 @@ def ingest_publication_candidate(
                 else None
             )
             if winning_pub is not None and ingestion_mode != "MANUAL_CREATE":
+                if use_centralized_dedup:
+                    race_dedup = classify_candidate({**candidate, "authors": normalized_authors})
+                    if not (race_dedup["safe_to_reuse"] and not race_dedup.get("requires_review")):
+                        return {
+                            "action": "CONFIRMATION_REQUIRED",
+                            "classification": race_dedup["classification"],
+                            "publication_id": None,
+                            "safe_to_reuse": False,
+                            "requires_review": True,
+                            "requires_confirmation": True,
+                            "candidates": race_dedup["candidates"],
+                            "evidence": race_dedup.get("evidence"),
+                            "created_associations": [],
+                            "preserved_associations": [],
+                            "ambiguous_authors": [],
+                            "external_authors": [],
+                            "warnings": [race_dedup["reason"]],
+                        }
                 return ingest_publication_candidate(
                     candidate=candidate,
                     actor_faculty=actor_faculty,
@@ -677,6 +718,7 @@ def ingest_publication_candidate(
                     verified_orcids=verified_orcids,
                     verified_openalex_ids=verified_openalex_ids,
                     fill_missing_metadata_on_reuse=fill_missing_metadata_on_reuse,
+                    use_centralized_dedup=use_centralized_dedup,
                 )
             detail = {"doi": "A canonical publication with this DOI already exists."}
             if winning_pub is not None:
