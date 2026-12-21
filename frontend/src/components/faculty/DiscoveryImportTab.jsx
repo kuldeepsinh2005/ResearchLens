@@ -638,6 +638,16 @@ export default function DiscoveryImportTab({ onImported }) {
                 <span className="px-2.5 py-1 rounded bg-emerald-50 text-emerald-800">
                   Both Sources: {coverageData.summary?.in_both ?? 0}
                 </span>
+                {(coverageData.summary?.possible_matches ?? 0) > 0 && (
+                  <span className="px-2.5 py-1 rounded bg-amber-50 text-amber-900 border border-amber-200">
+                    Possible Matches: {coverageData.summary.possible_matches}
+                  </span>
+                )}
+                {(coverageData.summary?.ambiguous ?? 0) > 0 && (
+                  <span className="px-2.5 py-1 rounded bg-amber-100 text-amber-900 border border-amber-300">
+                    Ambiguous: {coverageData.summary.ambiguous}
+                  </span>
+                )}
                 <span className="px-2.5 py-1 rounded bg-indigo-50 text-indigo-800">
                   Scholar Only: {coverageData.summary?.scholar_only ?? 0}
                 </span>
@@ -677,6 +687,8 @@ export default function DiscoveryImportTab({ onImported }) {
               ...(coverageData.openalex_available !== false
                 ? [
                     { key: "IN_BOTH", label: "Both Sources" },
+                    { key: "POSSIBLE_MATCH", label: "Possible Match" },
+                    { key: "AMBIGUOUS", label: "Ambiguous" },
                     { key: "SCHOLAR_ONLY", label: "Scholar Only" },
                     { key: "OPENALEX_ONLY", label: "OpenAlex Only" },
                   ]
@@ -705,6 +717,7 @@ export default function DiscoveryImportTab({ onImported }) {
             {(coverageData.items || [])
               .filter((entry) => {
                 if (coverageFilter === "ALL") return true;
+                if (coverageFilter === "AMBIGUOUS") return Boolean(entry.is_ambiguous);
                 if (coverageFilter === "MISSING_RL") return entry.researchlens_status === "MISSING";
                 if (coverageFilter === "PRESENT_RL") return entry.researchlens_status === "PRESENT";
                 if (coverageFilter === "NEEDS_REVIEW") return Boolean(entry.needs_review);
@@ -717,10 +730,13 @@ export default function DiscoveryImportTab({ onImported }) {
                 const year = sRec?.publication_year ?? oaCand?.publication_year ?? "Year missing";
                 const doi = sRec?.doi || oaCand?.doi || null;
                 const venue = sRec?.venue_name || oaCand?.venue_name || null;
+                const discrepancies = entry.match_evidence?.metadata_discrepancies || [];
 
                 const coverageLabel =
                   entry.coverage === "IN_BOTH"
-                    ? "Both Sources"
+                    ? "Both Sources (Confirmed)"
+                    : entry.coverage === "POSSIBLE_MATCH"
+                    ? "Possible Match (Review Required)"
                     : entry.coverage === "SCHOLAR_ONLY"
                     ? "Not found in current OpenAlex retrieval"
                     : entry.coverage === "OPENALEX_ONLY"
@@ -730,15 +746,35 @@ export default function DiscoveryImportTab({ onImported }) {
                     : "Invalid Scholar Entry";
 
                 return (
-                  <div key={idx} className="rounded-lg border border-slate-200 p-3 space-y-1 text-xs">
+                  <div
+                    key={idx}
+                    className={`rounded-lg border p-3 space-y-1 text-xs ${
+                      entry.coverage === "POSSIBLE_MATCH" || entry.is_ambiguous
+                        ? "border-amber-200 bg-amber-50/40"
+                        : "border-slate-200"
+                    }`}
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="font-semibold text-slate-900">
                         {title} ({year})
                       </div>
                       <div className="flex flex-wrap gap-1.5">
-                        <span className="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-700 font-medium">
+                        <span
+                          className={`px-2 py-0.5 rounded border font-medium ${
+                            entry.coverage === "IN_BOTH"
+                              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                              : entry.coverage === "POSSIBLE_MATCH"
+                              ? "border-amber-300 bg-amber-50 text-amber-900"
+                              : "border-slate-200 bg-slate-50 text-slate-700"
+                          }`}
+                        >
                           {coverageLabel}
                         </span>
+                        {entry.match_classification && entry.coverage !== "INVALID" && (
+                          <span className="px-2 py-0.5 rounded border border-slate-200 bg-white text-slate-700 font-medium">
+                            {entry.match_classification}
+                          </span>
+                        )}
                         {entry.missing_year && (
                           <span className="px-2 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-900 font-medium">
                             {entry.year_required_for_import
@@ -773,6 +809,21 @@ export default function DiscoveryImportTab({ onImported }) {
                         ? ` • Match: ${entry.match_basis}`
                         : ""}
                     </div>
+                    {entry.match_evidence?.summary && (
+                      <div className="text-slate-600">{entry.match_evidence.summary}</div>
+                    )}
+                    {discrepancies.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {discrepancies.map((code) => (
+                          <span
+                            key={code}
+                            className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-[10px] font-semibold text-amber-900"
+                          >
+                            {code}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     {entry.coverage === "INVALID" && (entry.scholar_item?.errors || []).length > 0 && (
                       <div className="text-rose-700">
                         Errors: {entry.scholar_item.errors.join("; ")}

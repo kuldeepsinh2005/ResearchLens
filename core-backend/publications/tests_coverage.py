@@ -217,17 +217,19 @@ class DiscoveryCoverageComparisonTests(TestCase):
         self.assertEqual(summary["scholar_invalid"], 1)
         self.assertEqual(summary["openalex_total"], 4)
         self.assertEqual(summary["in_both"], 2)
-        self.assertEqual(summary["scholar_only"], 2)
-        self.assertEqual(summary["openalex_only"], 2)
-        # Unique valid entries = 2 (IN_BOTH) + 2 (SCHOLAR_ONLY) + 2 (OPENALEX_ONLY) = 6
-        self.assertEqual(summary["total_entries"], 6)
+        self.assertEqual(summary["possible_matches"], 1)
+        self.assertEqual(summary["scholar_only"], 1)
+        self.assertEqual(summary["openalex_only"], 1)
+        # Unique valid entries = 2 (IN_BOTH) + 1 (POSSIBLE_MATCH) + 1 (SCHOLAR_ONLY) + 1 (OPENALEX_ONLY) = 5
+        self.assertEqual(summary["total_entries"], 5)
         self.assertEqual(summary["present_in_researchlens"], 1)
-        self.assertEqual(summary["missing_from_researchlens"], 5)
+        self.assertEqual(summary["missing_from_researchlens"], 4)
         self.assertEqual(summary["researchlens_needs_review"], 0)
 
         bases = {(e["coverage"], e["match_basis"], e["researchlens_status"]) for e in data["items"]}
         self.assertIn(("IN_BOTH", "DOI_EXACT", "PRESENT"), bases)
-        self.assertIn(("IN_BOTH", "TITLE_YEAR_EXACT", "MISSING"), bases)
+        self.assertIn(("IN_BOTH", "STRONG_BIBLIOGRAPHIC", "MISSING"), bases)
+        self.assertIn(("POSSIBLE_MATCH", "FUZZY_CANDIDATE", "MISSING"), bases)
         self.assertIn(("SCHOLAR_ONLY", "NONE", "MISSING"), bases)
         self.assertIn(("OPENALEX_ONLY", "NONE", "MISSING"), bases)
         self.assertIn(("INVALID", "NONE", None), bases)
@@ -457,9 +459,11 @@ class DiscoveryCoverageComparisonTests(TestCase):
         self.assertEqual(summary["scholar_invalid"], 0)
         self.assertEqual(summary["missing_year"], 2)
         self.assertEqual(summary["openalex_total"], 2)
-        # Only anon2024multiline matches via TITLE_YEAR_EXACT.
+        # anon2024multiline surfaces as POSSIBLE_MATCH (requires review because BibTeX author order/format
+        # differs from OpenAlex strong-match criteria).
         # anon2025orgdoi must NOT silently promote `organization` to `doi` and auto-match.
-        self.assertEqual(summary["in_both"], 1)
+        self.assertEqual(summary["in_both"], 0)
+        self.assertEqual(summary["possible_matches"], 1)
         self.assertEqual(summary["scholar_only"], 6)
         self.assertEqual(summary["openalex_only"], 1)
         self.assertEqual(summary["total_entries"], 8)
@@ -477,10 +481,12 @@ class DiscoveryCoverageComparisonTests(TestCase):
                 my_item["scholar_item"]["errors"],
             )
 
-        # Multiline title matched cleanly via TITLE_YEAR_EXACT
-        matched = [e for e in items if e["coverage"] == "IN_BOTH"]
+        # Multiline title surfaced as POSSIBLE_MATCH (requires review, not confirmed IN_BOTH)
+        matched = [e for e in items if e["coverage"] == "POSSIBLE_MATCH"]
         self.assertEqual(len(matched), 1)
-        self.assertEqual(matched[0]["match_basis"], "TITLE_YEAR_EXACT")
+        self.assertEqual(matched[0]["match_basis"], "FUZZY_CANDIDATE")
+        self.assertEqual(matched[0]["match_classification"], "FUZZY_DUPLICATE_CANDIDATE")
+        self.assertTrue(matched[0]["needs_review"])
         self.assertEqual(
             matched[0]["scholar_item"]["record"]["title"],
             "Discrete Protocol Study: Differentiating Slow Start and Avoidance",
@@ -597,10 +603,12 @@ class DiscoveryCoverageComparisonTests(TestCase):
         self.assertEqual(summary["scholar_total"], 3)
         self.assertEqual(summary["scholar_valid"], 2)
         self.assertEqual(summary["scholar_invalid"], 1)  # missing author stays INVALID
-        # Only my_with_doi matches via DOI_EXACT; no title-only matching!
+        # Only my_with_doi is confirmed IN_BOTH via DOI_EXACT; my_without_doi surfaces as
+        # POSSIBLE_MATCH (requires human review, NOT confirmed IN_BOTH).
         self.assertEqual(summary["in_both"], 1)
-        self.assertEqual(summary["scholar_only"], 1)
-        self.assertEqual(summary["openalex_only"], 1)
+        self.assertEqual(summary["possible_matches"], 1)
+        self.assertEqual(summary["scholar_only"], 0)
+        self.assertEqual(summary["openalex_only"], 0)
 
         doi_entry = next(e for e in res.data["items"] if e["coverage"] == "IN_BOTH")
         self.assertEqual(doi_entry["match_basis"], "DOI_EXACT")
@@ -608,18 +616,15 @@ class DiscoveryCoverageComparisonTests(TestCase):
         self.assertTrue(doi_entry["missing_year"])
         self.assertFalse(doi_entry["year_required_for_import"])
 
-        # Both sides missing year & DOI remain separate and flagged for manual review
-        no_doi_scholar = next(e for e in res.data["items"] if e["coverage"] == "SCHOLAR_ONLY")
-        self.assertEqual(no_doi_scholar["match_basis"], "NONE")
-        self.assertEqual(no_doi_scholar["researchlens_status"], "NEEDS_REVIEW")
-        self.assertTrue(no_doi_scholar["missing_year"])
-        self.assertTrue(no_doi_scholar["year_required_for_import"])
-        self.assertTrue(no_doi_scholar["needs_review"])
-
-        no_doi_oa = next(e for e in res.data["items"] if e["coverage"] == "OPENALEX_ONLY")
-        self.assertEqual(no_doi_oa["match_basis"], "NONE")
-        self.assertTrue(no_doi_oa["missing_year"])
-        self.assertTrue(no_doi_oa["needs_review"])
+        # Both sides missing year & DOI remain flagged for human review as POSSIBLE_MATCH (never IN_BOTH)
+        fuzzy_my = next(e for e in res.data["items"] if e["coverage"] == "POSSIBLE_MATCH")
+        self.assertEqual(fuzzy_my["match_classification"], "FUZZY_DUPLICATE_CANDIDATE")
+        self.assertEqual(fuzzy_my["match_basis"], "FUZZY_CANDIDATE")
+        self.assertEqual(fuzzy_my["researchlens_status"], "NEEDS_REVIEW")
+        self.assertTrue(fuzzy_my["missing_year"])
+        self.assertTrue(fuzzy_my["year_required_for_import"])
+        self.assertTrue(fuzzy_my["needs_review"])
+        self.assertIsNotNone(fuzzy_my["match_evidence"])
 
         # Missing-year record CANNOT be imported as a new canonical publication without resolving year
         imp_res = self.client.post(

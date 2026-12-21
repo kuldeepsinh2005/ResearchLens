@@ -295,20 +295,20 @@ def retrieve_duplicate_candidates(
     )
 
 
-def evaluate_publication_pair(
-    candidate: dict[str, Any],
-    pub: Publication,
+def evaluate_record_pair(
+    record_a: dict[str, Any],
+    record_b: dict[str, Any],
 ) -> dict[str, Any]:
-    """Compare a candidate dict against a canonical Publication and return explainable evidence."""
-    cand_doi = normalize_doi(candidate.get("doi"))
-    pub_doi = pub.normalized_doi
+    """Compare two normalized metadata dicts without requiring DB persistence."""
+    cand_doi = normalize_doi(record_a.get("doi"))
+    pub_doi = normalize_doi(record_b.get("normalized_doi") or record_b.get("doi"))
     if cand_doi and pub_doi:
         doi_match = "EXACT" if cand_doi == pub_doi else "CONFLICT"
     else:
         doi_match = "MISSING"
 
-    cand_norm_title = normalize_title(candidate.get("title"))
-    pub_norm_title = pub.normalized_title or normalize_title(pub.title)
+    cand_norm_title = normalize_title(record_a.get("title"))
+    pub_norm_title = record_b.get("normalized_title") or normalize_title(record_b.get("title"))
     title_exact = bool(cand_norm_title and pub_norm_title and cand_norm_title == pub_norm_title)
 
     if cand_norm_title and pub_norm_title:
@@ -330,23 +330,22 @@ def evaluate_publication_pair(
         min_tokens = 0
         min_sig_tokens = 0
 
-    cand_year = candidate.get("publication_year")
+    cand_year = record_a.get("publication_year")
     if not isinstance(cand_year, int) or isinstance(cand_year, bool) or cand_year < 1:
         cand_year = None
-    pub_year = pub.publication_year if (isinstance(pub.publication_year, int) and pub.publication_year >= 1) else None
+    pub_year_raw = record_b.get("publication_year")
+    pub_year = pub_year_raw if (isinstance(pub_year_raw, int) and not isinstance(pub_year_raw, bool) and pub_year_raw >= 1) else None
     year_diff = abs(cand_year - pub_year) if (cand_year is not None and pub_year is not None) else None
 
-    cand_venue = normalize_title(candidate.get("venue_name"))
-    pub_venue = normalize_title(pub.venue_name)
+    cand_venue = normalize_title(record_a.get("venue_name"))
+    pub_venue = normalize_title(record_b.get("venue_name"))
     if cand_venue and pub_venue:
         venue_match = "EXACT" if cand_venue == pub_venue else "CONFLICT"
     else:
         venue_match = "MISSING"
 
-    cand_norm_authors = _normalize_author_list(_extract_candidate_author_names(candidate))
-    pub_norm_authors = _normalize_author_list(
-        [a.author_name for a in sorted(pub.authors.all(), key=lambda a: a.author_position)]
-    )
+    cand_norm_authors = _normalize_author_list(_extract_candidate_author_names(record_a))
+    pub_norm_authors = _normalize_author_list(_extract_candidate_author_names(record_b))
     cand_total = len(cand_norm_authors)
     pub_total = len(pub_norm_authors)
     max_authors = max(cand_total, pub_total)
@@ -471,6 +470,26 @@ def evaluate_publication_pair(
         "evidence": evidence,
         "summary": summary,
     }
+
+
+def evaluate_publication_pair(
+    candidate: dict[str, Any],
+    pub: Publication,
+) -> dict[str, Any]:
+    """Compare a candidate dict against a canonical Publication and return explainable evidence."""
+    pub_record = {
+        "doi": pub.doi,
+        "normalized_doi": pub.normalized_doi,
+        "title": pub.title,
+        "normalized_title": pub.normalized_title,
+        "publication_year": pub.publication_year,
+        "venue_name": pub.venue_name,
+        "authors": [
+            {"author_name": a.author_name}
+            for a in sorted(pub.authors.all(), key=lambda a: a.author_position)
+        ],
+    }
+    return evaluate_record_pair(candidate, pub_record)
 
 
 def classify_candidate(

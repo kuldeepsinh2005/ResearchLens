@@ -17,7 +17,7 @@ from faculty.identifiers import verify_researcher_identifier
 from faculty.models import FacultyProfile
 
 from .author_matching import get_active_faculty_profiles, match_authors_to_faculty
-from .duplicate_engine import classify_candidate
+from .duplicate_engine import classify_candidate, evaluate_record_pair
 from .models import ApprovalStatus, MetadataSource, Publication, PublicationAuthor, VenueType
 from .providers import CrossrefClient, OpenAlexClient
 from .services import _get_constraint_name, normalize_doi, normalize_title
@@ -1926,12 +1926,14 @@ def compare_scholar_and_openalex_coverage(
             entries.append(
                 {
                     "coverage": "OPENALEX_UNAVAILABLE",
+                    "match_classification": None,
                     "match_basis": "NONE",
                     "is_ambiguous": False,
                     "missing_year": is_missing_year,
                     "year_required_for_import": is_missing_year,
                     "researchlens_status": rl_status,
                     "needs_review": bool(is_missing_year or rl_status == "NEEDS_REVIEW"),
+                    "match_evidence": None,
                     "scholar_item": s_item,
                     "openalex_item": None,
                 }
@@ -1954,10 +1956,10 @@ def compare_scholar_and_openalex_coverage(
 
         matched_s: set[int] = set()
         matched_oa: set[int] = set()
-        s_flags: dict[int, tuple[str, bool]] = {}
-        oa_flags: dict[int, tuple[str, bool]] = {}
+        s_flags: dict[int, tuple[str, bool, dict[str, Any] | None]] = {}
+        oa_flags: dict[int, tuple[str, bool, dict[str, Any] | None]] = {}
 
-        # Pass 1: Exact normalized DOI (strictly one-to-one; works even when year is missing)
+        # Pass 1: EXACT_DOI_MATCH (strictly one-to-one; works even when year is missing)
         all_dois = sorted(set(s_doi_map.keys()) | set(oa_doi_map.keys()))
         for d_key in all_dois:
             s_list = s_doi_map.get(d_key, [])
@@ -1965,10 +1967,13 @@ def compare_scholar_and_openalex_coverage(
             if len(s_list) == 1 and len(o_list) == 1:
                 s_idx = s_list[0]
                 o_idx = o_list[0]
-                matched_s.add(s_idx)
-                matched_oa.add(o_idx)
                 s_item = scholar_items[s_idx]
                 o_item = openalex_items[o_idx]
+                pair_eval = evaluate_record_pair(
+                    s_item["record"], o_item.get("candidate") or {}
+                )
+                matched_s.add(s_idx)
+                matched_oa.add(o_idx)
                 s_my = s_idx in missing_year_scholar_indices
                 o_my = o_idx in oa_missing_year
                 is_missing_year = s_my or o_my
@@ -1979,33 +1984,36 @@ def compare_scholar_and_openalex_coverage(
                     scholar_doi_rl_status=_scholar_doi_rl_status(s_idx),
                 )
                 needs_review = bool(
-                    (s_my and o_my)
+                    pair_eval["requires_review"]
+                    or (s_my and o_my)
                     or rl_status == "NEEDS_REVIEW"
                     or o_item.get("requires_confirmation")
                 )
                 entries.append(
                     {
                         "coverage": "IN_BOTH",
+                        "match_classification": "EXACT_DOI_MATCH",
                         "match_basis": "DOI_EXACT",
                         "is_ambiguous": False,
                         "missing_year": is_missing_year,
                         "year_required_for_import": s_my and o_my,
                         "researchlens_status": rl_status,
                         "needs_review": needs_review,
+                        "match_evidence": pair_eval["evidence"],
                         "scholar_item": s_item,
                         "openalex_item": o_item,
                     }
                 )
             elif len(s_list) > 1 or len(o_list) > 1:
                 for s_idx in s_list:
-                    s_flags[s_idx] = ("AMBIGUOUS_DOI", True)
+                    s_flags[s_idx] = ("AMBIGUOUS_DOI", True, None)
                 for o_idx in o_list:
-                    oa_flags[o_idx] = ("AMBIGUOUS_DOI", True)
+                    oa_flags[o_idx] = ("AMBIGUOUS_DOI", True, None)
 
-        # Pass 2: Exact normalized title + publication year (never matches when year is missing)
+        # Pre-check duplicate exact (normalized_title, publication_year) keys and DOI conflicts
         s_ty_map: dict[tuple[str, int], list[int]] = {}
         for s_idx in valid_scholar_indices:
-            if s_idx in matched_s or s_flags.get(s_idx, ("", False))[1]:
+            if s_idx in matched_s or s_flags.get(s_idx, ("", False, None))[1]:
                 continue
             ty_key = s_tys[s_idx]
             if ty_key is not None:
@@ -2013,56 +2021,145 @@ def compare_scholar_and_openalex_coverage(
 
         oa_ty_map: dict[tuple[str, int], list[int]] = {}
         for o_idx in range(len(openalex_items)):
-            if o_idx in matched_oa or oa_flags.get(o_idx, ("", False))[1]:
+            if o_idx in matched_oa or oa_flags.get(o_idx, ("", False, None))[1]:
                 continue
             ty_key = oa_tys[o_idx]
             if ty_key is not None:
                 oa_ty_map.setdefault(ty_key, []).append(o_idx)
 
-        all_tys = sorted(set(s_ty_map.keys()) | set(oa_ty_map.keys()))
-        for ty_key in all_tys:
+        for ty_key in sorted(set(s_ty_map.keys()) | set(oa_ty_map.keys())):
             s_list = s_ty_map.get(ty_key, [])
             o_list = oa_ty_map.get(ty_key, [])
-            if len(s_list) == 1 and len(o_list) == 1:
-                s_idx = s_list[0]
-                o_idx = o_list[0]
-                if s_dois[s_idx] and oa_dois[o_idx] and s_dois[s_idx] != oa_dois[o_idx]:
-                    s_flags[s_idx] = ("AMBIGUOUS_TITLE_YEAR", True)
-                    oa_flags[o_idx] = ("AMBIGUOUS_TITLE_YEAR", True)
-                    continue
-                matched_s.add(s_idx)
-                matched_oa.add(o_idx)
-                s_item = scholar_items[s_idx]
-                o_item = openalex_items[o_idx]
-                rl_status = _combine_researchlens_status(s_item, o_item)
-                needs_review = bool(
-                    rl_status == "NEEDS_REVIEW" or o_item.get("requires_confirmation")
-                )
-                entries.append(
-                    {
-                        "coverage": "IN_BOTH",
-                        "match_basis": "TITLE_YEAR_EXACT",
-                        "is_ambiguous": False,
-                        "missing_year": False,
-                        "year_required_for_import": False,
-                        "researchlens_status": rl_status,
-                        "needs_review": needs_review,
-                        "scholar_item": s_item,
-                        "openalex_item": o_item,
-                    }
-                )
-            elif len(s_list) > 1 or len(o_list) > 1:
+            if s_list and o_list and (len(s_list) > 1 or len(o_list) > 1):
                 for s_idx in s_list:
-                    s_flags[s_idx] = ("AMBIGUOUS_TITLE_YEAR", True)
+                    s_flags[s_idx] = ("AMBIGUOUS_TITLE_YEAR", True, None)
                 for o_idx in o_list:
-                    oa_flags[o_idx] = ("AMBIGUOUS_TITLE_YEAR", True)
+                    oa_flags[o_idx] = ("AMBIGUOUS_TITLE_YEAR", True, None)
+            elif len(s_list) == 1 and len(o_list) == 1:
+                s_idx, o_idx = s_list[0], o_list[0]
+                if s_dois[s_idx] and oa_dois[o_idx] and s_dois[s_idx] != oa_dois[o_idx]:
+                    conflict_eval = evaluate_record_pair(
+                        scholar_items[s_idx]["record"],
+                        openalex_items[o_idx].get("candidate") or {},
+                    )
+                    s_flags[s_idx] = ("AMBIGUOUS_TITLE_YEAR", True, conflict_eval["evidence"])
+                    oa_flags[o_idx] = ("AMBIGUOUS_TITLE_YEAR", True, conflict_eval["evidence"])
+
+        # Pass 2: STRONG_BIBLIOGRAPHIC_MATCH via centralized evaluate_record_pair()
+        strong_s_hits: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+        strong_o_hits: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+        for s_idx in valid_scholar_indices:
+            if s_idx in matched_s or s_flags.get(s_idx, ("", False, None))[1]:
+                continue
+            s_rec = scholar_items[s_idx]["record"]
+            for o_idx in range(len(openalex_items)):
+                if o_idx in matched_oa or oa_flags.get(o_idx, ("", False, None))[1]:
+                    continue
+                pair_eval = evaluate_record_pair(
+                    s_rec, openalex_items[o_idx].get("candidate") or {}
+                )
+                if pair_eval["tier"] == "STRONG_BIBLIOGRAPHIC_MATCH":
+                    strong_s_hits.setdefault(s_idx, []).append((o_idx, pair_eval))
+                    strong_o_hits.setdefault(o_idx, []).append((s_idx, pair_eval))
+
+        for s_idx, hits in strong_s_hits.items():
+            if len(hits) == 1:
+                o_idx, pair_eval = hits[0]
+                if len(strong_o_hits.get(o_idx, [])) == 1:
+                    matched_s.add(s_idx)
+                    matched_oa.add(o_idx)
+                    s_item = scholar_items[s_idx]
+                    o_item = openalex_items[o_idx]
+                    rl_status = _combine_researchlens_status(s_item, o_item)
+                    needs_review = bool(
+                        rl_status == "NEEDS_REVIEW" or o_item.get("requires_confirmation")
+                    )
+                    entries.append(
+                        {
+                            "coverage": "IN_BOTH",
+                            "match_classification": "STRONG_BIBLIOGRAPHIC_MATCH",
+                            "match_basis": "STRONG_BIBLIOGRAPHIC",
+                            "is_ambiguous": False,
+                            "missing_year": False,
+                            "year_required_for_import": False,
+                            "researchlens_status": rl_status,
+                            "needs_review": needs_review,
+                            "match_evidence": pair_eval["evidence"],
+                            "scholar_item": s_item,
+                            "openalex_item": o_item,
+                        }
+                    )
+                else:
+                    s_flags[s_idx] = ("AMBIGUOUS_STRONG_MATCH", True, pair_eval["evidence"])
+            else:
+                s_flags[s_idx] = ("AMBIGUOUS_STRONG_MATCH", True, hits[0][1]["evidence"])
+        for o_idx, hits in strong_o_hits.items():
+            if o_idx not in matched_oa and len(hits) >= 1 and o_idx not in oa_flags:
+                oa_flags[o_idx] = ("AMBIGUOUS_STRONG_MATCH", True, hits[0][1]["evidence"])
+
+        # Pass 3: Unique unambiguous FUZZY_DUPLICATE_CANDIDATE (kept distinct from IN_BOTH)
+        fuzzy_s_hits: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+        fuzzy_o_hits: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+        for s_idx in valid_scholar_indices:
+            if s_idx in matched_s or s_flags.get(s_idx, ("", False, None))[1]:
+                continue
+            s_rec = scholar_items[s_idx]["record"]
+            for o_idx in range(len(openalex_items)):
+                if o_idx in matched_oa or oa_flags.get(o_idx, ("", False, None))[1]:
+                    continue
+                pair_eval = evaluate_record_pair(
+                    s_rec, openalex_items[o_idx].get("candidate") or {}
+                )
+                if pair_eval["tier"] == "FUZZY_DUPLICATE_CANDIDATE":
+                    fuzzy_s_hits.setdefault(s_idx, []).append((o_idx, pair_eval))
+                    fuzzy_o_hits.setdefault(o_idx, []).append((s_idx, pair_eval))
+
+        for s_idx, hits in fuzzy_s_hits.items():
+            if len(hits) == 1:
+                o_idx, pair_eval = hits[0]
+                if len(fuzzy_o_hits.get(o_idx, [])) == 1:
+                    matched_s.add(s_idx)
+                    matched_oa.add(o_idx)
+                    s_item = scholar_items[s_idx]
+                    o_item = openalex_items[o_idx]
+                    s_my = s_idx in missing_year_scholar_indices
+                    o_my = o_idx in oa_missing_year
+                    is_missing_year = s_my or o_my
+                    rl_status = _combine_researchlens_status(
+                        s_item,
+                        o_item,
+                        scholar_missing_year=s_my,
+                        scholar_doi_rl_status=_scholar_doi_rl_status(s_idx),
+                    )
+                    entries.append(
+                        {
+                            "coverage": "POSSIBLE_MATCH",
+                            "match_classification": "FUZZY_DUPLICATE_CANDIDATE",
+                            "match_basis": "FUZZY_CANDIDATE",
+                            "is_ambiguous": False,
+                            "missing_year": is_missing_year,
+                            "year_required_for_import": s_my and o_my,
+                            "researchlens_status": rl_status,
+                            "needs_review": True,
+                            "match_evidence": pair_eval["evidence"],
+                            "scholar_item": s_item,
+                            "openalex_item": o_item,
+                        }
+                    )
+                else:
+                    s_flags[s_idx] = ("AMBIGUOUS_FUZZY_MATCH", True, pair_eval["evidence"])
+            else:
+                s_flags[s_idx] = ("AMBIGUOUS_FUZZY_MATCH", True, hits[0][1]["evidence"])
+        for o_idx, hits in fuzzy_o_hits.items():
+            if o_idx not in matched_oa and len(hits) >= 1 and o_idx not in oa_flags:
+                oa_flags[o_idx] = ("AMBIGUOUS_FUZZY_MATCH", True, hits[0][1]["evidence"])
 
         # Remaining unmatched valid Scholar items
         for s_idx in valid_scholar_indices:
             if s_idx in matched_s:
                 continue
             s_item = scholar_items[s_idx]
-            match_basis, is_ambiguous = s_flags.get(s_idx, ("NONE", False))
+            match_basis, is_ambiguous, match_ev = s_flags.get(s_idx, ("NONE", False, None))
             is_missing_year = s_idx in missing_year_scholar_indices
             rl_status = _combine_researchlens_status(
                 s_item,
@@ -2073,6 +2170,7 @@ def compare_scholar_and_openalex_coverage(
             entries.append(
                 {
                     "coverage": "SCHOLAR_ONLY",
+                    "match_classification": "NEW" if not is_ambiguous else None,
                     "match_basis": match_basis,
                     "is_ambiguous": is_ambiguous,
                     "missing_year": is_missing_year,
@@ -2081,6 +2179,7 @@ def compare_scholar_and_openalex_coverage(
                     "needs_review": bool(
                         is_ambiguous or is_missing_year or rl_status == "NEEDS_REVIEW"
                     ),
+                    "match_evidence": match_ev,
                     "scholar_item": s_item,
                     "openalex_item": None,
                 }
@@ -2090,12 +2189,13 @@ def compare_scholar_and_openalex_coverage(
         for o_idx, o_item in enumerate(openalex_items):
             if o_idx in matched_oa:
                 continue
-            match_basis, is_ambiguous = oa_flags.get(o_idx, ("NONE", False))
+            match_basis, is_ambiguous, match_ev = oa_flags.get(o_idx, ("NONE", False, None))
             is_missing_year = o_idx in oa_missing_year
             rl_status = _combine_researchlens_status(None, o_item)
             entries.append(
                 {
                     "coverage": "OPENALEX_ONLY",
+                    "match_classification": "NEW" if not is_ambiguous else None,
                     "match_basis": match_basis,
                     "is_ambiguous": is_ambiguous,
                     "missing_year": is_missing_year,
@@ -2107,6 +2207,7 @@ def compare_scholar_and_openalex_coverage(
                         or rl_status == "NEEDS_REVIEW"
                         or o_item.get("requires_confirmation")
                     ),
+                    "match_evidence": match_ev,
                     "scholar_item": None,
                     "openalex_item": o_item,
                 }
@@ -2117,12 +2218,14 @@ def compare_scholar_and_openalex_coverage(
         entries.append(
             {
                 "coverage": "INVALID",
+                "match_classification": None,
                 "match_basis": "NONE",
                 "is_ambiguous": False,
                 "missing_year": False,
                 "year_required_for_import": False,
                 "researchlens_status": None,
                 "needs_review": False,
+                "match_evidence": None,
                 "scholar_item": scholar_items[s_idx],
                 "openalex_item": None,
             }
@@ -2137,6 +2240,25 @@ def compare_scholar_and_openalex_coverage(
         "openalex_available": openalex_available,
         "total_entries": len(valid_entries),
         "in_both": sum(1 for e in valid_entries if e["coverage"] == "IN_BOTH"),
+        "possible_matches": sum(
+            1 for e in valid_entries if e["coverage"] == "POSSIBLE_MATCH"
+        ),
+        "ambiguous": sum(1 for e in valid_entries if e["is_ambiguous"]),
+        "exact_doi_matches": sum(
+            1
+            for e in valid_entries
+            if e["coverage"] == "IN_BOTH"
+            and e["match_classification"] == "EXACT_DOI_MATCH"
+        ),
+        "strong_matches": sum(
+            1
+            for e in valid_entries
+            if e["coverage"] == "IN_BOTH"
+            and e["match_classification"] == "STRONG_BIBLIOGRAPHIC_MATCH"
+        ),
+        "fuzzy_matches": sum(
+            1 for e in valid_entries if e["coverage"] == "POSSIBLE_MATCH"
+        ),
         "scholar_only": sum(1 for e in valid_entries if e["coverage"] == "SCHOLAR_ONLY"),
         "openalex_only": sum(1 for e in valid_entries if e["coverage"] == "OPENALEX_ONLY"),
         "openalex_unavailable": sum(
