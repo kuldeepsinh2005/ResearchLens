@@ -336,6 +336,16 @@ class PublicationDuplicateDecision(models.Model):
                 name="chk_pub_dup_pair_ordered",
             ),
             models.CheckConstraint(
+                condition=Q(publication_a__isnull=True)
+                | Q(publication_a=F("publication_a_uuid")),
+                name="chk_pub_dup_pub_a_fk_uuid",
+            ),
+            models.CheckConstraint(
+                condition=Q(publication_b__isnull=True)
+                | Q(publication_b=F("publication_b_uuid")),
+                name="chk_pub_dup_pub_b_fk_uuid",
+            ),
+            models.CheckConstraint(
                 condition=Q(decision__in=DuplicateDecision.values),
                 name="chk_pub_dup_decision",
             ),
@@ -389,6 +399,17 @@ class PublicationDuplicateDecision(models.Model):
     def save(self, *args, **kwargs):
         if not isinstance(self.decision_history, list):
             raise ValueError("decision_history must be a list.")
+
+        if (
+            self.publication_a_id is not None
+            and str(self.publication_a_id) != str(self.publication_a_uuid)
+        ):
+            raise ValueError("publication_a FK must match publication_a_uuid.")
+        if (
+            self.publication_b_id is not None
+            and str(self.publication_b_id) != str(self.publication_b_uuid)
+        ):
+            raise ValueError("publication_b FK must match publication_b_uuid.")
 
         update_fields = kwargs.get("update_fields")
         if self.decision != DuplicateDecision.CONFIRMED_DUPLICATE:

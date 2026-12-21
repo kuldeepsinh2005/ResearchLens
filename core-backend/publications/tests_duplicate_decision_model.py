@@ -286,3 +286,61 @@ class PublicationDuplicateDecisionModelTests(TestCase):
         rec.publication_a_uuid = self.pub_c.id
         with self.assertRaises(ValueError):
             rec.save()
+
+    def test_publication_fk_and_uuid_snapshot_consistency(self):
+        # Model-level validation rejects mismatched publication_a FK
+        with self.assertRaises(ValueError):
+            self._create_base(
+                publication_a=self.pub_c,
+                publication_a_uuid=self.pub_a.id,
+            )
+
+        # Model-level validation rejects mismatched publication_b FK
+        with self.assertRaises(ValueError):
+            self._create_base(
+                publication_b=self.pub_c,
+                publication_b_uuid=self.pub_b.id,
+            )
+
+        # Raw DB constraint (bulk_create) rejects mismatched publication_a FK
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                PublicationDuplicateDecision.objects.bulk_create(
+                    [
+                        PublicationDuplicateDecision(
+                            publication_a=self.pub_c,
+                            publication_b=self.pub_b,
+                            publication_a_uuid=self.pub_a.id,
+                            publication_b_uuid=self.pub_b.id,
+                            decision=DuplicateDecision.NEEDS_REVIEW,
+                            workflow_status=DuplicateWorkflowStatus.PENDING,
+                        )
+                    ]
+                )
+
+        # Raw DB constraint (bulk_create) rejects mismatched publication_b FK
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                PublicationDuplicateDecision.objects.bulk_create(
+                    [
+                        PublicationDuplicateDecision(
+                            publication_a=self.pub_a,
+                            publication_b=self.pub_c,
+                            publication_a_uuid=self.pub_a.id,
+                            publication_b_uuid=self.pub_b.id,
+                            decision=DuplicateDecision.NEEDS_REVIEW,
+                            workflow_status=DuplicateWorkflowStatus.PENDING,
+                        )
+                    ]
+                )
+
+        # Valid pair creation followed by deleting publication_b preserves UUID snapshot
+        rec = self._create_base()
+        pub_a_id = self.pub_a.id
+        pub_b_id = self.pub_b.id
+        self.pub_b.delete()
+        rec.refresh_from_db()
+        self.assertEqual(rec.publication_a_id, pub_a_id)
+        self.assertEqual(rec.publication_a_uuid, pub_a_id)
+        self.assertIsNone(rec.publication_b)
+        self.assertEqual(rec.publication_b_uuid, pub_b_id)
