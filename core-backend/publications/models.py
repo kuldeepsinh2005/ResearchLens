@@ -6,7 +6,7 @@ from django.conf import settings
 from django.contrib.postgres.indexes import GinIndex
 from django.contrib.postgres.search import SearchVector
 from django.db import models
-from django.db.models import Q
+from django.db.models import F, Q
 
 from .services import normalize_doi, normalize_title
 
@@ -231,3 +231,232 @@ class PublicationAuthor(models.Model):
 
     def __str__(self) -> str:
         return f"{self.author_name} (#{self.author_position})"
+
+
+class DuplicateDecision(models.TextChoices):
+    NEEDS_REVIEW = "NEEDS_REVIEW", "Needs Review"
+    REOPENED = "REOPENED", "Reopened"
+    DEFERRED = "DEFERRED", "Deferred"
+    CONFIRMED_DISTINCT = "CONFIRMED_DISTINCT", "Confirmed Distinct"
+    CONFIRMED_DUPLICATE = "CONFIRMED_DUPLICATE", "Confirmed Duplicate"
+    SUPERSEDED = "SUPERSEDED", "Superseded"
+
+
+class DuplicateWorkflowStatus(models.TextChoices):
+    PENDING = "PENDING", "Pending"
+    DEFERRED = "DEFERRED", "Deferred"
+    RESOLVED = "RESOLVED", "Resolved"
+
+
+class PublicationDuplicateDecision(models.Model):
+    """Persistent, auditable duplicate-review record for an ordered pair of publication UUIDs."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    publication_a = models.ForeignKey(
+        Publication,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="duplicate_decisions_as_a",
+    )
+    publication_b = models.ForeignKey(
+        Publication,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="duplicate_decisions_as_b",
+    )
+    publication_a_uuid = models.UUIDField(db_index=True)
+    publication_b_uuid = models.UUIDField(db_index=True)
+    canonical_publication = models.ForeignKey(
+        Publication,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="canonical_duplicate_decisions",
+    )
+    canonical_publication_uuid = models.UUIDField(null=True, blank=True)
+    decision = models.CharField(
+        max_length=32,
+        choices=DuplicateDecision.choices,
+        default=DuplicateDecision.NEEDS_REVIEW,
+    )
+    workflow_status = models.CharField(
+        max_length=20,
+        choices=DuplicateWorkflowStatus.choices,
+        default=DuplicateWorkflowStatus.PENDING,
+    )
+    # Internal historical scoping snapshot (must not be exposed in API responses).
+    department_ids = models.JSONField(default=list, blank=True)
+    evidence_snapshot = models.JSONField(default=dict, blank=True)
+    decision_history = models.JSONField(default=list, blank=True)
+    notes = models.TextField(blank=True, default="")
+    reported_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reported_duplicate_decisions",
+    )
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="decided_duplicate_decisions",
+    )
+    reopened_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reopened_duplicate_decisions",
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    reopened_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "publication_duplicate_decisions"
+        ordering = ["-updated_at", "id"]
+        indexes = [
+            models.Index(
+                fields=["workflow_status", "decision", "updated_at"],
+                name="pub_dup_status_dec_upd_idx",
+            ),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["publication_a_uuid", "publication_b_uuid"],
+                name="uq_pub_dup_decision_pair",
+            ),
+            models.CheckConstraint(
+                condition=Q(publication_a_uuid__lt=F("publication_b_uuid")),
+                name="chk_pub_dup_pair_ordered",
+            ),
+            models.CheckConstraint(
+                condition=Q(decision__in=DuplicateDecision.values),
+                name="chk_pub_dup_decision",
+            ),
+            models.CheckConstraint(
+                condition=Q(workflow_status__in=DuplicateWorkflowStatus.values),
+                name="chk_pub_dup_workflow_status",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        decision__in=[
+                            DuplicateDecision.NEEDS_REVIEW,
+                            DuplicateDecision.REOPENED,
+                        ],
+                        workflow_status=DuplicateWorkflowStatus.PENDING,
+                    )
+                    | Q(
+                        decision=DuplicateDecision.DEFERRED,
+                        workflow_status=DuplicateWorkflowStatus.DEFERRED,
+                    )
+                    | Q(
+                        decision__in=[
+                            DuplicateDecision.CONFIRMED_DISTINCT,
+                            DuplicateDecision.CONFIRMED_DUPLICATE,
+                            DuplicateDecision.SUPERSEDED,
+                        ],
+                        workflow_status=DuplicateWorkflowStatus.RESOLVED,
+                    )
+                ),
+                name="chk_pub_dup_decision_status_sync",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    (
+                        Q(decision=DuplicateDecision.CONFIRMED_DUPLICATE)
+                        & Q(canonical_publication_uuid__isnull=False)
+                        & (
+                            Q(canonical_publication_uuid=F("publication_a_uuid"))
+                            | Q(canonical_publication_uuid=F("publication_b_uuid"))
+                        )
+                    )
+                    | (
+                        ~Q(decision=DuplicateDecision.CONFIRMED_DUPLICATE)
+                        & Q(canonical_publication_uuid__isnull=True)
+                    )
+                ),
+                name="chk_pub_dup_canonical_uuid",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not isinstance(self.decision_history, list):
+            raise ValueError("decision_history must be a list.")
+
+        update_fields = kwargs.get("update_fields")
+        if self.decision != DuplicateDecision.CONFIRMED_DUPLICATE:
+            self.canonical_publication = None
+            self.canonical_publication_uuid = None
+            if update_fields is not None:
+                uf_set = list(update_fields)
+                if any(
+                    f in uf_set
+                    for f in (
+                        "decision",
+                        "canonical_publication",
+                        "canonical_publication_id",
+                        "canonical_publication_uuid",
+                    )
+                ):
+                    for field_name in ("canonical_publication", "canonical_publication_uuid"):
+                        if field_name not in uf_set:
+                            uf_set.append(field_name)
+                    kwargs["update_fields"] = uf_set
+        else:
+            if self.canonical_publication_uuid is None:
+                raise ValueError(
+                    "canonical_publication_uuid is required when decision is CONFIRMED_DUPLICATE."
+                )
+            pair_uuids = {str(self.publication_a_uuid), str(self.publication_b_uuid)}
+            if str(self.canonical_publication_uuid) not in pair_uuids:
+                raise ValueError(
+                    "canonical_publication_uuid must match publication_a_uuid or publication_b_uuid."
+                )
+            if self.canonical_publication_id is None:
+                if self._state.adding:
+                    raise ValueError(
+                        "canonical_publication FK is required when creating a CONFIRMED_DUPLICATE decision."
+                    )
+                if Publication.objects.filter(pk=self.canonical_publication_uuid).exists():
+                    raise ValueError(
+                        "canonical_publication FK cannot be NULL while the referenced publication still exists."
+                    )
+            elif str(self.canonical_publication_id) != str(self.canonical_publication_uuid):
+                raise ValueError(
+                    "canonical_publication FK must match canonical_publication_uuid."
+                )
+
+        if not self._state.adding and self.pk is not None:
+            existing = (
+                PublicationDuplicateDecision.objects.filter(pk=self.pk)
+                .values("publication_a_uuid", "publication_b_uuid", "decision_history")
+                .first()
+            )
+            if existing is not None:
+                if (
+                    str(self.publication_a_uuid) != str(existing["publication_a_uuid"])
+                    or str(self.publication_b_uuid) != str(existing["publication_b_uuid"])
+                ):
+                    raise ValueError(
+                        "publication_a_uuid and publication_b_uuid are immutable."
+                    )
+                old_history = existing["decision_history"] or []
+                if (
+                    len(self.decision_history) < len(old_history)
+                    or self.decision_history[: len(old_history)] != old_history
+                ):
+                    raise ValueError(
+                        "decision_history is append-only; existing entries cannot be removed, reordered, or modified."
+                    )
+
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"DuplicateDecision({self.publication_a_uuid}, {self.publication_b_uuid}: {self.decision})"
