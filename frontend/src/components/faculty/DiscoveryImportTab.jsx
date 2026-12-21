@@ -797,8 +797,11 @@ export default function DiscoveryImportTab({ onImported }) {
             <span className="px-2.5 py-1 rounded bg-emerald-50 text-emerald-700">
               EXACT_DOI_MATCH: {previewData.summary?.EXACT_DOI_MATCH}
             </span>
+            <span className="px-2.5 py-1 rounded bg-emerald-50 text-emerald-700">
+              STRONG_BIBLIOGRAPHIC_MATCH: {previewData.summary?.STRONG_BIBLIOGRAPHIC_MATCH ?? 0}
+            </span>
             <span className="px-2.5 py-1 rounded bg-amber-50 text-amber-700">
-              TITLE_YEAR_CANDIDATE: {previewData.summary?.TITLE_YEAR_CANDIDATE}
+              FUZZY_DUPLICATE_CANDIDATE: {previewData.summary?.FUZZY_DUPLICATE_CANDIDATE ?? 0}
             </span>
             <span className="px-2.5 py-1 rounded bg-rose-50 text-rose-700">
               INVALID: {previewData.summary?.INVALID}
@@ -813,12 +816,14 @@ export default function DiscoveryImportTab({ onImported }) {
               const hasPos = Boolean(authorPositions[idxKey]);
               if (item.classification === "INVALID") {
                 preCounts.invalid += 1;
-              } else if (item.classification === "TITLE_YEAR_CANDIDATE") {
+              } else if (isDiscrepantDoiCandidate(item)) {
+                preCounts.requiresReview += 1;
+              } else if (item.classification === "FUZZY_DUPLICATE_CANDIDATE") {
                 if (decision && hasPos) preCounts.ready += 1;
                 else preCounts.requiresReview += 1;
               } else if (
                 item.classification === "NEW" ||
-                item.classification === "EXACT_DOI_MATCH"
+                canSafelyReuseAutoCandidate(item)
               ) {
                 if (hasPos) preCounts.ready += 1;
                 else preCounts.requiresReview += 1;
@@ -848,13 +853,18 @@ export default function DiscoveryImportTab({ onImported }) {
               const parsedAuthors = item.record?.authors || [];
               const decision = confirmedMatches[idxKey] || "";
               const isConfirmedNew = decision === "__NEW__";
+              const isDiscrepantDoi = isDiscrepantDoiCandidate(item);
+              const isFuzzy = item.classification === "FUZZY_DUPLICATE_CANDIDATE";
+              const isSafeReuse = canSafelyReuseAutoCandidate(item);
+              const badge = getAutoClassificationBadge(item);
+              const discrepancies = item.evidence?.metadata_discrepancies || [];
               const selectedCandidate = !isConfirmedNew
                 ? candidateList.find((c) => c.id === decision)
                 : null;
               const positionChoices =
-                item.classification === "EXACT_DOI_MATCH" && candidateList[0]
+                isSafeReuse && candidateList[0]
                   ? candidateList[0].authors || []
-                  : item.classification === "TITLE_YEAR_CANDIDATE"
+                  : isFuzzy
                   ? isConfirmedNew
                     ? parsedAuthors
                     : selectedCandidate
@@ -863,7 +873,8 @@ export default function DiscoveryImportTab({ onImported }) {
                   : parsedAuthors;
               const showPositionSelector =
                 item.classification !== "INVALID" &&
-                (item.classification !== "TITLE_YEAR_CANDIDATE" || Boolean(decision)) &&
+                !isDiscrepantDoi &&
+                (!isFuzzy || Boolean(decision)) &&
                 positionChoices.length > 0;
 
               const selectDecision = (nextValue) => {
@@ -880,14 +891,27 @@ export default function DiscoveryImportTab({ onImported }) {
                   key={item.index}
                   className="rounded-lg border border-slate-200 p-4 space-y-2 text-sm"
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-semibold text-slate-900">
                       Item #{item.index + 1}: {item.record?.title || "(Invalid Record)"}
                     </span>
-                    <span className="px-2 py-0.5 rounded text-xs font-semibold bg-slate-100 text-slate-700">
-                      {item.classification}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {badge && (
+                        <span
+                          className={`px-2 py-0.5 rounded border text-xs font-semibold ${badge.className}`}
+                        >
+                          {badge.label}
+                        </span>
+                      )}
+                      <span className="px-2 py-0.5 rounded text-xs font-semibold bg-slate-100 text-slate-700">
+                        {item.classification}
+                      </span>
+                    </div>
                   </div>
+
+                  {item.evidence?.summary && !isDiscrepantDoi && !isFuzzy && (
+                    <div className="text-xs text-slate-500">{item.evidence.summary}</div>
+                  )}
 
                   {item.errors?.length > 0 && (
                     <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded p-2">
@@ -895,11 +919,49 @@ export default function DiscoveryImportTab({ onImported }) {
                     </div>
                   )}
 
-                  {item.classification === "TITLE_YEAR_CANDIDATE" && (
+                  {isDiscrepantDoi && (
+                    <div className="bg-amber-50 border border-amber-200 rounded p-3 space-y-1.5 text-xs text-amber-900">
+                      <div className="font-semibold">
+                        Metadata discrepancy — review required before reusing. Direct reuse is disabled.
+                      </div>
+                      {item.reason && <div>{item.reason}</div>}
+                      {discrepancies.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {discrepancies.map((code) => (
+                            <span
+                              key={code}
+                              className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-[10px] font-semibold"
+                            >
+                              {code}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {candidateList.map((cand) => (
+                        <div
+                          key={cand.id}
+                          className="rounded border border-amber-200 bg-white p-2 text-slate-800"
+                        >
+                          <div className="font-medium">
+                            Existing record: {cand.title} ({cand.publication_year || "Year missing"})
+                          </div>
+                          <div className="text-slate-600">
+                            {cand.venue_name || "No venue"}
+                            {cand.doi ? ` • DOI: ${cand.doi}` : ""}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {isFuzzy && (
                     <div className="bg-amber-50 border border-amber-200 rounded p-3 space-y-2 text-xs">
                       <div className="font-semibold text-amber-900">
-                        Select matching canonical publication, import as new, or leave unselected to skip:
+                        Possible duplicate — verification required (not a confirmed duplicate). Select a matching publication, import as new, or leave unselected to skip:
                       </div>
+                      {item.evidence?.summary && (
+                        <div className="text-amber-800">{item.evidence.summary}</div>
+                      )}
                       {candidateList.map((cand) => (
                         <label key={cand.id} className="flex items-start gap-2 cursor-pointer">
                           <input
@@ -933,7 +995,7 @@ export default function DiscoveryImportTab({ onImported }) {
                     <div className="pt-1 flex flex-wrap items-center gap-2 text-xs">
                       <label className="font-medium text-slate-700">
                         Confirm your author position (
-                        {item.classification === "EXACT_DOI_MATCH" || selectedCandidate
+                        {isSafeReuse || selectedCandidate
                           ? "canonical author list"
                           : "parsed Scholar author list"}
                         ):
@@ -989,13 +1051,23 @@ export default function DiscoveryImportTab({ onImported }) {
             {(importResult.items || []).map((it) => (
               <div
                 key={it.index}
-                className="flex items-center justify-between gap-2 p-2 rounded border border-slate-200"
+                className={`flex items-center justify-between gap-2 p-2 rounded border ${
+                  it.action === "ERROR"
+                    ? "border-rose-200 bg-rose-50 text-rose-800"
+                    : it.action === "CONFIRMATION_REQUIRED"
+                    ? "border-amber-200 bg-amber-50 text-amber-900"
+                    : "border-slate-200"
+                }`}
               >
                 <span>
                   Item #{it.index + 1} ({it.classification}) —{" "}
                   <strong>{it.action}</strong>
                   {it.reason ? `: ${it.reason}` : ""}
+                  {it.warnings?.length && it.warnings[0] !== it.reason
+                    ? ` — ${it.warnings.join(", ")}`
+                    : ""}
                   {it.errors?.length ? `: ${it.errors.join(", ")}` : ""}
+                  {it.evidence?.summary ? ` — ${it.evidence.summary}` : ""}
                 </span>
               </div>
             ))}

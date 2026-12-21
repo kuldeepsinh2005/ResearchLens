@@ -527,7 +527,7 @@ def _serialize_candidate(pub: Publication) -> dict[str, Any]:
 
 
 def classify_record(parsed_item: dict[str, Any]) -> dict[str, Any]:
-    """Classify a parsed discovery item against canonical publications (read-only)."""
+    """Classify a parsed discovery item using the centralized duplicate engine (read-only)."""
     if not parsed_item["valid"] or parsed_item["record"] is None:
         return {
             "index": parsed_item["index"],
@@ -536,51 +536,25 @@ def classify_record(parsed_item: dict[str, Any]) -> dict[str, Any]:
             "record": parsed_item["record"],
             "candidate_publication_ids": [],
             "candidates": [],
+            "safe_to_reuse": False,
+            "requires_review": False,
+            "reason": "Invalid discovery record.",
+            "evidence": None,
         }
 
     record = parsed_item["record"]
-    norm_doi = normalize_doi(record.get("doi"))
-    norm_title = normalize_title(record.get("title"))
-    pub_year = record["publication_year"]
-
-    if norm_doi:
-        exact_pub = (
-            Publication.objects.prefetch_related("authors")
-            .filter(normalized_doi=norm_doi)
-            .first()
-        )
-        if exact_pub is not None:
-            return {
-                "index": parsed_item["index"],
-                "classification": "EXACT_DOI_MATCH",
-                "errors": [],
-                "record": record,
-                "candidate_publication_ids": [str(exact_pub.id)],
-                "candidates": [_serialize_candidate(exact_pub)],
-            }
-
-    title_year_pubs = list(
-        Publication.objects.prefetch_related("authors")
-        .filter(normalized_title=norm_title, publication_year=pub_year)
-        .order_by("created_at", "id")
-    )
-    if title_year_pubs:
-        return {
-            "index": parsed_item["index"],
-            "classification": "TITLE_YEAR_CANDIDATE",
-            "errors": [],
-            "record": record,
-            "candidate_publication_ids": [str(pub.id) for pub in title_year_pubs],
-            "candidates": [_serialize_candidate(pub) for pub in title_year_pubs],
-        }
-
+    dedup = classify_candidate(record)
     return {
         "index": parsed_item["index"],
-        "classification": "NEW",
+        "classification": dedup["classification"],
         "errors": [],
         "record": record,
-        "candidate_publication_ids": [],
-        "candidates": [],
+        "candidate_publication_ids": dedup["candidate_publication_ids"],
+        "candidates": dedup["candidates"],
+        "safe_to_reuse": dedup["safe_to_reuse"],
+        "requires_review": dedup["requires_review"],
+        "reason": dedup["reason"],
+        "evidence": dedup["evidence"],
     }
 
 
@@ -603,8 +577,11 @@ def preview_discovery_records(parsed_items: list[dict[str, Any]]) -> dict[str, A
         "EXACT_DOI_MATCH": sum(
             1 for item in classified if item["classification"] == "EXACT_DOI_MATCH"
         ),
-        "TITLE_YEAR_CANDIDATE": sum(
-            1 for item in classified if item["classification"] == "TITLE_YEAR_CANDIDATE"
+        "STRONG_BIBLIOGRAPHIC_MATCH": sum(
+            1 for item in classified if item["classification"] == "STRONG_BIBLIOGRAPHIC_MATCH"
+        ),
+        "FUZZY_DUPLICATE_CANDIDATE": sum(
+            1 for item in classified if item["classification"] == "FUZZY_DUPLICATE_CANDIDATE"
         ),
         "INVALID": sum(1 for item in classified if item["classification"] == "INVALID"),
     }
@@ -910,11 +887,23 @@ def _prevalidate_import_request(
 
     for idx_int in confirmed_new_indices:
         classified = classified_items[idx_int]
-        if classified["classification"] != "TITLE_YEAR_CANDIDATE":
+        if (
+            classified["classification"] == "EXACT_DOI_MATCH"
+            and classified.get("requires_review")
+        ):
             raise ValidationError(
                 {
                     "confirmed_new_indices": (
-                        f"Item {idx_int} is not a TITLE_YEAR_CANDIDATE and cannot use confirmed_new_indices."
+                        f"Item {idx_int} matches an existing DOI with metadata discrepancies "
+                        "and cannot be imported as a new publication."
+                    )
+                }
+            )
+        if classified["classification"] != "FUZZY_DUPLICATE_CANDIDATE":
+            raise ValidationError(
+                {
+                    "confirmed_new_indices": (
+                        f"Item {idx_int} is not a FUZZY_DUPLICATE_CANDIDATE and cannot use confirmed_new_indices."
                     )
                 }
             )
@@ -932,11 +921,23 @@ def _prevalidate_import_request(
 
     for idx_key, selected_candidate_id in confirmed_matches.items():
         classified = classified_items[int(idx_key)]
-        if classified["classification"] != "TITLE_YEAR_CANDIDATE":
+        if (
+            classified["classification"] == "EXACT_DOI_MATCH"
+            and classified.get("requires_review")
+        ):
             raise ValidationError(
                 {
                     "confirmed_matches": (
-                        f"Item {idx_key} is not a TITLE_YEAR_CANDIDATE and cannot use confirmed_matches."
+                        f"Item {idx_key} matches an existing DOI with metadata discrepancies "
+                        "and cannot be reused via confirmed_matches."
+                    )
+                }
+            )
+        if classified["classification"] != "FUZZY_DUPLICATE_CANDIDATE":
+            raise ValidationError(
+                {
+                    "confirmed_matches": (
+                        f"Item {idx_key} is not a FUZZY_DUPLICATE_CANDIDATE and cannot use confirmed_matches."
                     )
                 }
             )
@@ -1124,7 +1125,28 @@ def import_discovered_records(
         is_confirmed_new = idx in confirmed_new_set
 
         if (
-            classification == "TITLE_YEAR_CANDIDATE"
+            classification == "EXACT_DOI_MATCH"
+            and classified.get("requires_review")
+        ):
+            counts["skipped_unconfirmed_candidates"] += 1
+            results.append(
+                {
+                    "index": idx,
+                    "classification": classification,
+                    "action": "CONFIRMATION_REQUIRED",
+                    "safe_to_reuse": False,
+                    "requires_review": True,
+                    "candidate_publication_ids": classified["candidate_publication_ids"],
+                    "candidates": classified["candidates"],
+                    "evidence": classified.get("evidence"),
+                    "warnings": [classified["reason"]],
+                    "reason": classified["reason"],
+                }
+            )
+            continue
+
+        if (
+            classification == "FUZZY_DUPLICATE_CANDIDATE"
             and selected_candidate_id is None
             and not is_confirmed_new
         ):
@@ -1134,7 +1156,11 @@ def import_discovered_records(
                     "index": idx,
                     "classification": classification,
                     "action": "SKIPPED",
+                    "safe_to_reuse": False,
+                    "requires_review": True,
                     "candidate_publication_ids": classified["candidate_publication_ids"],
+                    "candidates": classified["candidates"],
+                    "evidence": classified.get("evidence"),
                     "reason": (
                         "Confirmation required: select one candidate in confirmed_matches "
                         "or confirm as a new publication in confirmed_new_indices."
@@ -1163,7 +1189,7 @@ def import_discovered_records(
             continue
 
         if classification == "NEW" or (
-            classification == "TITLE_YEAR_CANDIDATE" and is_confirmed_new
+            classification == "FUZZY_DUPLICATE_CANDIDATE" and is_confirmed_new
         ):
             authors = record["authors"]
             if confirmed_pos is None:
@@ -1200,9 +1226,10 @@ def import_discovered_records(
                     actor_faculty=faculty_profile,
                     actor_user=user,
                     ingestion_mode="DISCOVERY_IMPORT",
-                    allow_fuzzy_as_new=True,
+                    allow_fuzzy_as_new=is_confirmed_new,
                     actor_author_position=confirmed_pos,
                     fill_missing_metadata_on_reuse=True,
+                    use_centralized_dedup=True,
                 )
             except ValidationError as exc:
                 counts["errors"] += 1
@@ -1216,7 +1243,22 @@ def import_discovered_records(
                 )
                 continue
 
-            if outcome["action"] == "CREATED":
+            if outcome["action"] == "CONFIRMATION_REQUIRED":
+                counts["skipped_unconfirmed_candidates"] += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "classification": outcome.get("classification") or classification,
+                        "action": "CONFIRMATION_REQUIRED",
+                        "safe_to_reuse": False,
+                        "requires_review": True,
+                        "candidates": outcome.get("candidates") or [],
+                        "evidence": outcome.get("evidence"),
+                        "warnings": outcome.get("warnings") or [],
+                        "reason": (outcome.get("warnings") or ["Review required before import."])[0],
+                    }
+                )
+            elif outcome["action"] == "CREATED":
                 counts["created_publications"] += 1
                 counts["created_pending_associations"] += len(
                     outcome.get("created_associations") or []
@@ -1257,16 +1299,20 @@ def import_discovered_records(
                 )
             continue
 
-        # EXACT_DOI_MATCH or confirmed TITLE_YEAR_CANDIDATE
+        # Clean EXACT_DOI_MATCH, STRONG_BIBLIOGRAPHIC_MATCH, or confirmed FUZZY_DUPLICATE_CANDIDATE
         target_pub_id = (
             classified["candidate_publication_ids"][0]
-            if classification == "EXACT_DOI_MATCH"
+            if classification in ("EXACT_DOI_MATCH", "STRONG_BIBLIOGRAPHIC_MATCH")
             else str(selected_candidate_id)
         )
         reused_action = (
             "REUSED_EXACT_DOI"
             if classification == "EXACT_DOI_MATCH"
-            else "REUSED_CONFIRMED_TITLE_YEAR"
+            else (
+                "REUSED_STRONG_MATCH"
+                if classification == "STRONG_BIBLIOGRAPHIC_MATCH"
+                else "REUSED_CONFIRMED_FUZZY"
+            )
         )
         if confirmed_pos is None:
             existing_assoc = PublicationAuthor.objects.filter(
@@ -1314,13 +1360,33 @@ def import_discovered_records(
                 actor_faculty=faculty_profile,
                 actor_user=user,
                 ingestion_mode="DISCOVERY_IMPORT",
-                confirmed_publication_id=target_pub_id,
+                confirmed_publication_id=(
+                    target_pub_id if classification == "FUZZY_DUPLICATE_CANDIDATE" else None
+                ),
                 actor_author_position=confirmed_pos,
                 fill_missing_metadata_on_reuse=True,
                 validate_position_against_canonical=True,
+                use_centralized_dedup=True,
             )
+            if outcome["action"] == "CONFIRMATION_REQUIRED":
+                counts["skipped_unconfirmed_candidates"] += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "classification": outcome.get("classification") or classification,
+                        "action": "CONFIRMATION_REQUIRED",
+                        "safe_to_reuse": False,
+                        "requires_review": True,
+                        "candidates": outcome.get("candidates") or [],
+                        "evidence": outcome.get("evidence"),
+                        "warnings": outcome.get("warnings") or [],
+                        "reason": (outcome.get("warnings") or ["Review required before reuse."])[0],
+                        "errors": [],
+                    }
+                )
+                continue
             actor_link = PublicationAuthor.objects.filter(
-                publication_id=target_pub_id,
+                publication_id=outcome["publication_id"],
                 faculty=faculty_profile,
             ).first()
             if existing_before is not None:
@@ -1331,7 +1397,7 @@ def import_discovered_records(
                         "index": idx,
                         "classification": classification,
                         "action": "PRESERVED_EXISTING_ASSOCIATION",
-                        "publication_id": str(target_pub_id),
+                        "publication_id": str(outcome["publication_id"]),
                         "association_id": str(actor_link.id) if actor_link else None,
                         "approval_status": actor_link.approval_status if actor_link else None,
                         "is_removed": actor_link.is_removed if actor_link else None,
@@ -1348,7 +1414,7 @@ def import_discovered_records(
                         "index": idx,
                         "classification": classification,
                         "action": reused_action,
-                        "publication_id": str(target_pub_id),
+                        "publication_id": str(outcome["publication_id"]),
                         "association_id": str(actor_link.id) if actor_link else None,
                         "approval_status": actor_link.approval_status if actor_link else None,
                         "is_removed": actor_link.is_removed if actor_link else None,

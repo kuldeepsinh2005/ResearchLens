@@ -524,7 +524,32 @@ class Batch3RemediationRegressionTests(TestCase):
             publication=pub_reused, faculty=None, author_name="Kiran Joshi", author_position=3
         )
 
-        # Import via structured JSON -> fills missing abstract, preserves Existing Venue,
+        # Conflicting venue on EXACT_DOI_MATCH must block automatic reuse (CONFIRMATION_REQUIRED)
+        res_conflict = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Reused Coauthor Target",
+                        "doi": "10.1000/reused.co",
+                        "publication_year": 2024,
+                        "venue_name": "Should Not Overwrite",
+                        "abstract": "Enriched abstract",
+                        "authors": ["Alice Sharma", "Bob Mehta", "Kiran Joshi"],
+                    }
+                ],
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_conflict.status_code, 200)
+        self.assertEqual(res_conflict.data["reused_publications"], 0)
+        self.assertEqual(res_conflict.data["items"][0]["action"], "CONFIRMATION_REQUIRED")
+        pub_reused.refresh_from_db()
+        self.assertEqual(pub_reused.venue_name, "Existing Venue")
+        self.assertFalse(pub_reused.abstract)
+
+        # Clean structured JSON reuse -> fills missing abstract, preserves Existing Venue,
         # links Alice (position 1) PENDING AND confidently matched Bob (position 2) PENDING, leaves Kiran unlinked!
         res_json = self.client.post(
             "/api/v1/discovery/import/",
@@ -534,7 +559,7 @@ class Batch3RemediationRegressionTests(TestCase):
                         "title": "Reused Coauthor Target",
                         "doi": "10.1000/reused.co",
                         "publication_year": 2024,
-                        "venue_name": "Should Not Overwrite",
+                        "venue_name": "Existing Venue",
                         "abstract": "Enriched abstract",
                         "authors": ["Alice Sharma", "Bob Mehta", "Kiran Joshi"],
                     }

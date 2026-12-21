@@ -813,7 +813,7 @@ class ScholarConfirmedNewIndicesTests(TestCase):
         self.assertEqual(new_assoc.author_position, 1)
 
     def test_confirmed_existing_reuses_and_preserves_existing_association(self):
-        # First reuse links Alice as PENDING at canonical position 2
+        # First reuse links Alice as PENDING at canonical position 2 (fuzzy venue mismatch)
         res1 = self.client.post(
             "/api/v1/discovery/import/",
             {
@@ -821,6 +821,7 @@ class ScholarConfirmedNewIndicesTests(TestCase):
                     {
                         "title": "Shared Title Conference Paper",
                         "publication_year": 2025,
+                        "venue_name": "Other Venue",
                         "authors": ["Bob Mehta", "Alice Patel"],
                     }
                 ],
@@ -846,6 +847,7 @@ class ScholarConfirmedNewIndicesTests(TestCase):
                     {
                         "title": "Shared Title Conference Paper",
                         "publication_year": 2025,
+                        "venue_name": "Other Venue",
                         "authors": ["Alice Patel", "Bob Mehta"],
                     }
                 ],
@@ -927,6 +929,7 @@ class ScholarConfirmedNewIndicesTests(TestCase):
                     {
                         "title": "Shared Title Conference Paper",
                         "publication_year": 2025,
+                        "venue_name": "Other Venue",
                         "authors": ["Alice Patel", "Bob Mehta"],
                     }
                 ],
@@ -944,9 +947,9 @@ class ScholarConfirmedNewIndicesTests(TestCase):
         # Partial batch:
         # 0: INVALID (missing year)
         # 1: NEW with confirmed pos -> CREATED
-        # 2: TITLE_YEAR_CANDIDATE with no decision -> SKIPPED
-        # 3: TITLE_YEAR_CANDIDATE confirmed_new with out-of-range author_position -> ERROR
-        # 4: Strong exact duplicate confirmed_new -> safely reused (no duplicate publication)
+        # 2: FUZZY_DUPLICATE_CANDIDATE with no decision -> SKIPPED
+        # 3: FUZZY_DUPLICATE_CANDIDATE confirmed_new with out-of-range author_position -> ERROR
+        # 4: STRONG_BIBLIOGRAPHIC_MATCH -> safely reused (no confirmed_new_indices needed)
         pub_before = Publication.objects.count()
         res_batch = self.client.post(
             "/api/v1/discovery/import/",
@@ -963,7 +966,7 @@ class ScholarConfirmedNewIndicesTests(TestCase):
                         "authors": ["Bob Mehta", "Alice Patel"],
                     },
                 ],
-                "confirmed_new_indices": [3, 4],
+                "confirmed_new_indices": [3],
                 "author_positions": {"1": 1, "3": 5, "4": 2},
             },
             format="json",
@@ -1001,7 +1004,7 @@ class ScholarConfirmedNewIndicesTests(TestCase):
             author_position=3,
         )
 
-        # Wrong canonical position (1 = Author A) must be rejected
+        # Wrong canonical position (1 = Author A) must be rejected (fuzzy venue mismatch)
         res_bad = self.client.post(
             "/api/v1/discovery/import/",
             {
@@ -1009,6 +1012,7 @@ class ScholarConfirmedNewIndicesTests(TestCase):
                     {
                         "title": "Reordered Authors Paper",
                         "publication_year": 2025,
+                        "venue_name": "Other Venue",
                         "authors": ["Alice Patel", "Author A", "Author C"],
                     }
                 ],
@@ -1031,6 +1035,7 @@ class ScholarConfirmedNewIndicesTests(TestCase):
                     {
                         "title": "Reordered Authors Paper",
                         "publication_year": 2025,
+                        "venue_name": "Other Venue",
                         "authors": ["Alice Patel", "Author A", "Author C"],
                     }
                 ],
@@ -1058,7 +1063,7 @@ class ScholarConfirmedNewIndicesTests(TestCase):
         )
 
     def test_confirmed_new_outcome_classification_distinguishes_created_exact_doi_and_strong_match(self):
-        # 1. Strong bibliographic match reused when confirmed_new is passed
+        # 1. Strong bibliographic match safely reused without confirmed_new_indices
         pub_before = Publication.objects.count()
         res_strong = self.client.post(
             "/api/v1/discovery/import/",
@@ -1071,7 +1076,6 @@ class ScholarConfirmedNewIndicesTests(TestCase):
                         "authors": ["Bob Mehta", "Alice Patel"],
                     }
                 ],
-                "confirmed_new_indices": [0],
                 "author_positions": {"0": 2},
             },
             format="json",
@@ -1087,6 +1091,7 @@ class ScholarConfirmedNewIndicesTests(TestCase):
         doi_pub = Publication.objects.create(
             title="DOI Match Canonical",
             publication_year=2024,
+            venue_name="Canonical Venue",
             doi="10.9000/exact-doi-test",
             metadata_source=MetadataSource.CROSSREF,
         )
@@ -1115,6 +1120,7 @@ class ScholarConfirmedNewIndicesTests(TestCase):
                         {
                             "title": "DOI Match Canonical",
                             "publication_year": 2024,
+                            "venue_name": "Different Venue",
                             "doi": None,
                             "authors": ["Alice Patel"],
                         }
@@ -1171,7 +1177,7 @@ class ScholarConfirmedNewIndicesTests(TestCase):
             {
                 "records": [
                     {
-                        "title": "Real Exact DOI Canonical Paper (Scholar Export)",
+                        "title": "Real Exact DOI Canonical Paper",
                         "publication_year": 2024,
                         "doi": "https://doi.org/10.9000/REAL-EXACT-DOI",
                         "authors": ["Alice Patel"],

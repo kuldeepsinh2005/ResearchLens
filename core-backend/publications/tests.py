@@ -1452,7 +1452,7 @@ class DiscoveryPreviewTests(TestCase):
         res = self.client.post("/api/v1/discovery/preview/", {"records": records}, format="json")
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.data["summary"]["EXACT_DOI_MATCH"], 1)
-        self.assertEqual(res.data["summary"]["TITLE_YEAR_CANDIDATE"], 1)
+        self.assertEqual(res.data["summary"]["FUZZY_DUPLICATE_CANDIDATE"], 1)
         self.assertEqual(res.data["summary"]["NEW"], 1)
         self.assertEqual(res.data["summary"]["INVALID"], 1)
         self.assertEqual(res.data["items"][0]["candidate_publication_ids"], [str(pub_doi.id)])
@@ -1580,8 +1580,9 @@ class DiscoveryImportTests(TestCase):
             approval_status=None,
         )
 
-        # Unconfirmed title/year candidate is skipped; exact DOI is reused without overwriting metadata
-        res = self.client.post(
+        # Discrepant exact DOI is blocked (CONFIRMATION_REQUIRED) without overwriting metadata;
+        # unconfirmed FUZZY_DUPLICATE_CANDIDATE is skipped.
+        res_discrepant = self.client.post(
             "/api/v1/discovery/import/",
             {
                 "records": [
@@ -1592,7 +1593,33 @@ class DiscoveryImportTests(TestCase):
                         "venue_name": "Wrong Venue",
                         "authors": ["Dr. Importer A"],
                     },
-                    {"title": "Candidate Match Paper", "publication_year": 2023, "authors": ["Dr. Importer A"]},
+                    {"title": "Candidate Match Paper", "publication_year": 2023, "authors": ["Dr. Importer A", "Extra Author"]},
+                ],
+                "author_positions": {"0": 1},
+            },
+            format="json",
+        )
+        self.assertEqual(res_discrepant.status_code, 200)
+        self.assertEqual(res_discrepant.data["reused_publications"], 0)
+        self.assertEqual(res_discrepant.data["skipped_unconfirmed_candidates"], 2)
+        self.assertEqual(res_discrepant.data["items"][0]["action"], "CONFIRMATION_REQUIRED")
+        pub_doi.refresh_from_db()
+        self.assertEqual(pub_doi.title, "Original Canonical Title")
+        self.assertEqual(pub_doi.venue_name, "Original Venue")
+
+        # Clean exact DOI match is reused safely without overwriting metadata
+        res = self.client.post(
+            "/api/v1/discovery/import/",
+            {
+                "records": [
+                    {
+                        "title": "Original Canonical Title",
+                        "doi": "https://doi.org/10.8888/canon.1",
+                        "publication_year": 2024,
+                        "venue_name": "Original Venue",
+                        "authors": ["Dr. Importer A"],
+                    },
+                    {"title": "Candidate Match Paper", "publication_year": 2023, "authors": ["Dr. Importer A", "Extra Author"]},
                 ],
                 "author_positions": {"0": 1},
             },
@@ -1614,7 +1641,7 @@ class DiscoveryImportTests(TestCase):
         res_bad_match = self.client.post(
             "/api/v1/discovery/import/",
             {
-                "records": [{"title": "Candidate Match Paper", "publication_year": 2023, "authors": ["Dr. Importer A"]}],
+                "records": [{"title": "Candidate Match Paper", "publication_year": 2023, "authors": ["Dr. Importer A", "Extra Author"]}],
                 "confirmed_matches": {"0": str(unrelated_pub.id)},
                 "author_positions": {"0": 1},
             },
@@ -1622,18 +1649,18 @@ class DiscoveryImportTests(TestCase):
         )
         self.assertEqual(res_bad_match.status_code, 400)
 
-        # Valid confirmed_matches candidate ID -> REUSED_CONFIRMED_TITLE_YEAR
+        # Valid confirmed_matches candidate ID on FUZZY_DUPLICATE_CANDIDATE -> REUSED_CONFIRMED_FUZZY
         res_good_match = self.client.post(
             "/api/v1/discovery/import/",
             {
-                "records": [{"title": "Candidate Match Paper", "publication_year": 2023, "authors": ["Dr. Importer A"]}],
+                "records": [{"title": "Candidate Match Paper", "publication_year": 2023, "authors": ["Dr. Importer A", "Extra Author"]}],
                 "confirmed_matches": {"0": str(pub_ty.id)},
                 "author_positions": {"0": 1},
             },
             format="json",
         )
         self.assertEqual(res_good_match.status_code, 200)
-        self.assertEqual(res_good_match.data["items"][0]["action"], "REUSED_CONFIRMED_TITLE_YEAR")
+        self.assertEqual(res_good_match.data["items"][0]["action"], "REUSED_CONFIRMED_FUZZY")
 
 
 class DiscoveryStatePreservationAndSecurityTests(TestCase):
@@ -1715,7 +1742,7 @@ class DiscoveryStatePreservationAndSecurityTests(TestCase):
             )
 
         records = [
-            {"title": f"Overwrite {idx}", "doi": doi, "publication_year": 2024, "authors": [f"Preserved Name {idx}"]}
+            {"title": f"State Pub {idx}", "doi": doi, "publication_year": 2024, "authors": [f"Preserved Name {idx}"]}
             for idx, (doi, _, _) in enumerate(states)
         ]
         for _ in range(2):
@@ -2062,8 +2089,8 @@ class Module6HardeningRegressionTests(TestCase):
         self.assertEqual(res_doi.status_code, 200)
         self.assertEqual(res_doi.data["items"][0]["action"], "REUSED_EXACT_DOI")
 
-        # 3. Confirmed TITLE_YEAR_CANDIDATE with explicit importer faculty_profile_id
-        pub_ty = Publication.objects.create(title="Existing TY Explicit ID", publication_year=2023)
+        # 3. Confirmed FUZZY_DUPLICATE_CANDIDATE with explicit importer faculty_profile_id
+        pub_ty = Publication.objects.create(title="Existing TY Explicit ID", publication_year=2023, venue_name="IEEE Conf")
         PublicationAuthor.objects.create(
             publication=pub_ty, faculty=None, author_name="Dr. Hardening A", author_position=1
         )
@@ -2074,6 +2101,7 @@ class Module6HardeningRegressionTests(TestCase):
                     {
                         "title": "Existing TY Explicit ID",
                         "publication_year": 2023,
+                        "venue_name": "Different Venue",
                         "authors": [
                             {
                                 "author_name": "Dr. Hardening A",
@@ -2088,7 +2116,7 @@ class Module6HardeningRegressionTests(TestCase):
             format="json",
         )
         self.assertEqual(res_ty.status_code, 200)
-        self.assertEqual(res_ty.data["items"][0]["action"], "REUSED_CONFIRMED_TITLE_YEAR")
+        self.assertEqual(res_ty.data["items"][0]["action"], "REUSED_CONFIRMED_FUZZY")
 
         # 4. Duplicate faculty IDs, conflicting position, and impersonation -> item ERRORs
         res_bad_ids = self.client.post(
