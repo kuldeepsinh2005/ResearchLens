@@ -264,17 +264,18 @@ class ManualSubmitDuplicateIntegrationTests(TestCase):
         self.assertEqual(res_new.status_code, 201)
         self.assertEqual(Publication.objects.count(), pub_before + 1)
 
-        # Link Alice to existing pub_doi at position 2 (PENDING), then repeat -> preserves existing association
+        # Link Alice to existing pub_doi at position 2 (APPROVED via Workflow A reuse), then repeat -> preserves existing association
         res_link = self.client.post(
             "/api/v1/publications/manual-submit/",
             {"existing_publication_id": str(self.pub_doi.id), "author_position": 2},
             format="json",
         )
         self.assertEqual(res_link.status_code, 200)
+        self.assertEqual(res_link.data["approval_status"], ApprovalStatus.APPROVED)
         assoc = PublicationAuthor.objects.get(publication=self.pub_doi, faculty=self.faculty)
-        assoc.approval_status = ApprovalStatus.APPROVED
+        self.assertEqual(assoc.approval_status, ApprovalStatus.APPROVED)
         assoc.is_removed = True
-        assoc.save(update_fields=["approval_status", "is_removed"])
+        assoc.save(update_fields=["is_removed"])
 
         res_repeat = self.client.post(
             "/api/v1/publications/manual-submit/",
@@ -289,3 +290,80 @@ class ManualSubmitDuplicateIntegrationTests(TestCase):
         assoc.refresh_from_db()
         self.assertEqual(assoc.approval_status, ApprovalStatus.APPROVED)
         self.assertTrue(assoc.is_removed)
+
+    def test_link_existing_eligibility_flags_for_all_classifications(self):
+        self.client.force_authenticate(user=self.user)
+
+        # Clean EXACT_DOI_MATCH -> eligible (safe_to_reuse=True, requires_review=False)
+        clean_doi = self.client.post(
+            "/api/v1/publications/duplicates/preview/",
+            {
+                "title": self.pub_doi.title,
+                "doi": "10.1000/msd-bot-2025",
+                "publication_year": 2025,
+                "venue_name": "COMS2",
+                "authors": [{"author_name": "Bob Mehta"}, {"author_name": "Alice Patel"}],
+            },
+            format="json",
+        )
+        self.assertEqual(clean_doi.data["classification"], "EXACT_DOI_MATCH")
+        self.assertTrue(clean_doi.data["safe_to_reuse"])
+        self.assertFalse(clean_doi.data["requires_review"])
+
+        # STRONG_BIBLIOGRAPHIC_MATCH -> eligible (safe_to_reuse=True, requires_review=False)
+        strong = self.client.post(
+            "/api/v1/publications/duplicates/preview/",
+            {
+                "title": self.pub_doi.title,
+                "doi": None,
+                "publication_year": 2025,
+                "venue_name": "COMS2",
+                "authors": [{"author_name": "Bob Mehta"}, {"author_name": "Alice Patel"}],
+            },
+            format="json",
+        )
+        self.assertEqual(strong.data["classification"], "STRONG_BIBLIOGRAPHIC_MATCH")
+        self.assertTrue(strong.data["safe_to_reuse"])
+        self.assertFalse(strong.data["requires_review"])
+
+        # EXACT_DOI_MATCH with discrepancy -> NOT eligible (safe_to_reuse=False, requires_review=True)
+        discrep = self.client.post(
+            "/api/v1/publications/duplicates/preview/",
+            {
+                "title": "Different Title Entirely",
+                "doi": "10.1000/msd-bot-2025",
+                "publication_year": 2020,
+                "venue_name": "Different Venue",
+            },
+            format="json",
+        )
+        self.assertEqual(discrep.data["classification"], "EXACT_DOI_MATCH")
+        self.assertFalse(discrep.data["safe_to_reuse"])
+        self.assertTrue(discrep.data["requires_review"])
+
+        # FUZZY_DUPLICATE_CANDIDATE -> NOT eligible (safe_to_reuse=False, requires_review=True)
+        fuzzy = self.client.post(
+            "/api/v1/publications/duplicates/preview/",
+            {
+                "title": "Keystroke Dynamics vs Mouse Trajectories for Bot Detection: A Behavioral Biometrics Comparison",
+                "publication_year": 2025,
+            },
+            format="json",
+        )
+        self.assertEqual(fuzzy.data["classification"], "FUZZY_DUPLICATE_CANDIDATE")
+        self.assertFalse(fuzzy.data["safe_to_reuse"])
+        self.assertTrue(fuzzy.data["requires_review"])
+
+        # NEW -> NOT eligible (no candidates)
+        new_res = self.client.post(
+            "/api/v1/publications/duplicates/preview/",
+            {
+                "title": "Unrelated Aerospace Propulsion Study",
+                "publication_year": 2022,
+            },
+            format="json",
+        )
+        self.assertEqual(new_res.data["classification"], "NEW")
+        self.assertFalse(new_res.data["safe_to_reuse"])
+        self.assertFalse(new_res.data["requires_review"])
+        self.assertEqual(new_res.data["candidates"], [])

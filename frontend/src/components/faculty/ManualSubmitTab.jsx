@@ -6,6 +6,14 @@ import AlertBanner from "../AlertBanner.jsx";
 const VENUE_TYPES = ["", "JOURNAL", "CONFERENCE", "BOOK_CHAPTER", "PATENT", "OTHER"];
 const METADATA_SOURCES = ["MANUAL", "CROSSREF", "OPENALEX", "GOOGLE_SCHOLAR"];
 
+function canOfferLinkExisting(dupCheck) {
+  if (!dupCheck || !dupCheck.safe_to_reuse || dupCheck.requires_review) return false;
+  return (
+    dupCheck.classification === "EXACT_DOI_MATCH" ||
+    dupCheck.classification === "STRONG_BIBLIOGRAPHIC_MATCH"
+  );
+}
+
 export default function ManualSubmitTab({ onSubmitted }) {
   const { user } = useAuth();
   const [mode, setMode] = useState("create"); // "create" | "reuse"
@@ -193,6 +201,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
 
   const applyCandidate = (candidate) => {
     setMode("create");
+    setDupPreview(null);
     setForm({
       title: candidate.title || "",
       doi: candidate.doi || "",
@@ -427,7 +436,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      {matchedPub && (
+                      {matchedPub && canOfferLinkExisting(dc) && (
                         <button
                           type="button"
                           onClick={() => switchToExistingCandidate(matchedPub)}
@@ -454,8 +463,12 @@ export default function ManualSubmitTab({ onSubmitted }) {
                       }`}
                     >
                       <strong>{dc.classification}</strong>
-                      {dc.requires_review ? " (Review required)" : " (Existing match)"}:{" "}
-                      {dc.reason}
+                      {dc.classification === "FUZZY_DUPLICATE_CANDIDATE"
+                        ? " (Possible duplicate — verification required, not a confirmed duplicate)"
+                        : dc.requires_review
+                        ? " (Metadata discrepancy — review required before linking)"
+                        : " (Existing match)"}
+                      : {dc.reason}
                     </div>
                   )}
                 </div>
@@ -659,7 +672,10 @@ export default function ManualSubmitTab({ onSubmitted }) {
                   type="text"
                   required
                   value={form.title}
-                  onChange={(e) => setForm((f) => ({ ...f, title: e.target.value }))}
+                  onChange={(e) => {
+                    setDupPreview(null);
+                    setForm((f) => ({ ...f, title: e.target.value }));
+                  }}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2"
                 />
               </div>
@@ -668,7 +684,10 @@ export default function ManualSubmitTab({ onSubmitted }) {
                 <input
                   type="text"
                   value={form.doi}
-                  onChange={(e) => setForm((f) => ({ ...f, doi: e.target.value }))}
+                  onChange={(e) => {
+                    setDupPreview(null);
+                    setForm((f) => ({ ...f, doi: e.target.value }));
+                  }}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2"
                 />
               </div>
@@ -681,9 +700,10 @@ export default function ManualSubmitTab({ onSubmitted }) {
                   min="1"
                   required
                   value={form.publication_year}
-                  onChange={(e) =>
-                    setForm((f) => ({ ...f, publication_year: e.target.value }))
-                  }
+                  onChange={(e) => {
+                    setDupPreview(null);
+                    setForm((f) => ({ ...f, publication_year: e.target.value }));
+                  }}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2"
                 />
               </div>
@@ -695,7 +715,10 @@ export default function ManualSubmitTab({ onSubmitted }) {
                   type="text"
                   maxLength={350}
                   value={form.venue_name}
-                  onChange={(e) => setForm((f) => ({ ...f, venue_name: e.target.value }))}
+                  onChange={(e) => {
+                    setDupPreview(null);
+                    setForm((f) => ({ ...f, venue_name: e.target.value }));
+                  }}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2"
                 />
               </div>
@@ -816,12 +839,13 @@ export default function ManualSubmitTab({ onSubmitted }) {
                 </div>
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    setDupPreview(null);
                     setAuthors((list) => [
                       ...list,
                       { author_name: "", faculty_profile_id: "" },
-                    ])
-                  }
+                    ]);
+                  }}
                   className="px-3 py-1 rounded-md border border-slate-300 text-xs font-medium hover:bg-slate-50"
                 >
                   + Add Author
@@ -895,6 +919,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
                       value={author.author_name}
                       onChange={(e) => {
                         const val = e.target.value;
+                        setDupPreview(null);
                         setAuthors((list) =>
                           list.map((a, i) => (i === idx ? { ...a, author_name: val } : a))
                         );
@@ -933,9 +958,10 @@ export default function ManualSubmitTab({ onSubmitted }) {
                     {authors.length > 1 && (
                       <button
                         type="button"
-                        onClick={() =>
-                          setAuthors((list) => list.filter((_, i) => i !== idx))
-                        }
+                        onClick={() => {
+                          setDupPreview(null);
+                          setAuthors((list) => list.filter((_, i) => i !== idx));
+                        }}
                         className="text-xs text-rose-600 hover:underline"
                       >
                         Remove
@@ -981,13 +1007,15 @@ export default function ManualSubmitTab({ onSubmitted }) {
                         <div className="text-slate-600">{c.evidence.summary}</div>
                       )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => switchToExistingCandidate(c)}
-                      className="px-2.5 py-1 rounded bg-emerald-600 text-white font-medium hover:bg-emerald-700 shrink-0"
-                    >
-                      Link Existing
-                    </button>
+                    {canOfferLinkExisting(dupPreview) && (
+                      <button
+                        type="button"
+                        onClick={() => switchToExistingCandidate(c)}
+                        className="px-2.5 py-1 rounded bg-emerald-600 text-white font-medium hover:bg-emerald-700 shrink-0"
+                      >
+                        Link Existing
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
