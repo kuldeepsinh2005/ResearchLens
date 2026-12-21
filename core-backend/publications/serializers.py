@@ -2,7 +2,15 @@
 
 from rest_framework import serializers
 
-from .models import ApprovalStatus, MetadataSource, Publication, PublicationAuthor, VenueType
+from .models import (
+    ApprovalStatus,
+    DuplicateDecision,
+    MetadataSource,
+    Publication,
+    PublicationAuthor,
+    PublicationDuplicateDecision,
+    VenueType,
+)
 from .services import normalize_doi, normalize_title
 
 
@@ -932,3 +940,230 @@ class ExtractTopicsSerializer(serializers.Serializer):
         if not cleaned:
             raise serializers.ValidationError("Title cannot be blank.")
         return cleaned
+
+
+_ALLOWED_EVIDENCE_KEYS = (
+    "doi_match",
+    "title_exact",
+    "title_seq_ratio",
+    "title_token_jaccard",
+    "title_token_containment",
+    "min_tokens",
+    "min_sig_tokens",
+    "year_diff",
+    "author_exact_matches",
+    "author_variant_matches",
+    "author_exact_overlap",
+    "venue_match",
+    "metadata_discrepancies",
+    "matched_rules",
+    "summary",
+)
+
+
+def _sanitize_pub_snapshot(snapshot: dict | None) -> dict | None:
+    if not isinstance(snapshot, dict):
+        return None
+    raw_authors = snapshot.get("authors") or []
+    safe_authors = [
+        {
+            "author_name": a.get("author_name"),
+            "author_position": a.get("author_position"),
+        }
+        for a in raw_authors
+        if isinstance(a, dict)
+    ]
+    return {
+        "id": snapshot.get("id"),
+        "title": snapshot.get("title"),
+        "doi": snapshot.get("doi"),
+        "publication_year": snapshot.get("publication_year"),
+        "venue_name": snapshot.get("venue_name"),
+        "authors": safe_authors,
+    }
+
+
+def _sanitize_evidence_snapshot(raw_snapshot: dict | None) -> dict:
+    """Strictly allowlist safe bibliographic and matching fields; strip all internal IDs/states."""
+    if not isinstance(raw_snapshot, dict):
+        return {}
+    raw_evidence = raw_snapshot.get("evidence")
+    safe_evidence = (
+        {k: raw_evidence[k] for k in _ALLOWED_EVIDENCE_KEYS if k in raw_evidence}
+        if isinstance(raw_evidence, dict)
+        else {}
+    )
+    return {
+        "pair_tier": raw_snapshot.get("pair_tier"),
+        "safe_to_reuse": raw_snapshot.get("safe_to_reuse"),
+        "requires_review": raw_snapshot.get("requires_review"),
+        "summary": raw_snapshot.get("summary"),
+        "evidence": safe_evidence,
+        "publication_a": _sanitize_pub_snapshot(raw_snapshot.get("publication_a")),
+        "publication_b": _sanitize_pub_snapshot(raw_snapshot.get("publication_b")),
+    }
+
+
+def _sanitize_decision_history(raw_history: list | None) -> list[dict]:
+    """Expose append-only transition entries without actor_id or unexpected internal keys."""
+    if not isinstance(raw_history, list):
+        return []
+    sanitized: list[dict] = []
+    for entry in raw_history:
+        if not isinstance(entry, dict):
+            continue
+        item = {
+            "seq": entry.get("seq"),
+            "action": entry.get("action"),
+            "from_decision": entry.get("from_decision"),
+            "to_decision": entry.get("to_decision"),
+            "from_status": entry.get("from_status"),
+            "to_status": entry.get("to_status"),
+            "actor_role": entry.get("actor_role"),
+            "notes": entry.get("notes", ""),
+            "canonical_publication_uuid": entry.get("canonical_publication_uuid"),
+            "timestamp": entry.get("timestamp"),
+        }
+        if "superseded_by_canonical_uuid" in entry:
+            item["superseded_by_canonical_uuid"] = entry["superseded_by_canonical_uuid"]
+        sanitized.append(item)
+    return sanitized
+
+
+class AdminDuplicateDecisionListSerializer(serializers.ModelSerializer):
+    """Read-only admin queue summary for a duplicate decision (excludes department_ids)."""
+
+    publication_a_exists = serializers.SerializerMethodField()
+    publication_b_exists = serializers.SerializerMethodField()
+    evidence_snapshot = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PublicationDuplicateDecision
+        fields = (
+            "id",
+            "publication_a_uuid",
+            "publication_b_uuid",
+            "canonical_publication_uuid",
+            "publication_a_exists",
+            "publication_b_exists",
+            "decision",
+            "workflow_status",
+            "notes",
+            "decided_at",
+            "reopened_at",
+            "created_at",
+            "updated_at",
+            "evidence_snapshot",
+        )
+        read_only_fields = fields
+
+    def get_publication_a_exists(self, obj: PublicationDuplicateDecision) -> bool:
+        return obj.publication_a_id is not None
+
+    def get_publication_b_exists(self, obj: PublicationDuplicateDecision) -> bool:
+        return obj.publication_b_id is not None
+
+    def get_evidence_snapshot(self, obj: PublicationDuplicateDecision) -> dict:
+        return _sanitize_evidence_snapshot(obj.evidence_snapshot)
+
+
+class AdminDuplicateDecisionDetailSerializer(AdminDuplicateDecisionListSerializer):
+    """Read-only admin detail view including sanitized append-only decision history."""
+
+    decision_history = serializers.SerializerMethodField()
+
+    class Meta(AdminDuplicateDecisionListSerializer.Meta):
+        fields = AdminDuplicateDecisionListSerializer.Meta.fields + ("decision_history",)
+        read_only_fields = fields
+
+    def get_decision_history(self, obj: PublicationDuplicateDecision) -> list[dict]:
+        return _sanitize_decision_history(obj.decision_history)
+
+
+class FacultyDuplicateDecisionSerializer(serializers.ModelSerializer):
+    """Read-only faculty-safe view of a duplicate decision (no department_ids, actor_id, or history)."""
+
+    publication_a_exists = serializers.SerializerMethodField()
+    publication_b_exists = serializers.SerializerMethodField()
+    evidence_snapshot = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PublicationDuplicateDecision
+        fields = (
+            "id",
+            "publication_a_uuid",
+            "publication_b_uuid",
+            "canonical_publication_uuid",
+            "publication_a_exists",
+            "publication_b_exists",
+            "decision",
+            "workflow_status",
+            "notes",
+            "created_at",
+            "updated_at",
+            "evidence_snapshot",
+        )
+        read_only_fields = fields
+
+    def get_publication_a_exists(self, obj: PublicationDuplicateDecision) -> bool:
+        return obj.publication_a_id is not None
+
+    def get_publication_b_exists(self, obj: PublicationDuplicateDecision) -> bool:
+        return obj.publication_b_id is not None
+
+    def get_evidence_snapshot(self, obj: PublicationDuplicateDecision) -> dict:
+        return _sanitize_evidence_snapshot(obj.evidence_snapshot)
+
+
+class DuplicateReportInputSerializer(serializers.Serializer):
+    """Strict allowlist for reporting a candidate duplicate publication pair."""
+
+    publication_a_id = serializers.UUIDField(required=True)
+    publication_b_id = serializers.UUIDField(required=True)
+    notes = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=2000,
+        default="",
+    )
+
+    def validate(self, attrs):
+        if attrs["publication_a_id"] == attrs["publication_b_id"]:
+            raise serializers.ValidationError(
+                {"publication_b_id": "A publication cannot be paired with itself."}
+            )
+        attrs["notes"] = (attrs.get("notes") or "").strip()
+        return attrs
+
+
+class DuplicateTransitionInputSerializer(serializers.Serializer):
+    """Strict allowlist for confirm-distinct, defer, and reopen state transitions."""
+
+    expected_decision = serializers.ChoiceField(
+        choices=DuplicateDecision.choices,
+        required=True,
+    )
+    notes = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=2000,
+        default="",
+    )
+
+    def validate_notes(self, value: str) -> str:
+        return (value or "").strip()
+
+
+class DuplicateConfirmMergeInputSerializer(serializers.Serializer):
+    """Strict allowlist for SUPER_ADMIN confirm-duplicate and atomic merge."""
+
+    canonical_publication_id = serializers.UUIDField(required=True)
+    notes = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=2000,
+        default="",
+    )
+
+    def validate_notes(self, value: str) -> str:
+        return (value or "").strip()

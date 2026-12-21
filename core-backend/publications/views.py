@@ -1,17 +1,26 @@
 """Publication repository, shared metadata update, and faculty association views."""
 
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
 from rest_framework.exceptions import NotFound, ValidationError
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from accounts.models import UserRole
 from accounts.permissions import IsDeptAdminOrSuperAdmin, IsFaculty, IsSuperAdmin
 from faculty.models import FacultyProfile
 
 from .deduplication import merge_publications
+from .duplicate_decisions import (
+    confirm_distinct,
+    confirm_duplicate_and_merge,
+    defer_decision,
+    reopen_decision,
+    report_duplicate_pair,
+)
 from .discovery import (
     compare_scholar_and_openalex_coverage,
     import_discovered_records,
@@ -21,7 +30,7 @@ from .discovery import (
     preview_discovery_records,
     preview_faculty_works_discovery,
 )
-from .models import Publication
+from .models import ApprovalStatus, Publication, PublicationDuplicateDecision
 from .providers import search_enrichment_candidates
 from .nlp_client import extract_topics
 from .serializers import (
@@ -31,14 +40,20 @@ from .serializers import (
     AdminAuthorReorderSerializer,
     AdminAuthorStatusSerializer,
     AdminAuthorSwapSerializer,
+    AdminDuplicateDecisionDetailSerializer,
+    AdminDuplicateDecisionListSerializer,
     AdminPublicationSerializer,
     CorrectAuthorPositionSerializer,
     DiscoveryImportSerializer,
     DiscoveryPreviewSerializer,
+    DuplicateConfirmMergeInputSerializer,
+    DuplicateReportInputSerializer,
+    DuplicateTransitionInputSerializer,
     EnrichmentSearchSerializer,
     ExtractTopicsSerializer,
     FacultyAssociationSerializer,
     FacultyDismissedPublicationSerializer,
+    FacultyDuplicateDecisionSerializer,
     FacultyWorksDiscoveryImportSerializer,
     FacultyWorksDiscoverySerializer,
     ManualDuplicatePreviewSerializer,
@@ -718,3 +733,227 @@ class ExtractTopicsView(APIView):
             abstract=serializer.validated_data.get("abstract"),
         )
         return Response(result, status=status.HTTP_200_OK)
+
+
+def _get_admin_duplicate_decisions_queryset(user):
+    """Return duplicate decisions scoped to SUPER_ADMIN (all) or DEPT_ADMIN (own dept)."""
+    if user.role == UserRole.SUPER_ADMIN:
+        return PublicationDuplicateDecision.objects.all()
+    dept_id = user.department_id
+    return (
+        PublicationDuplicateDecision.objects.filter(
+            Q(department_ids__contains=[str(dept_id)])
+            | Q(
+                publication_a__authors__faculty__department_id=dept_id,
+                publication_a__authors__approval_status=ApprovalStatus.APPROVED,
+                publication_a__authors__is_removed=False,
+            )
+            | Q(
+                publication_b__authors__faculty__department_id=dept_id,
+                publication_b__authors__approval_status=ApprovalStatus.APPROVED,
+                publication_b__authors__is_removed=False,
+            )
+        )
+        .distinct()
+    )
+
+
+def _get_faculty_duplicate_decisions_queryset(user, faculty_profile):
+    """Return duplicate decisions involving any of the faculty's publications or reported by them."""
+    return (
+        PublicationDuplicateDecision.objects.filter(
+            Q(reported_by=user)
+            | Q(publication_a__authors__faculty=faculty_profile)
+            | Q(publication_b__authors__faculty=faculty_profile)
+        )
+        .distinct()
+    )
+
+
+def _is_publication_reportable_by_user(pub_id, user) -> bool:
+    """Enforce publication visibility eligibility for duplicate reporting without leaking private rows."""
+    if user.role == UserRole.SUPER_ADMIN:
+        return Publication.objects.filter(pk=pub_id).exists()
+    public_ids = get_public_publications_queryset().values("id")
+    if user.role == UserRole.DEPT_ADMIN:
+        return (
+            Publication.objects.filter(pk=pub_id)
+            .filter(
+                Q(id__in=public_ids)
+                | Q(
+                    authors__faculty__department_id=user.department_id,
+                    authors__approval_status=ApprovalStatus.APPROVED,
+                    authors__is_removed=False,
+                )
+            )
+            .exists()
+        )
+    if user.role == UserRole.FACULTY:
+        try:
+            faculty_profile = user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+        return (
+            Publication.objects.filter(pk=pub_id)
+            .filter(Q(id__in=public_ids) | Q(authors__faculty=faculty_profile))
+            .exists()
+        )
+    return False
+
+
+class AdminDuplicateDecisionListView(generics.ListAPIView):
+    """Paginated duplicate-review queue scoped before pagination."""
+
+    permission_classes = [IsDeptAdminOrSuperAdmin]
+    serializer_class = AdminDuplicateDecisionListSerializer
+
+    def get_queryset(self):
+        qs = _get_admin_duplicate_decisions_queryset(self.request.user)
+        workflow_status = self.request.query_params.get("workflow_status")
+        if workflow_status:
+            qs = qs.filter(workflow_status=workflow_status.strip().upper())
+        decision = self.request.query_params.get("decision")
+        if decision:
+            qs = qs.filter(decision=decision.strip().upper())
+        pub_id = self.request.query_params.get("publication_id")
+        if pub_id:
+            clean_pub_id = pub_id.strip()
+            qs = qs.filter(
+                Q(publication_a_uuid=clean_pub_id) | Q(publication_b_uuid=clean_pub_id)
+            )
+        return qs
+
+
+class AdminDuplicateDecisionDetailView(APIView):
+    """Read-only admin detail view with sanitized evidence and history."""
+
+    permission_classes = [IsDeptAdminOrSuperAdmin]
+
+    def get(self, request, pk):
+        decision_obj = get_object_or_404(
+            _get_admin_duplicate_decisions_queryset(request.user),
+            pk=pk,
+        )
+        return Response(
+            AdminDuplicateDecisionDetailSerializer(decision_obj).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class FacultyDuplicateDecisionListView(generics.ListAPIView):
+    """Paginated list of duplicate decisions relevant to the authenticated faculty member."""
+
+    permission_classes = [IsFaculty]
+    serializer_class = FacultyDuplicateDecisionSerializer
+
+    def get_queryset(self):
+        try:
+            faculty_profile = self.request.user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+        qs = _get_faculty_duplicate_decisions_queryset(self.request.user, faculty_profile)
+        workflow_status = self.request.query_params.get("workflow_status")
+        if workflow_status:
+            qs = qs.filter(workflow_status=workflow_status.strip().upper())
+        decision = self.request.query_params.get("decision")
+        if decision:
+            qs = qs.filter(decision=decision.strip().upper())
+        return qs
+
+
+class DuplicateDecisionReportView(APIView):
+    """Report a candidate duplicate pair for FACULTY, DEPT_ADMIN, or SUPER_ADMIN."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        user = request.user
+        if user.role not in (UserRole.FACULTY, UserRole.DEPT_ADMIN, UserRole.SUPER_ADMIN):
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        if user.role == UserRole.DEPT_ADMIN and user.department_id is None:
+            return Response(status=status.HTTP_403_FORBIDDEN)
+
+        serializer = DuplicateReportInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        pub_a_id = serializer.validated_data["publication_a_id"]
+        pub_b_id = serializer.validated_data["publication_b_id"]
+
+        if not _is_publication_reportable_by_user(
+            pub_a_id, user
+        ) or not _is_publication_reportable_by_user(pub_b_id, user):
+            raise NotFound("One or both publications were not found.")
+
+        decision_obj, created = report_duplicate_pair(
+            publication_a_id=pub_a_id,
+            publication_b_id=pub_b_id,
+            actor_user=user,
+            notes=serializer.validated_data["notes"],
+        )
+        serializer_cls = (
+            FacultyDuplicateDecisionSerializer
+            if user.role == UserRole.FACULTY
+            else AdminDuplicateDecisionDetailSerializer
+        )
+        return Response(
+            serializer_cls(decision_obj).data,
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+
+class _BaseDuplicateDecisionTransitionView(APIView):
+    permission_classes = [IsDeptAdminOrSuperAdmin]
+    transition_fn = None
+
+    def post(self, request, pk):
+        get_object_or_404(_get_admin_duplicate_decisions_queryset(request.user), pk=pk)
+        serializer = DuplicateTransitionInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        updated = self.__class__.transition_fn(
+            decision_id=pk,
+            actor_user=request.user,
+            notes=serializer.validated_data["notes"],
+            expected_decision=serializer.validated_data["expected_decision"],
+        )
+        return Response(
+            AdminDuplicateDecisionDetailSerializer(updated).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class DuplicateDecisionConfirmDistinctView(_BaseDuplicateDecisionTransitionView):
+    transition_fn = staticmethod(confirm_distinct)
+
+
+class DuplicateDecisionDeferView(_BaseDuplicateDecisionTransitionView):
+    transition_fn = staticmethod(defer_decision)
+
+
+class DuplicateDecisionReopenView(_BaseDuplicateDecisionTransitionView):
+    transition_fn = staticmethod(reopen_decision)
+
+
+class DuplicateDecisionConfirmDuplicateView(APIView):
+    """SUPER_ADMIN confirm-duplicate and atomic merge via confirm_duplicate_and_merge()."""
+
+    permission_classes = [IsSuperAdmin]
+
+    def post(self, request, pk):
+        # Do NOT wrap in transaction.atomic() — merge_publications() manages outermost
+        # expand-and-retry transactions internally.
+        get_object_or_404(PublicationDuplicateDecision.objects.all(), pk=pk)
+        serializer = DuplicateConfirmMergeInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        merge_result = confirm_duplicate_and_merge(
+            decision_id=pk,
+            canonical_publication_id=serializer.validated_data["canonical_publication_id"],
+            actor_user=request.user,
+            notes=serializer.validated_data["notes"],
+        )
+        decision_obj = PublicationDuplicateDecision.objects.get(pk=merge_result["decision_id"])
+        return Response(
+            {
+                "decision": AdminDuplicateDecisionDetailSerializer(decision_obj).data,
+                "merge_result": merge_result,
+            },
+            status=status.HTTP_200_OK,
+        )
