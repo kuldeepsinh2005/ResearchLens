@@ -133,6 +133,18 @@ class ScholarCentralizedDuplicateIntegrationTests(TestCase):
         self.assertFalse(items[4]["safe_to_reuse"])
         self.assertFalse(items[4]["requires_review"])
 
+        # Candidate serialization must expose only safe UI fields and never faculty_profile_id
+        for item in items[:4]:
+            for cand in item["candidates"]:
+                self.assertEqual(
+                    set(cand.keys()),
+                    {"id", "title", "doi", "publication_year", "venue_name", "authors", "evidence"},
+                )
+                self.assertTrue(len(cand["authors"]) > 0)
+                for author in cand["authors"]:
+                    self.assertEqual(set(author.keys()), {"author_name", "author_position"})
+                    self.assertNotIn("faculty_profile_id", author)
+
     def test_discrepant_exact_doi_blocked_with_and_without_confirmations(self):
         pub_before = Publication.objects.count()
         discrepant_record = {

@@ -526,6 +526,31 @@ def _serialize_candidate(pub: Publication) -> dict[str, Any]:
     }
 
 
+def _sanitize_scholar_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep only Scholar-UI-safe candidate fields and strip internal faculty_profile_id values."""
+    sanitized: list[dict[str, Any]] = []
+    for cand in candidates or []:
+        safe_authors = [
+            {
+                "author_name": a.get("author_name"),
+                "author_position": a.get("author_position"),
+            }
+            for a in (cand.get("authors") or [])
+        ]
+        safe_cand: dict[str, Any] = {
+            "id": cand.get("id"),
+            "title": cand.get("title"),
+            "doi": cand.get("doi"),
+            "publication_year": cand.get("publication_year"),
+            "venue_name": cand.get("venue_name"),
+            "authors": safe_authors,
+        }
+        if "evidence" in cand:
+            safe_cand["evidence"] = cand["evidence"]
+        sanitized.append(safe_cand)
+    return sanitized
+
+
 def classify_record(parsed_item: dict[str, Any]) -> dict[str, Any]:
     """Classify a parsed discovery item using the centralized duplicate engine (read-only)."""
     if not parsed_item["valid"] or parsed_item["record"] is None:
@@ -550,7 +575,7 @@ def classify_record(parsed_item: dict[str, Any]) -> dict[str, Any]:
         "errors": [],
         "record": record,
         "candidate_publication_ids": dedup["candidate_publication_ids"],
-        "candidates": dedup["candidates"],
+        "candidates": _sanitize_scholar_candidates(dedup["candidates"]),
         "safe_to_reuse": dedup["safe_to_reuse"],
         "requires_review": dedup["requires_review"],
         "reason": dedup["reason"],
@@ -1252,7 +1277,7 @@ def import_discovered_records(
                         "action": "CONFIRMATION_REQUIRED",
                         "safe_to_reuse": False,
                         "requires_review": True,
-                        "candidates": outcome.get("candidates") or [],
+                        "candidates": _sanitize_scholar_candidates(outcome.get("candidates") or []),
                         "evidence": outcome.get("evidence"),
                         "warnings": outcome.get("warnings") or [],
                         "reason": (outcome.get("warnings") or ["Review required before import."])[0],
@@ -1377,7 +1402,7 @@ def import_discovered_records(
                         "action": "CONFIRMATION_REQUIRED",
                         "safe_to_reuse": False,
                         "requires_review": True,
-                        "candidates": outcome.get("candidates") or [],
+                        "candidates": _sanitize_scholar_candidates(outcome.get("candidates") or []),
                         "evidence": outcome.get("evidence"),
                         "warnings": outcome.get("warnings") or [],
                         "reason": (outcome.get("warnings") or ["Review required before reuse."])[0],
