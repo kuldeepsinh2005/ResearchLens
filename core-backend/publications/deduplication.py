@@ -6,10 +6,11 @@ from difflib import SequenceMatcher
 from typing import Any
 
 from django.db import transaction
+from django.db.models import Q
 from rest_framework.exceptions import NotFound, ValidationError
 
 from .author_matching import normalize_person_name
-from .models import Publication, PublicationAuthor
+from .models import DuplicateDecision, Publication, PublicationAuthor, PublicationDuplicateDecision
 from .services import normalize_doi, normalize_title
 
 
@@ -264,199 +265,382 @@ def _next_available_position(preferred: int, used_positions: set[int]) -> int:
     return pos
 
 
-@transaction.atomic
+class _RetryMergeWithExpandedLocks(Exception):
+    """Internal control-flow exception to exit an atomic block cleanly before retrying."""
+
+
 def merge_publications(
     *,
     source_publication_id,
     target_publication_id,
     user,
+    notes: str = "",
 ) -> dict[str, Any]:
-    """Safely merge a confirmed duplicate source publication into target_publication."""
-    if str(source_publication_id) == str(target_publication_id):
+    """Safely merge a confirmed duplicate source publication into target_publication.
+
+    Enforces strict global lock ordering using fixed-point expand-and-retry:
+      1. Publication rows ordered by id.
+      2. PublicationDuplicateDecision rows ordered by id.
+      3. PublicationAuthor rows ordered by (author_position, created_at, id).
+    """
+    from .duplicate_decisions import (
+        MAX_CANONICAL_CHAIN_DEPTH,
+        MAX_LOCK_ATTEMPTS,
+        canonicalize_pair_uuids,
+        record_merge_decision_in_tx,
+        reevaluate_target_decisions_in_tx,
+        resolve_canonical_chain,
+        supersede_source_decisions_in_tx,
+    )
+
+    source_id_str = str(source_publication_id)
+    target_id_str = str(target_publication_id)
+    if source_id_str == target_id_str:
         raise ValidationError(
             {"target_publication_id": "Source and target publications must be different."}
         )
 
-    ordered_ids = sorted([str(source_publication_id), str(target_publication_id)])
-    locked_pubs = {
-        str(pub.id): pub
-        for pub in Publication.objects.select_for_update().filter(id__in=ordered_ids)
-    }
-    source_pub = locked_pubs.get(str(source_publication_id))
-    target_pub = locked_pubs.get(str(target_publication_id))
-    if source_pub is None:
-        raise NotFound("Source publication not found.")
-    if target_pub is None:
-        raise NotFound("Target publication not found.")
-
-    if (
-        source_pub.normalized_doi
-        and target_pub.normalized_doi
-        and source_pub.normalized_doi != target_pub.normalized_doi
-    ):
-        raise ValidationError(
-            {"doi": "Cannot merge publications with conflicting non-null normalized DOIs."}
+    lock_pub_ids: set[str] = {source_id_str, target_id_str}
+    # Optional unlocked pre-seed so the common case completes in 1 attempt.
+    for a_uuid, b_uuid in (
+        PublicationDuplicateDecision.objects.filter(
+            decision__in=(
+                DuplicateDecision.NEEDS_REVIEW,
+                DuplicateDecision.REOPENED,
+                DuplicateDecision.DEFERRED,
+            )
         )
-
-    # Reconcile missing target metadata without overwriting existing non-empty target fields
-    update_fields: list[str] = ["last_updated_by", "updated_at"]
-    if not target_pub.doi and source_pub.doi:
-        # Clear source DOI first so partial unique uq_publication_normalized_doi is preserved
-        copied_doi = source_pub.doi
-        source_pub.doi = None
-        source_pub.normalized_doi = None
-        source_pub.save(update_fields=["doi", "normalized_doi", "updated_at"])
-        target_pub.doi = copied_doi
-        update_fields.extend(["doi", "normalized_doi"])
-
-    for field_name in (
-        "abstract",
-        "publication_date",
-        "venue_name",
-        "venue_type",
-        "publisher",
-        "paper_url",
-        "source_url",
+        .filter(Q(publication_a_uuid=source_id_str) | Q(publication_b_uuid=source_id_str))
+        .values_list("publication_a_uuid", "publication_b_uuid")
     ):
-        target_val = getattr(target_pub, field_name)
-        source_val = getattr(source_pub, field_name)
-        if not target_val and source_val:
-            setattr(target_pub, field_name, source_val)
-            update_fields.append(field_name)
+        partner = str(b_uuid) if str(a_uuid) == source_id_str else str(a_uuid)
+        if partner != target_id_str:
+            lock_pub_ids.add(partner)
 
-    if not target_pub.keywords and source_pub.keywords:
-        target_pub.keywords = list(source_pub.keywords)
-        update_fields.append("keywords")
-
-    target_pub.last_updated_by = user
-    target_pub.save(update_fields=list(dict.fromkeys(update_fields)))
-
-    # Lock and reconcile all PublicationAuthor rows for both publications
-    locked_authors = list(
-        PublicationAuthor.objects.select_for_update()
-        .filter(publication_id__in=[source_pub.id, target_pub.id])
-        .order_by("author_position", "created_at", "id")
-    )
-    target_authors = [a for a in locked_authors if a.publication_id == target_pub.id]
-    source_authors = [a for a in locked_authors if a.publication_id == source_pub.id]
-
-    target_faculty_map = {a.faculty_id: a for a in target_authors if a.faculty_id is not None}
-    target_faculty_ids = set(target_faculty_map.keys())
-    target_norm_names = {
-        normalize_person_name(a.author_name)
-        for a in target_authors
-        if normalize_person_name(a.author_name)
-    }
-    used_positions = {a.author_position for a in target_authors}
-
-    preserved_faculty_count = 0
-    transferred_faculty_count = 0
-    transferred_external_count = 0
-    removed_duplicate_author_count = 0
-
-    for src_author in source_authors:
-        if src_author.faculty_id is not None:
-            if src_author.faculty_id in target_faculty_ids:
-                # Case A: Keep target association and its exact approval_status/is_removed.
-                # Also remove any unique duplicate unlinked external slot on target with the
-                # same normalized full name.
-                target_linked = target_faculty_map[src_author.faculty_id]
-                candidate_names = {
-                    n
-                    for n in (
-                        normalize_person_name(target_linked.author_name),
-                        normalize_person_name(src_author.author_name),
-                    )
-                    if n
+    for _attempt in range(MAX_LOCK_ATTEMPTS):
+        try:
+            with transaction.atomic():
+                # Level 1: Lock Publication rows ordered explicitly by id
+                locked_pubs = {
+                    str(pub.id): pub
+                    for pub in Publication.objects.select_for_update()
+                    .prefetch_related("authors__faculty")
+                    .filter(id__in=sorted(lock_pub_ids))
+                    .order_by("id")
                 }
-                dup_ext_slots = [
-                    a
-                    for a in target_authors
-                    if a.faculty_id is None
-                    and normalize_person_name(a.author_name) in candidate_names
-                ]
-                if len(dup_ext_slots) > 1:
-                    raise ValidationError(
-                        {
-                            "authors": (
-                                f"Multiple unlinked external author slots on target match "
-                                f"'{target_linked.author_name}'; resolve ambiguity before merging."
-                            )
-                        }
+                source_pub = locked_pubs.get(source_id_str)
+                target_pub = locked_pubs.get(target_id_str)
+                if source_pub is None:
+                    raise NotFound("Source publication not found.")
+                if target_pub is None:
+                    raise NotFound("Target publication not found.")
+
+                # Level 2: Lock all PublicationDuplicateDecision rows involving source/target ordered by id
+                locked_decisions = list(
+                    PublicationDuplicateDecision.objects.select_for_update()
+                    .filter(
+                        Q(publication_a_uuid__in=[source_id_str, target_id_str])
+                        | Q(publication_b_uuid__in=[source_id_str, target_id_str])
                     )
-                if len(dup_ext_slots) == 1:
-                    dup_slot = dup_ext_slots[0]
-                    target_authors.remove(dup_slot)
-                    dup_slot.delete()
-                    removed_duplicate_author_count += 1
-                src_author.delete()
-                preserved_faculty_count += 1
-                removed_duplicate_author_count += 1
-            else:
-                # Case B: Transfer source-only faculty association preserving exact state.
-                # If target already has a unique unlinked external slot with the same
-                # normalized full name, replace that slot instead of creating a duplicate.
-                src_norm_name = normalize_person_name(src_author.author_name)
-                matching_ext_slots = (
-                    [
-                        a
-                        for a in target_authors
-                        if a.faculty_id is None
-                        and normalize_person_name(a.author_name) == src_norm_name
-                    ]
-                    if src_norm_name
-                    else []
+                    .order_by("id")
                 )
-                if len(matching_ext_slots) > 1:
+
+                # Discover & revalidate partner publications from unresolved source rows
+                missing_ids: set[str] = set()
+                orphaned_partner_ids: set[str] = set()
+                resolved_partner_map: dict[str, str | None] = {}
+
+                for row in locked_decisions:
+                    a_str = str(row.publication_a_uuid)
+                    b_str = str(row.publication_b_uuid)
+                    if source_id_str not in (a_str, b_str):
+                        continue
+                    if row.decision not in (
+                        DuplicateDecision.NEEDS_REVIEW,
+                        DuplicateDecision.REOPENED,
+                        DuplicateDecision.DEFERRED,
+                    ):
+                        continue
+                    partner_id = b_str if a_str == source_id_str else a_str
+                    if partner_id == target_id_str:
+                        continue
+
+                    status, survivor_id = resolve_canonical_chain(partner_id)
+                    if status == "CYCLE":
+                        raise ValidationError(
+                            {
+                                "duplicate_decisions": (
+                                    f"Canonical publication chain cycle detected while resolving "
+                                    f"partner {partner_id}. Merge aborted; no changes were written."
+                                )
+                            }
+                        )
+                    if status == "DEPTH_LIMIT":
+                        raise ValidationError(
+                            {
+                                "duplicate_decisions": (
+                                    f"Canonical publication chain exceeded maximum depth "
+                                    f"({MAX_CANONICAL_CHAIN_DEPTH}) while resolving partner {partner_id}. "
+                                    "Merge aborted; no changes were written."
+                                )
+                            }
+                        )
+                    if status == "ORPHANED":
+                        orphaned_partner_ids.add(partner_id)
+                        continue
+
+                    if partner_id in locked_pubs:
+                        if status == "NO_MAPPING":
+                            resolved_partner_map[partner_id] = partner_id
+                        elif survivor_id == target_id_str:
+                            resolved_partner_map[partner_id] = None
+                        elif survivor_id in locked_pubs:
+                            resolved_partner_map[partner_id] = survivor_id
+                        else:
+                            missing_ids.add(survivor_id)
+                    else:
+                        if status == "SURVIVOR":
+                            if survivor_id == target_id_str:
+                                resolved_partner_map[partner_id] = None
+                            elif survivor_id in locked_pubs:
+                                resolved_partner_map[partner_id] = survivor_id
+                            else:
+                                missing_ids.add(survivor_id)
+                        else:  # NO_MAPPING
+                            if Publication.objects.filter(pk=partner_id).exists():
+                                missing_ids.add(partner_id)
+                            else:
+                                orphaned_partner_ids.add(partner_id)
+
+                if missing_ids:
+                    lock_pub_ids |= missing_ids
+                    raise _RetryMergeWithExpandedLocks()
+
+                if (
+                    source_pub.normalized_doi
+                    and target_pub.normalized_doi
+                    and source_pub.normalized_doi != target_pub.normalized_doi
+                ):
                     raise ValidationError(
-                        {
-                            "authors": (
-                                f"Multiple unlinked external author slots on target match "
-                                f"'{src_author.author_name}'; resolve ambiguity before merging."
-                            )
-                        }
+                        {"doi": "Cannot merge publications with conflicting non-null normalized DOIs."}
                     )
-                if len(matching_ext_slots) == 1:
-                    ext_slot = matching_ext_slots[0]
-                    new_pos = ext_slot.author_position
-                    target_authors.remove(ext_slot)
-                    ext_slot.delete()
-                    removed_duplicate_author_count += 1
-                else:
-                    new_pos = _next_available_position(src_author.author_position, used_positions)
-                    used_positions.add(new_pos)
-                target_faculty_ids.add(src_author.faculty_id)
-                if src_norm_name:
-                    target_norm_names.add(src_norm_name)
-                src_author.publication = target_pub
-                src_author.author_position = new_pos
-                src_author.save(update_fields=["publication", "author_position", "updated_at"])
-                transferred_faculty_count += 1
-        else:
-            # Case C: External author reconciliation
-            norm_name = normalize_person_name(src_author.author_name)
-            if norm_name and norm_name in target_norm_names:
-                src_author.delete()
-                removed_duplicate_author_count += 1
-            else:
-                new_pos = _next_available_position(src_author.author_position, used_positions)
-                used_positions.add(new_pos)
-                if norm_name:
-                    target_norm_names.add(norm_name)
-                src_author.publication = target_pub
-                src_author.author_position = new_pos
-                src_author.save(update_fields=["publication", "author_position", "updated_at"])
-                transferred_external_count += 1
 
-    # Delete source publication only after all PROTECT-ed authors are reconciled
-    source_id_str = str(source_pub.id)
-    source_pub.delete()
+                decisions_by_pair = {
+                    (str(d.publication_a_uuid), str(d.publication_b_uuid)): d
+                    for d in locked_decisions
+                }
+                low_uuid, high_uuid = canonicalize_pair_uuids(source_pub.id, target_pub.id)
+                ab_existing = decisions_by_pair.get((str(low_uuid), str(high_uuid)))
 
-    return {
-        "merged_source_publication_id": source_id_str,
-        "target_publication_id": str(target_pub.id),
-        "preserved_target_faculty_count": preserved_faculty_count,
-        "transferred_faculty_count": transferred_faculty_count,
-        "transferred_external_count": transferred_external_count,
-        "removed_duplicate_author_count": removed_duplicate_author_count,
-    }
+                # Validate & record A–B decision BEFORE mutating metadata or deleting source_pub
+                ab_decision = record_merge_decision_in_tx(
+                    source_pub=source_pub,
+                    target_pub=target_pub,
+                    existing_decision=ab_existing,
+                    actor_user=user,
+                    notes=notes,
+                )
+                decisions_by_pair[(str(low_uuid), str(high_uuid))] = ab_decision
+
+                # Supersede unresolved A–C rows before deleting source_pub
+                superseded_ids, reeval_targets = supersede_source_decisions_in_tx(
+                    source_id_str=source_id_str,
+                    target_id_str=target_id_str,
+                    locked_decisions=locked_decisions,
+                    resolved_partner_map=resolved_partner_map,
+                    orphaned_partner_ids=orphaned_partner_ids,
+                    actor_user=user,
+                )
+
+                # Reconcile missing target metadata without overwriting existing non-empty target fields
+                update_fields: list[str] = ["last_updated_by", "updated_at"]
+                if not target_pub.doi and source_pub.doi:
+                    # Clear source DOI first so partial unique uq_publication_normalized_doi is preserved
+                    copied_doi = source_pub.doi
+                    source_pub.doi = None
+                    source_pub.normalized_doi = None
+                    source_pub.save(update_fields=["doi", "normalized_doi", "updated_at"])
+                    target_pub.doi = copied_doi
+                    update_fields.extend(["doi", "normalized_doi"])
+
+                for field_name in (
+                    "abstract",
+                    "publication_date",
+                    "venue_name",
+                    "venue_type",
+                    "publisher",
+                    "paper_url",
+                    "source_url",
+                ):
+                    target_val = getattr(target_pub, field_name)
+                    source_val = getattr(source_pub, field_name)
+                    if not target_val and source_val:
+                        setattr(target_pub, field_name, source_val)
+                        update_fields.append(field_name)
+
+                if not target_pub.keywords and source_pub.keywords:
+                    target_pub.keywords = list(source_pub.keywords)
+                    update_fields.append("keywords")
+
+                target_pub.last_updated_by = user
+                target_pub.save(update_fields=list(dict.fromkeys(update_fields)))
+
+                # Level 3: Lock and reconcile all PublicationAuthor rows ordered deterministically
+                locked_authors = list(
+                    PublicationAuthor.objects.select_for_update()
+                    .filter(publication_id__in=[source_pub.id, target_pub.id])
+                    .order_by("author_position", "created_at", "id")
+                )
+                target_authors = [a for a in locked_authors if a.publication_id == target_pub.id]
+                source_authors = [a for a in locked_authors if a.publication_id == source_pub.id]
+
+                target_faculty_map = {a.faculty_id: a for a in target_authors if a.faculty_id is not None}
+                target_faculty_ids = set(target_faculty_map.keys())
+                target_norm_names = {
+                    normalize_person_name(a.author_name)
+                    for a in target_authors
+                    if normalize_person_name(a.author_name)
+                }
+                used_positions = {a.author_position for a in target_authors}
+
+                preserved_faculty_count = 0
+                transferred_faculty_count = 0
+                transferred_external_count = 0
+                removed_duplicate_author_count = 0
+
+                for src_author in source_authors:
+                    if src_author.faculty_id is not None:
+                        if src_author.faculty_id in target_faculty_ids:
+                            # Case A: Keep target association and its exact approval_status/is_removed.
+                            # Also remove any unique duplicate unlinked external slot on target with the
+                            # same normalized full name.
+                            target_linked = target_faculty_map[src_author.faculty_id]
+                            candidate_names = {
+                                n
+                                for n in (
+                                    normalize_person_name(target_linked.author_name),
+                                    normalize_person_name(src_author.author_name),
+                                )
+                                if n
+                            }
+                            dup_ext_slots = [
+                                a
+                                for a in target_authors
+                                if a.faculty_id is None
+                                and normalize_person_name(a.author_name) in candidate_names
+                            ]
+                            if len(dup_ext_slots) > 1:
+                                raise ValidationError(
+                                    {
+                                        "authors": (
+                                            f"Multiple unlinked external author slots on target match "
+                                            f"'{target_linked.author_name}'; resolve ambiguity before merging."
+                                        )
+                                    }
+                                )
+                            if len(dup_ext_slots) == 1:
+                                dup_slot = dup_ext_slots[0]
+                                target_authors.remove(dup_slot)
+                                dup_slot.delete()
+                                removed_duplicate_author_count += 1
+                            src_author.delete()
+                            preserved_faculty_count += 1
+                            removed_duplicate_author_count += 1
+                        else:
+                            # Case B: Transfer source-only faculty association preserving exact state.
+                            # If target already has a unique unlinked external slot with the same
+                            # normalized full name, replace that slot instead of creating a duplicate.
+                            src_norm_name = normalize_person_name(src_author.author_name)
+                            matching_ext_slots = (
+                                [
+                                    a
+                                    for a in target_authors
+                                    if a.faculty_id is None
+                                    and normalize_person_name(a.author_name) == src_norm_name
+                                ]
+                                if src_norm_name
+                                else []
+                            )
+                            if len(matching_ext_slots) > 1:
+                                raise ValidationError(
+                                    {
+                                        "authors": (
+                                            f"Multiple unlinked external author slots on target match "
+                                            f"'{src_author.author_name}'; resolve ambiguity before merging."
+                                        )
+                                    }
+                                )
+                            if len(matching_ext_slots) == 1:
+                                ext_slot = matching_ext_slots[0]
+                                new_pos = ext_slot.author_position
+                                target_authors.remove(ext_slot)
+                                ext_slot.delete()
+                                removed_duplicate_author_count += 1
+                            else:
+                                new_pos = _next_available_position(
+                                    src_author.author_position, used_positions
+                                )
+                                used_positions.add(new_pos)
+                            target_faculty_ids.add(src_author.faculty_id)
+                            if src_norm_name:
+                                target_norm_names.add(src_norm_name)
+                            src_author.publication = target_pub
+                            src_author.author_position = new_pos
+                            src_author.save(
+                                update_fields=["publication", "author_position", "updated_at"]
+                            )
+                            transferred_faculty_count += 1
+                    else:
+                        # Case C: External author reconciliation
+                        norm_name = normalize_person_name(src_author.author_name)
+                        if norm_name and norm_name in target_norm_names:
+                            src_author.delete()
+                            removed_duplicate_author_count += 1
+                        else:
+                            new_pos = _next_available_position(
+                                src_author.author_position, used_positions
+                            )
+                            used_positions.add(new_pos)
+                            if norm_name:
+                                target_norm_names.add(norm_name)
+                            src_author.publication = target_pub
+                            src_author.author_position = new_pos
+                            src_author.save(
+                                update_fields=["publication", "author_position", "updated_at"]
+                            )
+                            transferred_external_count += 1
+
+                # Re-evaluate (target_pub, C) after target metadata & authors are reconciled
+                reevaluated_ids = reevaluate_target_decisions_in_tx(
+                    target_pub=target_pub,
+                    reeval_targets=reeval_targets,
+                    locked_pubs=locked_pubs,
+                    decisions_by_pair=decisions_by_pair,
+                    actor_user=user,
+                )
+
+                # Delete source publication only after all PROTECT-ed authors are reconciled
+                source_pub.delete()
+
+                return {
+                    "merged_source_publication_id": source_id_str,
+                    "target_publication_id": str(target_pub.id),
+                    "preserved_target_faculty_count": preserved_faculty_count,
+                    "transferred_faculty_count": transferred_faculty_count,
+                    "transferred_external_count": transferred_external_count,
+                    "removed_duplicate_author_count": removed_duplicate_author_count,
+                    "decision_id": str(ab_decision.id),
+                    "superseded_decision_ids": superseded_ids,
+                    "reevaluated_decision_ids": reevaluated_ids,
+                }
+        except _RetryMergeWithExpandedLocks:
+            continue
+
+    raise ValidationError(
+        {
+            "duplicate_decisions": (
+                "Could not acquire consistent merge locks after multiple concurrent changes. "
+                "Please retry the merge."
+            )
+        }
+    )
