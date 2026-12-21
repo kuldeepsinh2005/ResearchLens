@@ -2542,15 +2542,17 @@ class Module7PublicationSearchAndFilterTests(TestCase):
     def test_manual_submit_source_url_null_empty_valid_and_invalid(self):
         self.client.force_authenticate(user=self.user_ce)
 
-        for idx, (src_val, expected_stored) in enumerate(
-            [
-                (None, ""),
-                ("", ""),
-                ("https://scholar.google.com/citations?view_op=view_citation", "https://scholar.google.com/citations?view_op=view_citation"),
-            ]
-        ):
+        for title, src_val, expected_stored in [
+            ("Null Source URL Quantum Networking", None, ""),
+            ("Empty Source URL Distributed Storage", "", ""),
+            (
+                "Scholar Source URL Graph Learning",
+                "https://scholar.google.com/citations?view_op=view_citation",
+                "https://scholar.google.com/citations?view_op=view_citation",
+            ),
+        ]:
             payload = {
-                "title": f"Source URL Variant {idx}",
+                "title": title,
                 "publication_year": 2025,
                 "source_url": src_val,
                 "authors": [

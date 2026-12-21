@@ -269,6 +269,12 @@ export const publicationsApi = {
       body: payload,
       auth: true,
     }),
+  previewDuplicates: (payload) =>
+    apiRequest("/publications/duplicates/preview/", {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }),
   manualSubmit: (payload) =>
     apiRequest("/publications/manual-submit/", {
       method: "POST",

@@ -41,6 +41,7 @@ from .serializers import (
     FacultyDismissedPublicationSerializer,
     FacultyWorksDiscoveryImportSerializer,
     FacultyWorksDiscoverySerializer,
+    ManualDuplicatePreviewSerializer,
     ManualSubmitCreateSerializer,
     ManualSubmitReuseSerializer,
     PublicationMergeSerializer,
@@ -49,6 +50,7 @@ from .serializers import (
     ReaddDismissedPublicationSerializer,
 )
 from .services import (
+    DuplicateSubmissionError,
     _get_constraint_name,
     _lock_publication_for_admin,
     admin_add_publication_author,
@@ -70,6 +72,7 @@ from .services import (
     get_faculty_associations_queryset,
     get_faculty_dismissed_queryset,
     get_public_publications_queryset,
+    preview_manual_submit_duplicates,
     readd_dismissed_publication,
     reject_faculty_association,
     remove_faculty_association,
@@ -459,7 +462,23 @@ class EnrichmentSearchView(APIView):
             doi=serializer.validated_data.get("doi"),
             query=serializer.validated_data.get("query"),
         )
+        for cand in result.get("candidates") or []:
+            cand["duplicate_check"] = preview_manual_submit_duplicates(cand)
         return Response(result, status=status.HTTP_200_OK)
+
+
+class ManualDuplicatePreviewView(APIView):
+    """Read-only centralized duplicate preview for Manual Submit & Enrich."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request):
+        serializer = ManualDuplicatePreviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return Response(
+            preview_manual_submit_duplicates(serializer.validated_data),
+            status=status.HTTP_200_OK,
+        )
 
 
 class ManualPublicationSubmitView(APIView):
@@ -498,11 +517,14 @@ class ManualPublicationSubmitView(APIView):
             context={"faculty_profile": faculty_profile},
         )
         serializer.is_valid(raise_exception=True)
-        publication = create_manual_publication(
-            faculty_profile=faculty_profile,
-            user=request.user,
-            validated_data=serializer.validated_data,
-        )
+        try:
+            publication = create_manual_publication(
+                faculty_profile=faculty_profile,
+                user=request.user,
+                validated_data=serializer.validated_data,
+            )
+        except DuplicateSubmissionError as exc:
+            return Response(exc.payload, status=status.HTTP_400_BAD_REQUEST)
         association = get_faculty_associations_queryset(faculty_profile).get(
             publication=publication
         )

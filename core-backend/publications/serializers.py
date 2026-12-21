@@ -469,6 +469,48 @@ class EnrichmentSearchSerializer(serializers.Serializer):
         return {"doi": normalized_doi_val, "query": cleaned_query}
 
 
+class ManualDuplicatePreviewSerializer(serializers.Serializer):
+    """Validate candidate metadata for read-only Manual Submit duplicate preview."""
+
+    title = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        max_length=512,
+        default="",
+    )
+    doi = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        max_length=255,
+        default=None,
+    )
+    publication_year = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+        default=None,
+    )
+    venue_name = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        max_length=350,
+        default=None,
+    )
+    authors = serializers.ListField(required=False, default=list)
+
+    def validate(self, attrs):
+        title = (attrs.get("title") or "").strip()
+        doi = (attrs.get("doi") or "").strip()
+        if not title and not doi:
+            raise serializers.ValidationError("Provide at least 'title' or 'doi' to check for duplicates.")
+        attrs["title"] = title
+        attrs["doi"] = doi or None
+        return attrs
+
+
 class ManualAuthorInputSerializer(serializers.Serializer):
     """Validate a single ordered author entry for manual publication submission."""
 

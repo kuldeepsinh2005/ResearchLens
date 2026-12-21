@@ -705,43 +705,112 @@ def reuse_existing_publication_for_faculty(
         raise
 
 
+def _serialize_safe_duplicate_candidate(pub_cand: dict) -> dict:
+    """Strip internal faculty_profile_id values so duplicate preview responses stay public-safe."""
+    safe_authors = [
+        {
+            "author_name": a.get("author_name") or "",
+            "author_position": a.get("author_position"),
+        }
+        for a in (pub_cand.get("authors") or [])
+        if isinstance(a, dict)
+    ]
+    return {
+        "id": pub_cand.get("id"),
+        "title": pub_cand.get("title"),
+        "publication_year": pub_cand.get("publication_year"),
+        "doi": pub_cand.get("doi"),
+        "venue_name": pub_cand.get("venue_name"),
+        "venue_type": pub_cand.get("venue_type"),
+        "source_url": pub_cand.get("source_url"),
+        "metadata_source": pub_cand.get("metadata_source"),
+        "authors": safe_authors,
+        "evidence": pub_cand.get("evidence"),
+    }
+
+
+def preview_manual_submit_duplicates(candidate: dict) -> dict:
+    """Run centralized read-only duplicate detection for Manual Submit & Enrich."""
+    from .duplicate_engine import classify_candidate
+
+    result = classify_candidate(candidate)
+    return {
+        "classification": result["classification"],
+        "safe_to_reuse": result["safe_to_reuse"],
+        "requires_review": result["requires_review"],
+        "reason": result["reason"],
+        "evidence": result.get("evidence"),
+        "candidates": [
+            _serialize_safe_duplicate_candidate(c)
+            for c in (result.get("candidates") or [])
+        ],
+    }
+
+
+class DuplicateSubmissionError(Exception):
+    """Structured duplicate-check rejection carrying native JSON-serializable payload."""
+
+    def __init__(self, payload: dict):
+        self.payload = payload
+        super().__init__(payload.get("doi") or payload.get("title") or "Potential duplicate publication detected.")
+
+
 def create_manual_publication(*, faculty_profile, user, validated_data: dict):
-    """Workflow B: Create a new canonical publication via Phase 7 unified ingestion."""
+    """Workflow B: Create a new canonical publication via centralized duplicate check + Phase 7 ingestion."""
     from faculty.models import FacultyProfile
 
+    from .duplicate_engine import classify_candidate
     from .ingestion import ingest_publication_candidate
     from .models import Publication
 
     data = dict(validated_data)
     authors_data = data.pop("authors")
 
-    doi_val = normalize_doi(data.get("doi"))
-    title_val = normalize_title(data.get("title"))
-    pub_year = data["publication_year"]
+    candidate = {
+        **data,
+        "authors": authors_data,
+    }
 
-    if doi_val:
-        existing = Publication.objects.filter(normalized_doi=doi_val).first()
-        if existing is not None:
-            raise ValidationError(
-                {
-                    "doi": "A canonical publication with this DOI already exists.",
-                    "existing_publication_id": str(existing.id),
-                }
+    # Always revalidate duplicates against the live repository at submission time.
+    dup = classify_candidate(candidate)
+    dup_class = dup["classification"]
+    if dup_class != "NEW":
+        safe_candidates = [
+            _serialize_safe_duplicate_candidate(c)
+            for c in (dup.get("candidates") or [])
+        ]
+        detail = {
+            "classification": dup_class,
+            "safe_to_reuse": dup["safe_to_reuse"],
+            "requires_review": dup["requires_review"],
+            "evidence": dup.get("evidence"),
+            "candidates": safe_candidates,
+        }
+        if safe_candidates:
+            detail["existing_publication_id"] = safe_candidates[0]["id"]
+
+        if dup_class == "EXACT_DOI_MATCH":
+            if dup["requires_review"]:
+                detail["doi"] = (
+                    "A canonical publication with this DOI already exists, but metadata "
+                    "discrepancies were detected. Review carefully before linking."
+                )
+            else:
+                detail["doi"] = (
+                    "A canonical publication with this DOI already exists. "
+                    "Link to the existing publication instead of creating a duplicate."
+                )
+        elif dup_class == "STRONG_BIBLIOGRAPHIC_MATCH":
+            detail["title"] = (
+                "A matching canonical publication already exists in the repository. "
+                "Link to the existing publication instead of creating a duplicate."
             )
-    else:
-        existing = Publication.objects.filter(
-            normalized_title=title_val,
-            publication_year=pub_year,
-        ).first()
-        if existing is not None:
-            raise ValidationError(
-                {
-                    "title": (
-                        "A canonical publication with this normalized title and year already exists."
-                    ),
-                    "existing_publication_id": str(existing.id),
-                }
+        else:
+            detail["title"] = (
+                "A potential duplicate publication already exists in the repository; "
+                "human review is required before creating or reusing a record."
             )
+        raise DuplicateSubmissionError(detail)
 
     referenced_faculty_ids = {
         entry["faculty_profile_id"]
@@ -755,10 +824,6 @@ def create_manual_publication(*, faculty_profile, user, validated_data: dict):
                 {"authors": "One or more referenced faculty_profile_id values do not exist."}
             )
 
-    candidate = {
-        **data,
-        "authors": authors_data,
-    }
     result = ingest_publication_candidate(
         candidate=candidate,
         actor_faculty=faculty_profile,

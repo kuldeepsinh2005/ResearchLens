@@ -1,0 +1,291 @@
+"""Phase 4A.3.1 tests: Centralized duplicate engine integration in Manual Submit & Enrich."""
+
+from unittest.mock import patch
+
+from django.test import TestCase
+from rest_framework.test import APIClient
+
+from accounts.models import User, UserRole
+from departments.models import Department
+from faculty.models import FacultyProfile
+from publications.models import ApprovalStatus, MetadataSource, Publication, PublicationAuthor
+
+
+class ManualSubmitDuplicateIntegrationTests(TestCase):
+    """Focused tests for duplicate preview, enrichment check, submission revalidation, and safety."""
+
+    def setUp(self):
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering")
+        self.user = User.objects.create_user(
+            email="msd.fac@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.FACULTY,
+        )
+        self.faculty = FacultyProfile.objects.create(
+            user=self.user,
+            department=self.dept,
+            full_name="Alice Patel",
+            designation="Professor",
+        )
+        self.other_user = User.objects.create_user(
+            email="msd.other@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.FACULTY,
+        )
+        self.other_faculty = FacultyProfile.objects.create(
+            user=self.other_user,
+            department=self.dept,
+            full_name="Bob Mehta",
+            designation="Assistant Professor",
+        )
+        self.admin_user = User.objects.create_user(
+            email="msd.admin@ddu.ac.in",
+            password="Password123!",
+            role=UserRole.DEPT_ADMIN,
+            department=self.dept,
+        )
+        self.client = APIClient()
+
+        self.pub_doi = Publication.objects.create(
+            title="Behavioral Biometrics: A Comparison of Keystroke Dynamics and Mouse Trajectories for Bot Detection",
+            publication_year=2025,
+            doi="10.1000/msd-bot-2025",
+            venue_name="COMS2",
+            metadata_source=MetadataSource.CROSSREF,
+        )
+        PublicationAuthor.objects.create(
+            publication=self.pub_doi,
+            faculty=self.other_faculty,
+            author_name="Bob Mehta",
+            author_position=1,
+            approval_status=ApprovalStatus.APPROVED,
+        )
+        PublicationAuthor.objects.create(
+            publication=self.pub_doi,
+            faculty=None,
+            author_name="Alice Patel",
+            author_position=2,
+        )
+
+    def _base_payload(self, **overrides):
+        data = {
+            "title": "Brand New Unique Research Paper",
+            "publication_year": 2024,
+            "venue_name": "IEEE Venue",
+            "metadata_source": MetadataSource.MANUAL,
+            "authors": [
+                {
+                    "author_name": "Alice Patel",
+                    "author_position": 1,
+                    "faculty_profile_id": str(self.faculty.id),
+                }
+            ],
+        }
+        data.update(overrides)
+        return data
+
+    def test_permissions_and_input_validation(self):
+        self.assertEqual(
+            self.client.post("/api/v1/publications/duplicates/preview/", {"title": "Test"}, format="json").status_code,
+            401,
+        )
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(
+            self.client.post("/api/v1/publications/duplicates/preview/", {"title": "Test"}, format="json").status_code,
+            403,
+        )
+        self.client.force_authenticate(user=self.user)
+        # Missing both title and doi -> 400
+        self.assertEqual(
+            self.client.post("/api/v1/publications/duplicates/preview/", {}, format="json").status_code,
+            400,
+        )
+
+    def test_preview_and_submit_exact_doi_clean_and_discrepancy_and_response_safety(self):
+        self.client.force_authenticate(user=self.user)
+
+        # Clean exact DOI match -> safe_to_reuse=True, requires_review=False, no faculty_profile_id leaked
+        prev_clean = self.client.post(
+            "/api/v1/publications/duplicates/preview/",
+            {
+                "title": self.pub_doi.title,
+                "doi": "https://doi.org/10.1000/MSD-BOT-2025",
+                "publication_year": 2025,
+                "venue_name": "COMS2",
+                "authors": [{"author_name": "Bob Mehta"}, {"author_name": "Alice Patel"}],
+            },
+            format="json",
+        )
+        self.assertEqual(prev_clean.status_code, 200)
+        self.assertEqual(prev_clean.data["classification"], "EXACT_DOI_MATCH")
+        self.assertTrue(prev_clean.data["safe_to_reuse"])
+        self.assertFalse(prev_clean.data["requires_review"])
+        for author in prev_clean.data["candidates"][0]["authors"]:
+            self.assertNotIn("faculty_profile_id", author)
+
+        # Submission revalidation blocks duplicate creation on clean exact DOI
+        pub_before = Publication.objects.count()
+        sub_clean = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            self._base_payload(
+                title=self.pub_doi.title,
+                doi="10.1000/msd-bot-2025",
+                publication_year=2025,
+                venue_name="COMS2",
+            ),
+            format="json",
+        )
+        self.assertEqual(sub_clean.status_code, 400)
+        self.assertEqual(sub_clean.data["classification"], "EXACT_DOI_MATCH")
+        self.assertTrue(sub_clean.data["safe_to_reuse"])
+        self.assertEqual(sub_clean.data["existing_publication_id"], str(self.pub_doi.id))
+        self.assertEqual(Publication.objects.count(), pub_before)
+
+        # Exact DOI with metadata discrepancy -> safe_to_reuse=False, requires_review=True
+        sub_disc = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            self._base_payload(
+                title="Completely Unrelated Title For Same DOI",
+                doi="10.1000/msd-bot-2025",
+                publication_year=2020,
+                venue_name="Different Venue",
+            ),
+            format="json",
+        )
+        self.assertEqual(sub_disc.status_code, 400)
+        self.assertEqual(sub_disc.data["classification"], "EXACT_DOI_MATCH")
+        self.assertFalse(sub_disc.data["safe_to_reuse"])
+        self.assertTrue(sub_disc.data["requires_review"])
+        self.assertIn("TITLE_MISMATCH", sub_disc.data["evidence"]["metadata_discrepancies"])
+        self.assertEqual(Publication.objects.count(), pub_before)
+
+    def test_strong_match_fuzzy_match_missing_year_and_multiple_candidates(self):
+        self.client.force_authenticate(user=self.user)
+
+        # Strong bibliographic match (no DOI) -> blocked on submit, safe_to_reuse=True
+        sub_strong = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            self._base_payload(
+                title=self.pub_doi.title,
+                doi=None,
+                publication_year=2025,
+                venue_name="COMS2",
+                authors=[
+                    {"author_name": "Bob Mehta", "author_position": 1},
+                    {"author_name": "Alice Patel", "author_position": 2, "faculty_profile_id": str(self.faculty.id)},
+                ],
+            ),
+            format="json",
+        )
+        self.assertEqual(sub_strong.status_code, 400)
+        self.assertEqual(sub_strong.data["classification"], "STRONG_BIBLIOGRAPHIC_MATCH")
+        self.assertTrue(sub_strong.data["safe_to_reuse"])
+
+        # Reordered title (Example B) -> FUZZY_DUPLICATE_CANDIDATE (blocked for human review)
+        sub_fuzzy = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            self._base_payload(
+                title="Keystroke Dynamics vs Mouse Trajectories for Bot Detection: A Behavioral Biometrics Comparison",
+                doi=None,
+                publication_year=2025,
+            ),
+            format="json",
+        )
+        self.assertEqual(sub_fuzzy.status_code, 400)
+        self.assertEqual(sub_fuzzy.data["classification"], "FUZZY_DUPLICATE_CANDIDATE")
+        self.assertFalse(sub_fuzzy.data["safe_to_reuse"])
+        self.assertTrue(sub_fuzzy.data["requires_review"])
+
+        # Missing publication year in preview still finds match via DOI / tokens
+        prev_no_year = self.client.post(
+            "/api/v1/publications/duplicates/preview/",
+            {
+                "title": "Keystroke Dynamics vs Mouse Trajectories for Bot Detection: A Behavioral Biometrics Comparison",
+                "publication_year": None,
+                "authors": [{"author_name": "Alice Patel"}],
+            },
+            format="json",
+        )
+        self.assertEqual(prev_no_year.status_code, 200)
+        self.assertEqual(prev_no_year.data["classification"], "FUZZY_DUPLICATE_CANDIDATE")
+
+        # Multiple matching candidates returned safely
+        Publication.objects.create(
+            title=self.pub_doi.title,
+            publication_year=2024,
+            venue_name="Other Venue",
+            metadata_source=MetadataSource.OPENALEX,
+        )
+        prev_multi = self.client.post(
+            "/api/v1/publications/duplicates/preview/",
+            {"title": self.pub_doi.title, "publication_year": 2024},
+            format="json",
+        )
+        self.assertEqual(prev_multi.status_code, 200)
+        self.assertEqual(prev_multi.data["classification"], "FUZZY_DUPLICATE_CANDIDATE")
+        self.assertGreaterEqual(len(prev_multi.data["candidates"]), 2)
+
+    @patch("publications.views.search_enrichment_candidates")
+    def test_enrichment_search_attaches_safe_duplicate_check(self, mock_search):
+        mock_search.return_value = {
+            "candidates": [
+                {
+                    "title": self.pub_doi.title,
+                    "doi": "10.1000/msd-bot-2025",
+                    "publication_year": 2025,
+                    "venue_name": "COMS2",
+                    "metadata_source": MetadataSource.CROSSREF,
+                    "authors": [{"author_name": "Bob Mehta"}, {"author_name": "Alice Patel"}],
+                }
+            ],
+            "warnings": [],
+        }
+        self.client.force_authenticate(user=self.user)
+        res = self.client.post(
+            "/api/v1/publications/enrichment/search/",
+            {"doi": "10.1000/msd-bot-2025"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        dc = res.data["candidates"][0]["duplicate_check"]
+        self.assertEqual(dc["classification"], "EXACT_DOI_MATCH")
+        self.assertTrue(dc["safe_to_reuse"])
+        for author in dc["candidates"][0]["authors"]:
+            self.assertNotIn("faculty_profile_id", author)
+
+    def test_new_publication_creates_and_reuse_preserves_existing_associations(self):
+        self.client.force_authenticate(user=self.user)
+        pub_before = Publication.objects.count()
+        res_new = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            self._base_payload(title="Completely Distinct Quantum Routing Study", publication_year=2023),
+            format="json",
+        )
+        self.assertEqual(res_new.status_code, 201)
+        self.assertEqual(Publication.objects.count(), pub_before + 1)
+
+        # Link Alice to existing pub_doi at position 2 (PENDING), then repeat -> preserves existing association
+        res_link = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub_doi.id), "author_position": 2},
+            format="json",
+        )
+        self.assertEqual(res_link.status_code, 200)
+        assoc = PublicationAuthor.objects.get(publication=self.pub_doi, faculty=self.faculty)
+        assoc.approval_status = ApprovalStatus.APPROVED
+        assoc.is_removed = True
+        assoc.save(update_fields=["approval_status", "is_removed"])
+
+        res_repeat = self.client.post(
+            "/api/v1/publications/manual-submit/",
+            {"existing_publication_id": str(self.pub_doi.id)},
+            format="json",
+        )
+        self.assertEqual(res_repeat.status_code, 200)
+        self.assertEqual(
+            PublicationAuthor.objects.filter(publication=self.pub_doi, faculty=self.faculty).count(),
+            1,
+        )
+        assoc.refresh_from_db()
+        self.assertEqual(assoc.approval_status, ApprovalStatus.APPROVED)
+        self.assertTrue(assoc.is_removed)

@@ -23,6 +23,8 @@ export default function ManualSubmitTab({ onSubmitted }) {
   const [searching, setSearching] = useState(false);
   const [candidates, setCandidates] = useState([]);
   const [warnings, setWarnings] = useState([]);
+  const [dupPreview, setDupPreview] = useState(null);
+  const [checkingDuplicates, setCheckingDuplicates] = useState(false);
 
   // Workflow B (create) state
   const [form, setForm] = useState({
@@ -150,6 +152,45 @@ export default function ManualSubmitTab({ onSubmitted }) {
     }
   };
 
+  const handleCheckDuplicates = async () => {
+    const trimmedTitle = form.title.trim();
+    const trimmedDoi = form.doi.trim();
+    if (!trimmedTitle && !trimmedDoi) {
+      setError("Enter a title or DOI before checking for duplicates.");
+      return;
+    }
+    setError("");
+    setSuccess("");
+    setCheckingDuplicates(true);
+    try {
+      const res = await publicationsApi.previewDuplicates({
+        title: trimmedTitle,
+        doi: trimmedDoi || null,
+        publication_year: form.publication_year ? Number(form.publication_year) : null,
+        venue_name: form.venue_name.trim() || null,
+        authors: authors
+          .map((a) => ({ author_name: a.author_name.trim() }))
+          .filter((a) => a.author_name),
+      });
+      setDupPreview(res);
+    } catch (err) {
+      setError(err.message || "Duplicate check failed.");
+    } finally {
+      setCheckingDuplicates(false);
+    }
+  };
+
+  const switchToExistingCandidate = (pub) => {
+    setMode("reuse");
+    setSelectedExistingPub(pub);
+    setReuseForm((r) => ({
+      ...r,
+      existing_publication_id: pub.id,
+    }));
+    setError("");
+    setSuccess(`Selected existing publication "${pub.title}". Confirm your author position to link.`);
+  };
+
   const applyCandidate = (candidate) => {
     setMode("create");
     setForm({
@@ -262,6 +303,16 @@ export default function ManualSubmitTab({ onSubmitted }) {
           existing_publication_id: dupId,
         }));
       }
+      if (err.data?.classification) {
+        setDupPreview({
+          classification: err.data.classification,
+          safe_to_reuse: Boolean(err.data.safe_to_reuse),
+          requires_review: Boolean(err.data.requires_review),
+          reason: err.data.doi || err.data.title || err.message || "Duplicate detected.",
+          evidence: err.data.evidence || null,
+          candidates: Array.isArray(err.data.candidates) ? err.data.candidates : [],
+        });
+      }
       setError(err.message || "Manual submission failed.");
     } finally {
       setSubmitting(false);
@@ -358,28 +409,58 @@ export default function ManualSubmitTab({ onSubmitted }) {
             <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
               Candidates ({candidates.length})
             </div>
-            {candidates.map((cand, idx) => (
-              <div
-                key={idx}
-                className="rounded-lg border border-slate-200 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm"
-              >
-                <div className="space-y-0.5">
-                  <div className="font-medium text-slate-900">{cand.title}</div>
-                  <div className="text-xs text-slate-500">
-                    {cand.metadata_source} • {cand.publication_year || "Year N/A"}
-                    {cand.venue_name ? ` • ${cand.venue_name}` : ""}
-                    {cand.doi ? ` • DOI: ${cand.doi}` : ""}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => applyCandidate(cand)}
-                  className="px-3 py-1.5 rounded-md bg-indigo-50 text-indigo-700 text-xs font-semibold hover:bg-indigo-100 shrink-0"
+            {candidates.map((cand, idx) => {
+              const dc = cand.duplicate_check;
+              const matchedPub = dc?.candidates?.[0];
+              return (
+                <div
+                  key={idx}
+                  className="rounded-lg border border-slate-200 p-3 flex flex-col gap-2 text-sm"
                 >
-                  Use Metadata
-                </button>
-              </div>
-            ))}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <div className="font-medium text-slate-900">{cand.title}</div>
+                      <div className="text-xs text-slate-500">
+                        {cand.metadata_source} • {cand.publication_year || "Year N/A"}
+                        {cand.venue_name ? ` • ${cand.venue_name}` : ""}
+                        {cand.doi ? ` • DOI: ${cand.doi}` : ""}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {matchedPub && (
+                        <button
+                          type="button"
+                          onClick={() => switchToExistingCandidate(matchedPub)}
+                          className="px-3 py-1.5 rounded-md bg-emerald-50 text-emerald-700 text-xs font-semibold hover:bg-emerald-100"
+                        >
+                          Link Existing
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => applyCandidate(cand)}
+                        className="px-3 py-1.5 rounded-md bg-indigo-50 text-indigo-700 text-xs font-semibold hover:bg-indigo-100"
+                      >
+                        Use Metadata
+                      </button>
+                    </div>
+                  </div>
+                  {dc && dc.classification !== "NEW" && (
+                    <div
+                      className={`text-xs rounded px-2.5 py-1.5 border ${
+                        dc.requires_review
+                          ? "bg-amber-50 border-amber-200 text-amber-900"
+                          : "bg-emerald-50 border-emerald-200 text-emerald-800"
+                      }`}
+                    >
+                      <strong>{dc.classification}</strong>
+                      {dc.requires_review ? " (Review required)" : " (Existing match)"}:{" "}
+                      {dc.reason}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </section>
@@ -865,13 +946,70 @@ export default function ManualSubmitTab({ onSubmitted }) {
               ))}
             </div>
 
-            <button
-              type="submit"
-              disabled={submitting}
-              className="rounded-lg bg-indigo-600 text-white px-5 py-2 font-medium hover:bg-indigo-700 disabled:opacity-50"
-            >
-              {submitting ? "Submitting..." : "Submit Publication"}
-            </button>
+            {dupPreview && (
+              <div
+                className={`rounded-lg border p-3 space-y-2 text-xs ${
+                  dupPreview.classification === "NEW"
+                    ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+                    : dupPreview.requires_review
+                    ? "bg-amber-50 border-amber-200 text-amber-900"
+                    : "bg-indigo-50 border-indigo-200 text-indigo-900"
+                }`}
+              >
+                <div className="font-semibold">
+                  Duplicate Check: {dupPreview.classification}
+                  {dupPreview.classification === "NEW"
+                    ? " — No matching publication found in ResearchLens."
+                    : dupPreview.requires_review
+                    ? " — Review required before submitting."
+                    : " — Existing publication found."}
+                </div>
+                {dupPreview.reason && <div>{dupPreview.reason}</div>}
+                {(dupPreview.candidates || []).map((c) => (
+                  <div
+                    key={c.id}
+                    className="rounded border border-slate-200 bg-white p-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-slate-800"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="font-medium">{c.title}</div>
+                      <div className="text-slate-500">
+                        {c.metadata_source} • {c.publication_year || "Year N/A"}
+                        {c.venue_name ? ` • ${c.venue_name}` : ""}
+                        {c.doi ? ` • DOI: ${c.doi}` : ""}
+                      </div>
+                      {c.evidence?.summary && (
+                        <div className="text-slate-600">{c.evidence.summary}</div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => switchToExistingCandidate(c)}
+                      className="px-2.5 py-1 rounded bg-emerald-600 text-white font-medium hover:bg-emerald-700 shrink-0"
+                    >
+                      Link Existing
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={checkingDuplicates || submitting}
+                onClick={handleCheckDuplicates}
+                className="rounded-lg border border-slate-300 bg-white text-slate-800 px-4 py-2 font-medium hover:bg-slate-50 disabled:opacity-50"
+              >
+                {checkingDuplicates ? "Checking..." : "Check for Duplicates"}
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="rounded-lg bg-indigo-600 text-white px-5 py-2 font-medium hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {submitting ? "Submitting..." : "Submit Publication"}
+              </button>
+            </div>
           </form>
         )}
       </section>
