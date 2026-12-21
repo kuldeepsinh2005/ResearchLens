@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { facultyApi, publicationsApi } from "../../api/client.js";
 import { useAuth } from "../../context/AuthContext.jsx";
 import AlertBanner from "../AlertBanner.jsx";
@@ -33,6 +33,13 @@ export default function ManualSubmitTab({ onSubmitted }) {
   const [warnings, setWarnings] = useState([]);
   const [dupPreview, setDupPreview] = useState(null);
   const [checkingDuplicates, setCheckingDuplicates] = useState(false);
+  const dupRequestIdRef = useRef(0);
+
+  const invalidateDupPreview = () => {
+    dupRequestIdRef.current += 1;
+    setDupPreview(null);
+    setCheckingDuplicates(false);
+  };
 
   // Workflow B (create) state
   const [form, setForm] = useState({
@@ -167,6 +174,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
       setError("Enter a title or DOI before checking for duplicates.");
       return;
     }
+    const requestId = ++dupRequestIdRef.current;
     setError("");
     setSuccess("");
     setCheckingDuplicates(true);
@@ -180,11 +188,15 @@ export default function ManualSubmitTab({ onSubmitted }) {
           .map((a) => ({ author_name: a.author_name.trim() }))
           .filter((a) => a.author_name),
       });
+      if (dupRequestIdRef.current !== requestId) return;
       setDupPreview(res);
     } catch (err) {
+      if (dupRequestIdRef.current !== requestId) return;
       setError(err.message || "Duplicate check failed.");
     } finally {
-      setCheckingDuplicates(false);
+      if (dupRequestIdRef.current === requestId) {
+        setCheckingDuplicates(false);
+      }
     }
   };
 
@@ -201,7 +213,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
 
   const applyCandidate = (candidate) => {
     setMode("create");
-    setDupPreview(null);
+    invalidateDupPreview();
     setForm({
       title: candidate.title || "",
       doi: candidate.doi || "",
@@ -673,7 +685,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
                   required
                   value={form.title}
                   onChange={(e) => {
-                    setDupPreview(null);
+                    invalidateDupPreview();
                     setForm((f) => ({ ...f, title: e.target.value }));
                   }}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2"
@@ -685,7 +697,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
                   type="text"
                   value={form.doi}
                   onChange={(e) => {
-                    setDupPreview(null);
+                    invalidateDupPreview();
                     setForm((f) => ({ ...f, doi: e.target.value }));
                   }}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2"
@@ -701,7 +713,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
                   required
                   value={form.publication_year}
                   onChange={(e) => {
-                    setDupPreview(null);
+                    invalidateDupPreview();
                     setForm((f) => ({ ...f, publication_year: e.target.value }));
                   }}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2"
@@ -716,7 +728,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
                   maxLength={350}
                   value={form.venue_name}
                   onChange={(e) => {
-                    setDupPreview(null);
+                    invalidateDupPreview();
                     setForm((f) => ({ ...f, venue_name: e.target.value }));
                   }}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2"
@@ -840,7 +852,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
                 <button
                   type="button"
                   onClick={() => {
-                    setDupPreview(null);
+                    invalidateDupPreview();
                     setAuthors((list) => [
                       ...list,
                       { author_name: "", faculty_profile_id: "" },
@@ -919,7 +931,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
                       value={author.author_name}
                       onChange={(e) => {
                         const val = e.target.value;
-                        setDupPreview(null);
+                        invalidateDupPreview();
                         setAuthors((list) =>
                           list.map((a, i) => (i === idx ? { ...a, author_name: val } : a))
                         );
@@ -959,7 +971,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
                       <button
                         type="button"
                         onClick={() => {
-                          setDupPreview(null);
+                          invalidateDupPreview();
                           setAuthors((list) => list.filter((_, i) => i !== idx));
                         }}
                         className="text-xs text-rose-600 hover:underline"
