@@ -5,7 +5,9 @@ from __future__ import annotations
 import threading
 import uuid
 
-from django.db import close_old_connections
+from unittest.mock import patch
+
+from django.db import close_old_connections, transaction
 from django.test import TestCase, TransactionTestCase
 from rest_framework.exceptions import NotFound, ValidationError
 
@@ -480,6 +482,61 @@ class DuplicateDecisionServiceTests(TestCase):
         self.assertEqual(ac_rec.decision, DuplicateDecision.NEEDS_REVIEW)
         self.assertTrue(Publication.objects.filter(pk=self.pub_a.id).exists())
 
+    def test_ambiguous_author_reconciliation_rolls_back_all_decision_writes(self):
+        # Set up target pub_b with two ambiguous unlinked external slots matching Alice Patel
+        PublicationAuthor.objects.create(
+            publication=self.pub_b,
+            faculty=None,
+            author_name="Alice Patel",
+            author_position=2,
+            approval_status=None,
+        )
+        PublicationAuthor.objects.create(
+            publication=self.pub_b,
+            faculty=None,
+            author_name="Dr. Alice Patel",
+            author_position=3,
+            approval_status=None,
+        )
+
+        ab_rec, _ = report_duplicate_pair(
+            publication_a_id=self.pub_a.id,
+            publication_b_id=self.pub_b.id,
+            actor_user=self.user_a,
+        )
+        ac_rec, _ = report_duplicate_pair(
+            publication_a_id=self.pub_a.id,
+            publication_b_id=self.pub_c.id,
+            actor_user=self.user_a,
+        )
+        ab_hist_before = list(ab_rec.decision_history)
+        ac_hist_before = list(ac_rec.decision_history)
+        pub_count_before = Publication.objects.count()
+        author_count_before = PublicationAuthor.objects.count()
+        decision_count_before = PublicationDuplicateDecision.objects.count()
+
+        with self.assertRaises(ValidationError) as ctx:
+            merge_publications(
+                source_publication_id=self.pub_a.id,
+                target_publication_id=self.pub_b.id,
+                user=self.super_admin,
+            )
+        self.assertIn("authors", ctx.exception.detail)
+
+        ab_rec.refresh_from_db()
+        ac_rec.refresh_from_db()
+        self.assertEqual(ab_rec.decision, DuplicateDecision.NEEDS_REVIEW)
+        self.assertEqual(ab_rec.decision_history, ab_hist_before)
+        self.assertEqual(ac_rec.decision, DuplicateDecision.NEEDS_REVIEW)
+        self.assertEqual(ac_rec.decision_history, ac_hist_before)
+        self.assertEqual(Publication.objects.count(), pub_count_before)
+        self.assertEqual(PublicationAuthor.objects.count(), author_count_before)
+        self.assertEqual(PublicationDuplicateDecision.objects.count(), decision_count_before)
+        self.assertTrue(Publication.objects.filter(pk=self.pub_a.id).exists())
+        self.assertTrue(
+            PublicationAuthor.objects.filter(publication=self.pub_a, faculty=self.fac_a).exists()
+        )
+
 
 class DuplicateDecisionConcurrencyTests(TransactionTestCase):
     def setUp(self):
@@ -605,3 +662,274 @@ class DuplicateDecisionConcurrencyTests(TransactionTestCase):
 
         self.assertEqual(sorted(outcomes), ["NOT_FOUND", "OK"])
         self.assertFalse(Publication.objects.filter(pk=pub_a.id).exists())
+
+    def test_concurrent_merges_sharing_target_b(self):
+        pub_a = _make_pub("Shared Target Paper A")
+        pub_b = _make_pub("Shared Target Paper B")
+        pub_c = _make_pub("Shared Target Paper C")
+        barrier = threading.Barrier(2)
+        errors: list[Exception] = []
+
+        def merge_worker(src_id):
+            close_old_connections()
+            try:
+                barrier.wait()
+                merge_publications(
+                    source_publication_id=src_id,
+                    target_publication_id=pub_b.id,
+                    user=self.super_admin,
+                )
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+            finally:
+                close_old_connections()
+
+        t1 = threading.Thread(target=merge_worker, args=(pub_a.id,))
+        t2 = threading.Thread(target=merge_worker, args=(pub_c.id,))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        self.assertEqual(errors, [])
+        self.assertFalse(Publication.objects.filter(pk=pub_a.id).exists())
+        self.assertFalse(Publication.objects.filter(pk=pub_c.id).exists())
+        self.assertTrue(Publication.objects.filter(pk=pub_b.id).exists())
+        for src_id in (pub_a.id, pub_c.id):
+            low, high = canonicalize_pair_uuids(src_id, pub_b.id)
+            dec = PublicationDuplicateDecision.objects.get(
+                publication_a_uuid=low, publication_b_uuid=high
+            )
+            self.assertEqual(dec.decision, DuplicateDecision.CONFIRMED_DUPLICATE)
+            self.assertEqual(dec.canonical_publication_uuid, pub_b.id)
+
+    def test_concurrent_confirm_distinct_vs_defer_on_same_pair(self):
+        pub_a = _make_pub("Race Distinct vs Defer A")
+        pub_b = _make_pub("Race Distinct vs Defer B")
+        rec, _ = report_duplicate_pair(
+            publication_a_id=pub_a.id,
+            publication_b_id=pub_b.id,
+            actor_user=self.super_admin,
+        )
+        barrier = threading.Barrier(2)
+        outcomes: list[str] = []
+
+        def run_distinct():
+            close_old_connections()
+            try:
+                barrier.wait()
+                confirm_distinct(
+                    decision_id=rec.id,
+                    actor_user=self.super_admin,
+                    notes="Distinct",
+                )
+                outcomes.append("DISTINCT_OK")
+            except ValidationError:
+                outcomes.append("DISTINCT_REJECTED")
+            finally:
+                close_old_connections()
+
+        def run_defer():
+            close_old_connections()
+            try:
+                barrier.wait()
+                defer_decision(
+                    decision_id=rec.id,
+                    actor_user=self.super_admin,
+                    notes="Defer",
+                )
+                outcomes.append("DEFER_OK")
+            except ValidationError:
+                outcomes.append("DEFER_REJECTED")
+            finally:
+                close_old_connections()
+
+        t1 = threading.Thread(target=run_distinct)
+        t2 = threading.Thread(target=run_defer)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        rec.refresh_from_db()
+        # Regardless of winner, CONFIRMED_DISTINCT is always a valid final state (from PENDING or DEFERRED),
+        # never overwritten by DEFERRED, and history is strictly append-only.
+        self.assertEqual(rec.decision, DuplicateDecision.CONFIRMED_DISTINCT)
+        self.assertEqual(rec.workflow_status, DuplicateWorkflowStatus.RESOLVED)
+        self.assertIn("DISTINCT_OK", outcomes)
+        self.assertIn(
+            sorted(outcomes),
+            (["DEFER_OK", "DISTINCT_OK"], ["DEFER_REJECTED", "DISTINCT_OK"]),
+        )
+        seqs = [e["seq"] for e in rec.decision_history]
+        self.assertEqual(seqs, list(range(1, len(seqs) + 1)))
+
+    def test_concurrent_report_ac_vs_merge_a_to_b(self):
+        pub_a = _make_pub("Report vs Merge Paper A")
+        pub_b = _make_pub("Report vs Merge Paper B")
+        pub_c = _make_pub("Report vs Merge Paper C")
+        barrier = threading.Barrier(2)
+        report_errors: list[Exception] = []
+        merge_errors: list[Exception] = []
+
+        def run_report():
+            close_old_connections()
+            try:
+                barrier.wait()
+                report_duplicate_pair(
+                    publication_a_id=pub_a.id,
+                    publication_b_id=pub_c.id,
+                    actor_user=self.super_admin,
+                )
+            except NotFound:
+                # Valid if merge deleted A before report acquired Publication lock
+                pass
+            except Exception as exc:  # pragma: no cover
+                report_errors.append(exc)
+            finally:
+                close_old_connections()
+
+        def run_merge():
+            close_old_connections()
+            try:
+                barrier.wait()
+                merge_publications(
+                    source_publication_id=pub_a.id,
+                    target_publication_id=pub_b.id,
+                    user=self.super_admin,
+                )
+            except Exception as exc:  # pragma: no cover
+                merge_errors.append(exc)
+            finally:
+                close_old_connections()
+
+        t1 = threading.Thread(target=run_report)
+        t2 = threading.Thread(target=run_merge)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        self.assertEqual(report_errors, [])
+        self.assertEqual(merge_errors, [])
+        self.assertFalse(Publication.objects.filter(pk=pub_a.id).exists())
+        self.assertTrue(Publication.objects.filter(pk=pub_b.id).exists())
+        low_ab, high_ab = canonicalize_pair_uuids(pub_a.id, pub_b.id)
+        ab_dec = PublicationDuplicateDecision.objects.get(
+            publication_a_uuid=low_ab, publication_b_uuid=high_ab
+        )
+        self.assertEqual(ab_dec.decision, DuplicateDecision.CONFIRMED_DUPLICATE)
+
+    def test_already_merged_candidate_c_to_d_reevaluates_b_d_and_expands_locks(self):
+        pub_a = _make_pub("Chain Candidate Paper via Deep Learning")
+        pub_b = _make_pub("Chain Candidate Paper via Deep Learning")
+        pub_c = _make_pub("Chain Candidate Paper via Deep Learnings")
+        pub_d = _make_pub("Chain Candidate Paper via Deep Learnings")
+
+        ac_rec, _ = report_duplicate_pair(
+            publication_a_id=pub_a.id,
+            publication_b_id=pub_c.id,
+            actor_user=self.super_admin,
+        )
+        # First merge C -> D: supersedes A-C and creates A-D
+        merge_publications(
+            source_publication_id=pub_c.id,
+            target_publication_id=pub_d.id,
+            user=self.super_admin,
+        )
+        self.assertFalse(Publication.objects.filter(pk=pub_c.id).exists())
+        ac_rec.refresh_from_db()
+        self.assertEqual(ac_rec.decision, DuplicateDecision.SUPERSEDED)
+
+        low_ad, high_ad = canonicalize_pair_uuids(pub_a.id, pub_d.id)
+        ad_rec = PublicationDuplicateDecision.objects.get(
+            publication_a_uuid=low_ad, publication_b_uuid=high_ad
+        )
+        self.assertEqual(ad_rec.decision, DuplicateDecision.NEEDS_REVIEW)
+
+        # Merge A -> B: supersedes A-D and re-evaluates B-D
+        res = merge_publications(
+            source_publication_id=pub_a.id,
+            target_publication_id=pub_b.id,
+            user=self.super_admin,
+        )
+        self.assertIn(str(ad_rec.id), res["superseded_decision_ids"])
+        self.assertEqual(len(res["reevaluated_decision_ids"]), 1)
+
+        ad_rec.refresh_from_db()
+        self.assertEqual(ad_rec.decision, DuplicateDecision.SUPERSEDED)
+        low_bd, high_bd = canonicalize_pair_uuids(pub_b.id, pub_d.id)
+        bd_rec = PublicationDuplicateDecision.objects.get(
+            publication_a_uuid=low_bd, publication_b_uuid=high_bd
+        )
+        self.assertEqual(bd_rec.decision, DuplicateDecision.NEEDS_REVIEW)
+        self.assertEqual(bd_rec.workflow_status, DuplicateWorkflowStatus.PENDING)
+
+    def test_expand_and_retry_path_executes_and_rejects_outer_atomic(self):
+        from publications.duplicate_decisions import resolve_canonical_chain as real_resolve
+
+        pub_a = _make_pub("Expand Retry Paper via Deep Learning")
+        pub_b = _make_pub("Expand Retry Paper via Deep Learning")
+        pub_c = _make_pub("Expand Retry Paper via Deep Learnings")
+        pub_d = _make_pub("Expand Retry Paper via Deep Learnings")
+
+        ac_rec, _ = report_duplicate_pair(
+            publication_a_id=pub_a.id,
+            publication_b_id=pub_c.id,
+            actor_user=self.super_admin,
+        )
+        # Simulate C having been merged into D while A-C is still NEEDS_REVIEW
+        # (so D is NOT in the initial unlocked pre-seed of A's unresolved partners).
+        c_id = pub_c.id
+        pub_c.delete()
+        low_cd, high_cd = canonicalize_pair_uuids(c_id, pub_d.id)
+        PublicationDuplicateDecision.objects.bulk_create(
+            [
+                PublicationDuplicateDecision(
+                    publication_a=pub_d if low_cd == pub_d.id else None,
+                    publication_b=pub_d if high_cd == pub_d.id else None,
+                    publication_a_uuid=low_cd,
+                    publication_b_uuid=high_cd,
+                    canonical_publication=pub_d,
+                    canonical_publication_uuid=pub_d.id,
+                    decision=DuplicateDecision.CONFIRMED_DUPLICATE,
+                    workflow_status=DuplicateWorkflowStatus.RESOLVED,
+                )
+            ]
+        )
+
+        # 1. Calling inside an outer transaction.atomic() must refuse to retry (RuntimeError).
+        with self.assertRaises(RuntimeError):
+            with transaction.atomic():
+                merge_publications(
+                    source_publication_id=pub_a.id,
+                    target_publication_id=pub_b.id,
+                    user=self.super_admin,
+                )
+        self.assertTrue(Publication.objects.filter(pk=pub_a.id).exists())
+        self.assertTrue(Publication.objects.filter(pk=pub_b.id).exists())
+        self.assertTrue(Publication.objects.filter(pk=pub_d.id).exists())
+
+        # 2. Calling outside any transaction.atomic() demonstrably runs expand-and-retry
+        #    (resolve_canonical_chain called on attempt 1 -> missing D -> attempt 2 with D locked).
+        call_count = {"n": 0}
+
+        def counting_resolve(start_id):
+            call_count["n"] += 1
+            return real_resolve(start_id)
+
+        with patch("publications.duplicate_decisions.resolve_canonical_chain", side_effect=counting_resolve):
+            res = merge_publications(
+                source_publication_id=pub_a.id,
+                target_publication_id=pub_b.id,
+                user=self.super_admin,
+            )
+
+        self.assertEqual(call_count["n"], 2)
+        self.assertIn(str(ac_rec.id), res["superseded_decision_ids"])
+        self.assertFalse(Publication.objects.filter(pk=pub_a.id).exists())
+        low_bd, high_bd = canonicalize_pair_uuids(pub_b.id, pub_d.id)
+        bd_rec = PublicationDuplicateDecision.objects.get(
+            publication_a_uuid=low_bd, publication_b_uuid=high_bd
+        )
+        self.assertEqual(bd_rec.decision, DuplicateDecision.NEEDS_REVIEW)

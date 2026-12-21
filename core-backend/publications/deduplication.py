@@ -5,7 +5,7 @@ from __future__ import annotations
 from difflib import SequenceMatcher
 from typing import Any
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q
 from rest_framework.exceptions import NotFound, ValidationError
 
@@ -278,6 +278,12 @@ def merge_publications(
 ) -> dict[str, Any]:
     """Safely merge a confirmed duplicate source publication into target_publication.
 
+    Transaction boundary requirement:
+      Call this function outside any existing `transaction.atomic()` block so each
+      expand-and-retry attempt runs as an outermost transaction and releases all row
+      locks before retrying. If invoked inside an outer atomic block and lock expansion
+      is required, a RuntimeError is raised instead of silently retrying.
+
     Enforces strict global lock ordering using fixed-point expand-and-retry:
       1. Publication rows ordered by id.
       2. PublicationDuplicateDecision rows ordered by id.
@@ -317,6 +323,7 @@ def merge_publications(
         if partner != target_id_str:
             lock_pub_ids.add(partner)
 
+    in_outer_atomic = connection.in_atomic_block
     for _attempt in range(MAX_LOCK_ATTEMPTS):
         try:
             with transaction.atomic():
@@ -413,6 +420,11 @@ def merge_publications(
                                 orphaned_partner_ids.add(partner_id)
 
                 if missing_ids:
+                    if in_outer_atomic:
+                        raise RuntimeError(
+                            "merge_publications() cannot expand and retry locks while "
+                            "called inside an existing transaction.atomic() block."
+                        )
                     lock_pub_ids |= missing_ids
                     raise _RetryMergeWithExpandedLocks()
 
