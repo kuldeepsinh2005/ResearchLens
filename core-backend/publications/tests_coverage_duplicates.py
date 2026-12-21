@@ -342,3 +342,168 @@ class CoverageCentralizedMatchingTests(TestCase):
         self.assertEqual(res_unavail["summary"]["openalex_unavailable"], 1)
         self.assertEqual(res_unavail["items"][0]["coverage"], "OPENALEX_UNAVAILABLE")
         self.assertEqual(res_unavail["items"][0]["researchlens_status"], "PRESENT")
+
+    def test_cross_priority_strong_conflict_scholar_to_matched_openalex(self):
+        """Test A: unmatched Scholar B strongly matches OpenAlex A already paired by DOI."""
+        pub_before = Publication.objects.count()
+        assoc_before = PublicationAuthor.objects.count()
+
+        scholar = {
+            "items": [
+                _s_item(0, title="Shared Exact Paper", doi="10.1000/cp.1", publication_year=2025),
+                _s_item(1, title="Shared Exact Paper", doi=None, publication_year=2025),
+            ]
+        }
+        openalex = {
+            "status": "SUCCESS",
+            "candidates": [
+                _oa_item(title="Shared Exact Paper", doi="10.1000/cp.1", publication_year=2025),
+            ],
+            "warnings": [],
+        }
+        res = compare_scholar_and_openalex_coverage(scholar, openalex)
+        s = res["summary"]
+        self.assertEqual(s["in_both"], 1)
+        self.assertEqual(s["possible_matches"], 0)
+        self.assertEqual(s["scholar_only"], 1)
+        self.assertEqual(s["openalex_only"], 0)
+        self.assertEqual(s["ambiguous"], 1)
+        self.assertEqual(s["total_entries"], 2)
+
+        in_both = next(e for e in res["items"] if e["coverage"] == "IN_BOTH")
+        self.assertEqual(in_both["scholar_item"]["index"], 0)
+        self.assertEqual(in_both["match_classification"], "EXACT_DOI_MATCH")
+
+        conflict = next(e for e in res["items"] if e["coverage"] == "SCHOLAR_ONLY")
+        self.assertEqual(conflict["scholar_item"]["index"], 1)
+        self.assertTrue(conflict["is_ambiguous"])
+        self.assertTrue(conflict["needs_review"])
+        self.assertIsNone(conflict["match_classification"])
+        self.assertNotEqual(conflict["match_classification"], "NEW")
+        self.assertEqual(conflict["match_basis"], "AMBIGUOUS_STRONG_MATCH")
+        self.assertIsNotNone(conflict["match_evidence"])
+
+        self.assertEqual(Publication.objects.count(), pub_before)
+        self.assertEqual(PublicationAuthor.objects.count(), assoc_before)
+
+    def test_cross_priority_strong_conflict_reverse_openalex_to_matched_scholar(self):
+        """Test B: unmatched OpenAlex B strongly matches Scholar A already paired by DOI."""
+        pub_before = Publication.objects.count()
+        assoc_before = PublicationAuthor.objects.count()
+
+        scholar = {
+            "items": [
+                _s_item(0, title="Reverse Conflict Paper", doi="10.1000/rcp.1", publication_year=2025),
+            ]
+        }
+        openalex = {
+            "status": "SUCCESS",
+            "candidates": [
+                _oa_item(title="Reverse Conflict Paper", doi="10.1000/rcp.1", publication_year=2025),
+                _oa_item(title="Reverse Conflict Paper", doi=None, publication_year=2025),
+            ],
+            "warnings": [],
+        }
+        res = compare_scholar_and_openalex_coverage(scholar, openalex)
+        s = res["summary"]
+        self.assertEqual(s["in_both"], 1)
+        self.assertEqual(s["possible_matches"], 0)
+        self.assertEqual(s["scholar_only"], 0)
+        self.assertEqual(s["openalex_only"], 1)
+        self.assertEqual(s["ambiguous"], 1)
+        self.assertEqual(s["total_entries"], 2)
+
+        in_both = next(e for e in res["items"] if e["coverage"] == "IN_BOTH")
+        self.assertEqual(in_both["match_classification"], "EXACT_DOI_MATCH")
+
+        conflict = next(e for e in res["items"] if e["coverage"] == "OPENALEX_ONLY")
+        self.assertTrue(conflict["is_ambiguous"])
+        self.assertTrue(conflict["needs_review"])
+        self.assertIsNone(conflict["match_classification"])
+        self.assertEqual(conflict["match_basis"], "AMBIGUOUS_STRONG_MATCH")
+        self.assertIsNotNone(conflict["match_evidence"])
+
+        self.assertEqual(Publication.objects.count(), pub_before)
+        self.assertEqual(PublicationAuthor.objects.count(), assoc_before)
+
+    def test_cross_priority_fuzzy_conflict_and_no_false_ambiguity(self):
+        """Tests C & D: fuzzy conflict against DOI-matched record is flagged; unrelated stays NEW."""
+        pub_before = Publication.objects.count()
+        assoc_before = PublicationAuthor.objects.count()
+
+        scholar = {
+            "items": [
+                _s_item(
+                    0,
+                    title="Keystroke Dynamics and Behavioral Biometrics via Deep Learning",
+                    doi="10.1000/fzf.1",
+                    publication_year=2025,
+                ),
+                # Competing fuzzy variant against already-matched OpenAlex 0
+                _s_item(
+                    1,
+                    title="Keystroke Dynamics and Behavioral Biometrics via Deep Learnings",
+                    doi=None,
+                    publication_year=2025,
+                ),
+                # Completely unrelated Scholar entry -> must stay NEW (not ambiguous)
+                _s_item(
+                    2,
+                    title="Unrelated Quantum Cryptography Survey",
+                    doi="10.1000/qcs.1",
+                    publication_year=2022,
+                ),
+            ]
+        }
+        openalex = {
+            "status": "SUCCESS",
+            "candidates": [
+                _oa_item(
+                    title="Keystroke Dynamics and Behavioral Biometrics via Deep Learning",
+                    doi="10.1000/fzf.1",
+                    publication_year=2025,
+                ),
+                # Completely unrelated OpenAlex entry -> must stay NEW (not ambiguous)
+                _oa_item(
+                    title="Autonomous Underwater Robotics Navigation",
+                    doi="10.1000/aur.1",
+                    publication_year=2021,
+                ),
+            ],
+            "warnings": [],
+        }
+
+        res = compare_scholar_and_openalex_coverage(scholar, openalex)
+        s = res["summary"]
+        self.assertEqual(s["in_both"], 1)
+        self.assertEqual(s["possible_matches"], 0)
+        self.assertEqual(s["scholar_only"], 2)
+        self.assertEqual(s["openalex_only"], 1)
+        self.assertEqual(s["ambiguous"], 1)
+        self.assertEqual(s["total_entries"], 4)
+
+        fuzzy_conflict = next(
+            e for e in res["items"]
+            if e["coverage"] == "SCHOLAR_ONLY" and e["scholar_item"]["index"] == 1
+        )
+        self.assertTrue(fuzzy_conflict["is_ambiguous"])
+        self.assertTrue(fuzzy_conflict["needs_review"])
+        self.assertIsNone(fuzzy_conflict["match_classification"])
+        self.assertEqual(fuzzy_conflict["match_basis"], "AMBIGUOUS_FUZZY_MATCH")
+        self.assertIsNotNone(fuzzy_conflict["match_evidence"])
+
+        unrelated_s = next(
+            e for e in res["items"]
+            if e["coverage"] == "SCHOLAR_ONLY" and e["scholar_item"]["index"] == 2
+        )
+        self.assertFalse(unrelated_s["is_ambiguous"])
+        self.assertEqual(unrelated_s["match_classification"], "NEW")
+        self.assertEqual(unrelated_s["match_basis"], "NONE")
+
+        unrelated_oa = next(e for e in res["items"] if e["coverage"] == "OPENALEX_ONLY")
+        self.assertFalse(unrelated_oa["is_ambiguous"])
+        self.assertEqual(unrelated_oa["match_classification"], "NEW")
+        self.assertEqual(unrelated_oa["match_basis"], "NONE")
+
+        self.assertEqual(Publication.objects.count(), pub_before)
+        self.assertEqual(PublicationAuthor.objects.count(), assoc_before)

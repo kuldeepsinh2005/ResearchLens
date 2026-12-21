@@ -2154,6 +2154,49 @@ def compare_scholar_and_openalex_coverage(
             if o_idx not in matched_oa and len(hits) >= 1 and o_idx not in oa_flags:
                 oa_flags[o_idx] = ("AMBIGUOUS_FUZZY_MATCH", True, hits[0][1]["evidence"])
 
+        # Diagnostic-only cross-priority conflict check:
+        # Inspect remaining unmatched records against already-matched records on the opposite
+        # source without altering matched_s, matched_oa, or existing higher-priority matches.
+        for s_idx in valid_scholar_indices:
+            if s_idx in matched_s or s_flags.get(s_idx, ("", False, None))[1]:
+                continue
+            s_rec = scholar_items[s_idx]["record"]
+            strong_ev = None
+            fuzzy_ev = None
+            for o_idx in sorted(matched_oa):
+                pair_eval = evaluate_record_pair(
+                    s_rec, openalex_items[o_idx].get("candidate") or {}
+                )
+                if pair_eval["tier"] in ("STRONG_BIBLIOGRAPHIC_MATCH", "EXACT_DOI_MATCH"):
+                    if strong_ev is None:
+                        strong_ev = pair_eval["evidence"]
+                elif pair_eval["tier"] == "FUZZY_DUPLICATE_CANDIDATE":
+                    if fuzzy_ev is None:
+                        fuzzy_ev = pair_eval["evidence"]
+            if strong_ev is not None:
+                s_flags[s_idx] = ("AMBIGUOUS_STRONG_MATCH", True, strong_ev)
+            elif fuzzy_ev is not None:
+                s_flags[s_idx] = ("AMBIGUOUS_FUZZY_MATCH", True, fuzzy_ev)
+
+        for o_idx in range(len(openalex_items)):
+            if o_idx in matched_oa or oa_flags.get(o_idx, ("", False, None))[1]:
+                continue
+            oa_cand = openalex_items[o_idx].get("candidate") or {}
+            strong_ev = None
+            fuzzy_ev = None
+            for s_idx in sorted(matched_s):
+                pair_eval = evaluate_record_pair(scholar_items[s_idx]["record"], oa_cand)
+                if pair_eval["tier"] in ("STRONG_BIBLIOGRAPHIC_MATCH", "EXACT_DOI_MATCH"):
+                    if strong_ev is None:
+                        strong_ev = pair_eval["evidence"]
+                elif pair_eval["tier"] == "FUZZY_DUPLICATE_CANDIDATE":
+                    if fuzzy_ev is None:
+                        fuzzy_ev = pair_eval["evidence"]
+            if strong_ev is not None:
+                oa_flags[o_idx] = ("AMBIGUOUS_STRONG_MATCH", True, strong_ev)
+            elif fuzzy_ev is not None:
+                oa_flags[o_idx] = ("AMBIGUOUS_FUZZY_MATCH", True, fuzzy_ev)
+
         # Remaining unmatched valid Scholar items
         for s_idx in valid_scholar_indices:
             if s_idx in matched_s:
