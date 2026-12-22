@@ -21,6 +21,7 @@ from .duplicate_decisions import (
     reopen_decision,
     report_duplicate_pair,
 )
+from .duplicate_scan import scan_repository_duplicates
 from .discovery import (
     compare_scholar_and_openalex_coverage,
     import_discovered_records,
@@ -48,6 +49,8 @@ from .serializers import (
     DiscoveryPreviewSerializer,
     DuplicateConfirmMergeInputSerializer,
     DuplicateReportInputSerializer,
+    DuplicateScanInputSerializer,
+    DuplicateScanResultSerializer,
     DuplicateTransitionInputSerializer,
     EnrichmentSearchSerializer,
     ExtractTopicsSerializer,
@@ -957,5 +960,32 @@ class DuplicateDecisionConfirmDuplicateView(APIView):
                 ).data,
                 "merge_result": merge_result,
             },
+            status=status.HTTP_200_OK,
+        )
+
+
+class DuplicateDecisionScanView(APIView):
+    """SUPER_ADMIN bounded repository-wide duplicate discovery batch endpoint."""
+
+    permission_classes = [IsSuperAdmin]
+
+    def post(self, request):
+        # Do NOT wrap in transaction.atomic() — report_duplicate_pair() handles
+        # per-pair transactions and lock ordering internally.
+        serializer = DuplicateScanInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        result = scan_repository_duplicates(
+            after_id=data.get("after_id"),
+            limit=data["limit"],
+            updated_after=data.get("updated_after"),
+            scan_started_at=data.get("scan_started_at"),
+            scan_run_id=data.get("scan_run_id"),
+            continuation_token=data.get("continuation_token"),
+            dry_run=data["dry_run"],
+            initiated_by_user=request.user,
+        )
+        return Response(
+            DuplicateScanResultSerializer(result).data,
             status=status.HTTP_200_OK,
         )

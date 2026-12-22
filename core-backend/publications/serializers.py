@@ -1431,3 +1431,120 @@ class DuplicateConfirmMergeInputSerializer(serializers.Serializer):
 
     def validate_notes(self, value: str) -> str:
         return (value or "").strip()
+
+
+class DuplicateScanInputSerializer(serializers.Serializer):
+    """Strict allowlist for SUPER_ADMIN repository-wide duplicate scan requests."""
+
+    after_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    limit = serializers.IntegerField(required=False, min_value=1, max_value=200, default=50)
+    updated_after = serializers.DateTimeField(required=False, allow_null=True, default=None)
+    scan_started_at = serializers.DateTimeField(required=False, allow_null=True, default=None)
+    scan_run_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    continuation_token = serializers.CharField(
+        required=False, allow_null=True, allow_blank=False, max_length=2048, default=None
+    )
+    dry_run = serializers.BooleanField(required=False, default=False)
+
+    def validate_limit(self, value):
+        raw = self.initial_data.get("limit") if isinstance(self.initial_data, dict) else None
+        if isinstance(raw, bool):
+            raise serializers.ValidationError("limit must be an integer, not a boolean.")
+        return value
+
+    def validate_dry_run(self, value):
+        raw = self.initial_data.get("dry_run") if isinstance(self.initial_data, dict) else None
+        if raw is not None and not isinstance(raw, bool):
+            raise serializers.ValidationError("dry_run must be a boolean.")
+        return value
+
+    def validate(self, attrs):
+        after_id = attrs.get("after_id")
+        raw_data = self.initial_data if isinstance(self.initial_data, dict) else {}
+
+        if after_id is not None:
+            missing: dict[str, str] = {}
+            if attrs.get("scan_run_id") is None:
+                missing["scan_run_id"] = (
+                    "scan_run_id is required when continuing a scan with after_id."
+                )
+            if attrs.get("scan_started_at") is None:
+                missing["scan_started_at"] = (
+                    "scan_started_at is required when continuing a scan with after_id."
+                )
+            if not attrs.get("continuation_token"):
+                missing["continuation_token"] = (
+                    "continuation_token is required when continuing a scan with after_id."
+                )
+            if "dry_run" not in raw_data or not isinstance(raw_data.get("dry_run"), bool):
+                missing["dry_run"] = (
+                    "dry_run boolean is required when continuing a scan with after_id."
+                )
+            if missing:
+                raise serializers.ValidationError(missing)
+        else:
+            unexpected: dict[str, str] = {}
+            if attrs.get("scan_run_id") is not None:
+                unexpected["scan_run_id"] = (
+                    "scan_run_id is only allowed when continuing a scan with after_id."
+                )
+            if attrs.get("scan_started_at") is not None:
+                unexpected["scan_started_at"] = (
+                    "scan_started_at is only allowed when continuing a scan with after_id."
+                )
+            if attrs.get("continuation_token") is not None:
+                unexpected["continuation_token"] = (
+                    "continuation_token is only allowed when continuing a scan with after_id."
+                )
+            if unexpected:
+                raise serializers.ValidationError(unexpected)
+
+        return attrs
+
+
+class DuplicateScanPreviewItemSerializer(serializers.Serializer):
+    """Privacy-safe dry-run preview item (no titles, authors, or internal IDs)."""
+
+    publication_a_uuid = serializers.UUIDField(read_only=True)
+    publication_b_uuid = serializers.UUIDField(read_only=True)
+    classification = serializers.CharField(read_only=True)
+    existing_decision = serializers.CharField(read_only=True, allow_null=True)
+    existing_workflow_status = serializers.CharField(read_only=True, allow_null=True)
+    planned_action = serializers.CharField(read_only=True)
+
+
+class DuplicateScanErrorItemSerializer(serializers.Serializer):
+    """Sanitized per-pair scan error entry (no raw exception or DB messages)."""
+
+    publication_a_uuid = serializers.UUIDField(read_only=True)
+    publication_b_uuid = serializers.UUIDField(read_only=True)
+    code = serializers.CharField(read_only=True)
+    error = serializers.CharField(read_only=True)
+
+
+class DuplicateScanResultSerializer(serializers.Serializer):
+    """Strict allowlist response serializer for repository-wide duplicate scan batches."""
+
+    scan_run_id = serializers.UUIDField(read_only=True)
+    scan_started_at = serializers.CharField(read_only=True)
+    continuation_token = serializers.CharField(read_only=True)
+    dry_run = serializers.BooleanField(read_only=True)
+    limit = serializers.IntegerField(read_only=True)
+    after_id = serializers.UUIDField(read_only=True, allow_null=True)
+    updated_after = serializers.CharField(read_only=True, allow_null=True)
+    scanned_count = serializers.IntegerField(read_only=True)
+    pairs_evaluated = serializers.IntegerField(read_only=True)
+    created_count = serializers.IntegerField(read_only=True)
+    refreshed_count = serializers.IntegerField(read_only=True)
+    would_create_count = serializers.IntegerField(read_only=True)
+    would_refresh_count = serializers.IntegerField(read_only=True)
+    preserved_count = serializers.IntegerField(read_only=True)
+    skipped_count = serializers.IntegerField(read_only=True)
+    error_count = serializers.IntegerField(read_only=True)
+    errors_truncated = serializers.BooleanField(read_only=True)
+    last_processed_id = serializers.UUIDField(read_only=True, allow_null=True)
+    next_cursor = serializers.UUIDField(read_only=True, allow_null=True)
+    has_more = serializers.BooleanField(read_only=True)
+    preview = DuplicateScanPreviewItemSerializer(many=True, read_only=True)
+    preview_truncated = serializers.BooleanField(read_only=True)
+    errors = DuplicateScanErrorItemSerializer(many=True, read_only=True)
