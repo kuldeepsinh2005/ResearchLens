@@ -405,6 +405,132 @@ class RepositoryDuplicateScanTests(TestCase):
         self.assertEqual(existing_dec.evidence_snapshot, snap_before)
         self.assertEqual(existing_dec.updated_at, updated_before)
 
+    def test_scan_boundary_filters_candidates_at_db_level_before_limit(self):
+        from publications.duplicate_engine import retrieve_duplicate_candidates
+
+        base_time = datetime.now(timezone.utc)
+        old_source = _make_pub("Boundary Quantum Biometrics Framework", authors=["Alice Patel"])
+        old_target = _make_pub("Boundary Quantum Biometrics Framework", authors=["Alice Patel"])
+        newer_1 = _make_pub("Boundary Quantum Biometrics Framework", authors=["Alice Patel"])
+        newer_2 = _make_pub("Boundary Quantum Biometrics Framework", authors=["Alice Patel"])
+
+        Publication.objects.filter(pk__in=[old_source.id, old_target.id]).update(
+            created_at=base_time - timedelta(minutes=10)
+        )
+        Publication.objects.filter(pk__in=[newer_1.id, newer_2.id]).update(
+            created_at=base_time + timedelta(minutes=10)
+        )
+
+        # Direct DB-level test: with max_candidates=1, filtering created_at_lte=base_time
+        # must happen BEFORE LIMIT so newer rows cannot crowd out old_target.
+        cand_dict = {
+            "title": old_source.title,
+            "doi": old_source.doi,
+            "publication_year": old_source.publication_year,
+            "venue_name": old_source.venue_name,
+            "authors": [{"author_name": "Alice Patel"}],
+        }
+        hits = retrieve_duplicate_candidates(
+            cand_dict,
+            exclude_publication_id=old_source.id,
+            max_candidates=1,
+            created_at_lte=base_time,
+        )
+        self.assertEqual([h.id for h in hits], [old_target.id])
+
+        # Full scan bounded at base_time must never create a decision involving newer_1/newer_2
+        res = scan_repository_duplicates(limit=50, scan_started_at=base_time.isoformat())
+        self.assertEqual(res["scanned_count"], 2)
+        self.assertEqual(PublicationDuplicateDecision.objects.count(), 1)
+        dec = self._pair_decision(old_source, old_target)
+        self.assertEqual(dec.decision, DuplicateDecision.NEEDS_REVIEW)
+
+    def test_cross_batch_lower_uuid_ownership_prevents_duplicate_processing(self):
+        pub_a = _make_pub("CrossBatch Keystroke Dynamics Study", authors=["Alice Patel"])
+        pub_b = _make_pub("CrossBatch Keystroke Dynamics Study", authors=["Alice Patel"])
+        low_pub, high_pub = (pub_a, pub_b) if str(pub_a.id) < str(pub_b.id) else (pub_b, pub_a)
+
+        run_id = str(uuid.uuid4())
+        started_at = datetime.now(timezone.utc).isoformat()
+
+        batch1 = scan_repository_duplicates(
+            limit=1, scan_run_id=run_id, scan_started_at=started_at
+        )
+        self.assertEqual(batch1["last_processed_id"], str(low_pub.id))
+        self.assertEqual(batch1["pairs_evaluated"], 1)
+        self.assertEqual(batch1["created_count"], 1)
+        self.assertTrue(batch1["has_more"])
+
+        dec = self._pair_decision(low_pub, high_pub)
+        updated_after_b1 = dec.updated_at
+
+        batch2 = scan_repository_duplicates(
+            after_id=batch1["next_cursor"],
+            limit=1,
+            scan_run_id=run_id,
+            scan_started_at=started_at,
+        )
+        self.assertEqual(batch2["last_processed_id"], str(high_pub.id))
+        self.assertEqual(batch2["pairs_evaluated"], 0)
+        self.assertEqual(batch2["created_count"], 0)
+        self.assertEqual(batch2["refreshed_count"], 0)
+        self.assertFalse(batch2["has_more"])
+
+        # Pending decision was NOT unnecessarily refreshed in batch 2
+        dec.refresh_from_db()
+        self.assertEqual(dec.updated_at, updated_after_b1)
+        self.assertEqual(PublicationDuplicateDecision.objects.count(), 1)
+
+    def test_continuation_requires_scan_run_id_and_scan_started_at(self):
+        pub = _make_pub("Continuation Validation Paper", authors=["Alice Patel"])
+        valid_run = str(uuid.uuid4())
+        valid_ts = datetime.now(timezone.utc).isoformat()
+
+        with self.assertRaises(ValidationError) as ctx_both:
+            scan_repository_duplicates(after_id=pub.id)
+        self.assertIn("scan_run_id", ctx_both.exception.detail)
+        self.assertIn("scan_started_at", ctx_both.exception.detail)
+
+        with self.assertRaises(ValidationError) as ctx_ts:
+            scan_repository_duplicates(after_id=pub.id, scan_run_id=valid_run)
+        self.assertIn("scan_started_at", ctx_ts.exception.detail)
+
+        with self.assertRaises(ValidationError) as ctx_run:
+            scan_repository_duplicates(after_id=pub.id, scan_started_at=valid_ts)
+        self.assertIn("scan_run_id", ctx_run.exception.detail)
+
+    def test_error_handling_hides_raw_exception_and_continues_other_pairs(self):
+        from rest_framework.exceptions import NotFound
+
+        pub_1 = _make_pub("ErrorIsolation Biometric Paper", authors=["Alice Patel"])
+        pub_2 = _make_pub("ErrorIsolation Biometric Paper", authors=["Alice Patel"])
+        pub_3 = _make_pub("ErrorIsolation Biometric Paper", authors=["Alice Patel"])
+
+        from publications.duplicate_decisions import report_duplicate_pair as real_report
+
+        call_count = {"n": 0}
+
+        def _flaky_report(**kwargs):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                raise NotFound("internal db row missing")
+            if call_count["n"] == 2:
+                raise RuntimeError("SECRET_SQL_CREDENTIAL_OR_STACK_DETAIL")
+            return real_report(**kwargs)
+
+        with patch("publications.duplicate_scan.report_duplicate_pair", side_effect=_flaky_report):
+            res = scan_repository_duplicates(limit=50)
+
+        self.assertEqual(res["pairs_evaluated"], 3)
+        self.assertEqual(res["error_count"], 2)
+        self.assertFalse(res["errors_truncated"])
+        self.assertEqual(res["created_count"], 1)
+        codes = {e["code"] for e in res["errors"]}
+        self.assertEqual(codes, {"PUBLICATION_NOT_FOUND", "INTERNAL_ERROR"})
+        self.assertNotIn("SECRET_SQL_CREDENTIAL_OR_STACK_DETAIL", str(res["errors"]))
+        self.assertNotIn("internal db row missing", str(res["errors"]))
+        self.assertEqual(PublicationDuplicateDecision.objects.count(), 1)
+
 
 class RepositoryDuplicateScanConcurrencyTests(TransactionTestCase):
     def test_concurrent_scans_do_not_create_duplicate_decision_rows(self):

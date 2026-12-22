@@ -10,12 +10,14 @@ No Redis, Celery, background workers, offset pagination, or new database tables.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from django.db import IntegrityError
 from django.utils.dateparse import parse_datetime
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 
 from .duplicate_decisions import canonicalize_pair_uuids, report_duplicate_pair
 from .duplicate_engine import (
@@ -28,9 +30,12 @@ from .models import (
     PublicationDuplicateDecision,
 )
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_SCAN_BATCH_SIZE = 50
 MAX_SCAN_BATCH_SIZE = 200
 MAX_DRY_RUN_PREVIEW_ITEMS = 50
+MAX_SCAN_ERRORS = 50
 
 _MATCHING_TIERS = (
     "EXACT_DOI_MATCH",
@@ -117,12 +122,28 @@ def scan_repository_duplicates(
 
     batch_size = _validate_batch_size(limit)
     after_uuid = _parse_uuid_param(after_id, "after_id")
-    run_uuid = _parse_uuid_param(scan_run_id, "scan_run_id") or uuid.uuid4()
+
+    parsed_run_uuid = _parse_uuid_param(scan_run_id, "scan_run_id")
+    parsed_scan_started = _parse_datetime_param(scan_started_at, "scan_started_at")
+
+    # Continuation batches must preserve the original scan metadata — never silently regenerate.
+    if after_uuid is not None:
+        missing_meta: dict[str, str] = {}
+        if parsed_run_uuid is None:
+            missing_meta["scan_run_id"] = (
+                "scan_run_id is required when continuing a scan with after_id."
+            )
+        if parsed_scan_started is None:
+            missing_meta["scan_started_at"] = (
+                "scan_started_at is required when continuing a scan with after_id."
+            )
+        if missing_meta:
+            raise ValidationError(missing_meta)
+
+    run_uuid = parsed_run_uuid or uuid.uuid4()
     scan_run_id_str = str(run_uuid)
 
-    scan_started_dt = _parse_datetime_param(scan_started_at, "scan_started_at") or datetime.now(
-        timezone.utc
-    )
+    scan_started_dt = parsed_scan_started or datetime.now(timezone.utc)
     scan_started_iso = scan_started_dt.isoformat()
     updated_after_dt = _parse_datetime_param(updated_after, "updated_after")
     updated_after_iso = updated_after_dt.isoformat() if updated_after_dt else None
@@ -149,13 +170,16 @@ def scan_repository_duplicates(
     would_refresh_count = 0
     preserved_count = 0
     skipped_count = 0
+    error_count = 0
     preview: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
 
     for source_pub in publications:
         source_dict = _publication_to_candidate_dict(source_pub)
         candidates = retrieve_duplicate_candidates(
-            source_dict, exclude_publication_id=source_pub.id
+            source_dict,
+            exclude_publication_id=source_pub.id,
+            created_at_lte=scan_started_dt,
         )
         for cand_pub in candidates:
             if cand_pub.id == source_pub.id:
@@ -163,6 +187,15 @@ def scan_repository_duplicates(
                 continue
 
             low_uuid, high_uuid = canonicalize_pair_uuids(source_pub.id, cand_pub.id)
+            # Deterministic cross-batch ownership: lower UUID owns the unordered pair.
+            # For incremental scans (`updated_after`), allow higher UUID to process only if
+            # the lower UUID was not updated within the incremental window.
+            if source_pub.id != low_uuid and (
+                updated_after_dt is None or cand_pub.updated_at >= updated_after_dt
+            ):
+                skipped_count += 1
+                continue
+
             pair_key = (low_uuid, high_uuid)
             if pair_key in seen_pairs:
                 skipped_count += 1
@@ -222,14 +255,53 @@ def scan_repository_duplicates(
                     scan_started_at=scan_started_iso,
                     initiated_by_user=initiated_by_user,
                 )
-            except Exception as exc:  # isolate single-pair concurrency/deletion errors
-                errors.append(
-                    {
-                        "publication_a_uuid": str(low_uuid),
-                        "publication_b_uuid": str(high_uuid),
-                        "error": str(exc),
-                    }
+            except NotFound:
+                error_count += 1
+                if len(errors) < MAX_SCAN_ERRORS:
+                    errors.append(
+                        {
+                            "publication_a_uuid": str(low_uuid),
+                            "publication_b_uuid": str(high_uuid),
+                            "code": "PUBLICATION_NOT_FOUND",
+                            "error": "One or both publications are no longer available.",
+                        }
+                    )
+                continue
+            except (ValidationError, IntegrityError):
+                error_count += 1
+                logger.warning(
+                    "Duplicate scan pair conflict/validation error for (%s, %s) in run %s",
+                    low_uuid,
+                    high_uuid,
+                    scan_run_id_str,
                 )
+                if len(errors) < MAX_SCAN_ERRORS:
+                    errors.append(
+                        {
+                            "publication_a_uuid": str(low_uuid),
+                            "publication_b_uuid": str(high_uuid),
+                            "code": "PAIR_CONFLICT",
+                            "error": "Could not record pair due to a validation or concurrency conflict.",
+                        }
+                    )
+                continue
+            except Exception:
+                error_count += 1
+                logger.exception(
+                    "Unexpected error while scanning duplicate pair (%s, %s) in run %s",
+                    low_uuid,
+                    high_uuid,
+                    scan_run_id_str,
+                )
+                if len(errors) < MAX_SCAN_ERRORS:
+                    errors.append(
+                        {
+                            "publication_a_uuid": str(low_uuid),
+                            "publication_b_uuid": str(high_uuid),
+                            "code": "INTERNAL_ERROR",
+                            "error": "Unexpected error while processing duplicate candidate pair.",
+                        }
+                    )
                 continue
 
             if created:
@@ -257,7 +329,8 @@ def scan_repository_duplicates(
         "would_refresh_count": would_refresh_count,
         "preserved_count": preserved_count,
         "skipped_count": skipped_count,
-        "error_count": len(errors),
+        "error_count": error_count,
+        "errors_truncated": error_count > len(errors),
         "last_processed_id": last_processed_id,
         "next_cursor": next_cursor,
         "has_more": has_more,

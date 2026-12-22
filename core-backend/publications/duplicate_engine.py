@@ -220,11 +220,13 @@ def build_candidate_retrieval_queryset(
     *,
     max_candidates: int = MAX_CANDIDATES,
     exclude_publication_id=None,
+    created_at_lte=None,
 ):
     """Build a bounded PostgreSQL queryset using DOI, exact title, and pairwise-AND FTS tokens.
 
     Applies LIMIT (`[:max_candidates]`) directly at the SQL level so Python never loads an
     unbounded set of publications. Missing-year candidates and records remain retrievable.
+    Optional `created_at_lte` filters eligible rows at the DB level before LIMIT is applied.
     """
     norm_doi = normalize_doi(candidate.get("doi"))
     norm_title = normalize_title(candidate.get("title"))
@@ -266,6 +268,8 @@ def build_candidate_retrieval_queryset(
 
     if exclude_publication_id is not None:
         qs = qs.exclude(pk=exclude_publication_id)
+    if created_at_lte is not None:
+        qs = qs.filter(created_at__lte=created_at_lte)
 
     doi_whens = [When(normalized_doi=norm_doi, then=Value(0))] if norm_doi else []
     title_whens = [When(normalized_title=norm_title, then=Value(0))] if norm_title else []
@@ -303,6 +307,7 @@ def retrieve_duplicate_candidates(
     *,
     max_candidates: int = MAX_CANDIDATES,
     exclude_publication_id=None,
+    created_at_lte=None,
 ) -> list[Publication]:
     """Execute bounded database-level candidate retrieval."""
     return list(
@@ -310,6 +315,7 @@ def retrieve_duplicate_candidates(
             candidate,
             max_candidates=max_candidates,
             exclude_publication_id=exclude_publication_id,
+            created_at_lte=created_at_lte,
         )
     )
 
