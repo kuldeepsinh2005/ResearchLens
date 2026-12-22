@@ -143,9 +143,22 @@ class DuplicateDecisionAPITests(TestCase):
         self.assertEqual(self.client.post(f"/api/v1/publications/duplicate-decisions/{fake_id}/confirm-duplicate/", {}, format="json").status_code, 401)
 
     def test_faculty_report_eligibility_my_list_and_forbidden_admin_actions(self):
+        # 1. Faculty is forbidden from POST /duplicate-decisions/report/
         self.client.force_authenticate(user=self.ce_user)
+        res_fac_report = self.client.post(
+            "/api/v1/publications/duplicate-decisions/report/",
+            {
+                "publication_a_id": str(self.pub_ce_a.id),
+                "publication_b_id": str(self.pub_ce_b.id),
+                "notes": "Should be rejected",
+            },
+            format="json",
+        )
+        self.assertEqual(res_fac_report.status_code, 403)
+        self.assertEqual(PublicationDuplicateDecision.objects.count(), 0)
 
-        # Report self-pair -> 400
+        # 2. Authorized DEPT_ADMIN reporting remains functional with existing guards
+        self.client.force_authenticate(user=self.ce_admin)
         res_self = self.client.post(
             "/api/v1/publications/duplicate-decisions/report/",
             {"publication_a_id": str(self.pub_ce_a.id), "publication_b_id": str(self.pub_ce_a.id)},
@@ -153,7 +166,7 @@ class DuplicateDecisionAPITests(TestCase):
         )
         self.assertEqual(res_self.status_code, 400)
 
-        # Report involving another faculty member's private publication -> 404 (no enumeration)
+        # DEPT_ADMIN cannot report another department's private publication -> 404
         res_priv = self.client.post(
             "/api/v1/publications/duplicate-decisions/report/",
             {
@@ -164,13 +177,12 @@ class DuplicateDecisionAPITests(TestCase):
         )
         self.assertEqual(res_priv.status_code, 404)
 
-        # Report public-public pair -> 201, safe fields only (no department_ids, no actor_id, no faculty_profile_id)
         res_ok = self.client.post(
             "/api/v1/publications/duplicate-decisions/report/",
             {
                 "publication_a_id": str(self.pub_ce_a.id),
                 "publication_b_id": str(self.pub_ce_b.id),
-                "notes": "Looks like same paper",
+                "notes": "Admin-reported duplicate",
                 "department_ids": [str(self.dept_it.id)],  # ignored!
                 "decision": "CONFIRMED_DISTINCT",  # ignored!
             },
@@ -178,14 +190,11 @@ class DuplicateDecisionAPITests(TestCase):
         )
         self.assertEqual(res_ok.status_code, 201)
         self.assertEqual(res_ok.data["decision"], DuplicateDecision.NEEDS_REVIEW)
-        self.assertNotIn("notes", res_ok.data)
         self.assertNotIn("department_ids", res_ok.data)
-        self.assertNotIn("decision_history", res_ok.data)
-        self.assertNotIn("faculty_profile_id", str(res_ok.data))
+        self.assertNotIn("actor_id", str(res_ok.data))
         dec_id = res_ok.data["id"]
 
-        # Admin-entered notes must NOT leak to faculty via GET /my/, while admin still sees them
-        self.client.force_authenticate(user=self.ce_admin)
+        # Admin-entered notes remain visible to admin, never leaked to faculty
         defer_res = self.client.post(
             f"/api/v1/publications/duplicate-decisions/{dec_id}/defer/",
             {"expected_decision": "NEEDS_REVIEW", "notes": "INTERNAL_ADMIN_CONFIDENTIAL_NOTE"},
@@ -193,10 +202,10 @@ class DuplicateDecisionAPITests(TestCase):
         )
         self.assertEqual(defer_res.status_code, 200)
         self.assertEqual(defer_res.data["notes"], "INTERNAL_ADMIN_CONFIDENTIAL_NOTE")
-        self.client.force_authenticate(user=self.ce_user)
 
-        # Report involving own private/removed publication + public publication -> 201
-        res_own_priv = self.client.post(
+        # Cross-repository decision involving CE faculty's historical private/removed pub (reported by SUPER_ADMIN)
+        self.client.force_authenticate(user=self.super_admin)
+        res_super_report = self.client.post(
             "/api/v1/publications/duplicate-decisions/report/",
             {
                 "publication_a_id": str(self.pub_ce_private.id),
@@ -204,7 +213,7 @@ class DuplicateDecisionAPITests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(res_own_priv.status_code, 201)
+        self.assertEqual(res_super_report.status_code, 201)
 
         # Admin-reported IT-only decision must NOT appear in CE faculty's /my/
         it_pub2 = _pub("Another IT Public Paper", venue="IEEE TSG")
@@ -214,15 +223,19 @@ class DuplicateDecisionAPITests(TestCase):
             actor_user=self.it_admin,
         )
 
+        # 3 & 4. Faculty GET /my/ still returns eligible detections with full privacy protections
+        self.client.force_authenticate(user=self.ce_user)
         res_my = self.client.get("/api/v1/publications/duplicate-decisions/my/")
         self.assertEqual(res_my.status_code, 200)
         for row in res_my.data["results"]:
             self.assertNotIn("notes", row)
             self.assertNotIn("decision_history", row)
+            self.assertNotIn("department_ids", row)
         self.assertNotIn("INTERNAL_ADMIN_CONFIDENTIAL_NOTE", str(res_my.data))
+        self.assertNotIn("faculty_profile_id", str(res_my.data))
         my_ids = {r["id"] for r in res_my.data["results"]}
         self.assertIn(dec_id, my_ids)
-        self.assertIn(res_own_priv.data["id"], my_ids)
+        self.assertIn(res_super_report.data["id"], my_ids)
         self.assertNotIn(str(it_dec.id), my_ids)
 
         # Faculty is forbidden from all admin endpoints

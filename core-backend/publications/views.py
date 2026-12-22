@@ -865,17 +865,12 @@ class FacultyDuplicateDecisionListView(generics.ListAPIView):
 
 
 class DuplicateDecisionReportView(APIView):
-    """Report a candidate duplicate pair for FACULTY, DEPT_ADMIN, or SUPER_ADMIN."""
+    """Report a candidate duplicate pair (DEPT_ADMIN or SUPER_ADMIN only)."""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsDeptAdminOrSuperAdmin]
 
     def post(self, request):
         user = request.user
-        if user.role not in (UserRole.FACULTY, UserRole.DEPT_ADMIN, UserRole.SUPER_ADMIN):
-            return Response(status=status.HTTP_403_FORBIDDEN)
-        if user.role == UserRole.DEPT_ADMIN and user.department_id is None:
-            return Response(status=status.HTTP_403_FORBIDDEN)
-
         serializer = DuplicateReportInputSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         pub_a_id = serializer.validated_data["publication_a_id"]
@@ -892,13 +887,8 @@ class DuplicateDecisionReportView(APIView):
             actor_user=user,
             notes=serializer.validated_data["notes"],
         )
-        serializer_cls = (
-            FacultyDuplicateDecisionSerializer
-            if user.role == UserRole.FACULTY
-            else AdminDuplicateDecisionDetailSerializer
-        )
         return Response(
-            serializer_cls(decision_obj, context={"request": request}).data,
+            AdminDuplicateDecisionDetailSerializer(decision_obj, context={"request": request}).data,
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 

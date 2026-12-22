@@ -102,7 +102,7 @@ export default function FacultyWorkspacePage() {
     { id: "publications", label: "My Publications" },
     { id: "manual", label: "Manual Submit & Enrich" },
     { id: "discovery", label: "Discovery Import" },
-    { id: "duplicates", label: "Duplicate Reports" },
+    { id: "duplicates", label: "Potential Duplicates" },
     { id: "profile", label: "Profile Settings" },
   ];
 

@@ -332,12 +332,6 @@ export const duplicateDecisionsApi = {
     apiRequest(`/publications/duplicate-decisions/${toQueryString(params)}`, { auth: true }),
   myList: (params = {}) =>
     apiRequest(`/publications/duplicate-decisions/my/${toQueryString(params)}`, { auth: true }),
-  report: (payload) =>
-    apiRequest("/publications/duplicate-decisions/report/", {
-      method: "POST",
-      body: payload,
-      auth: true,
-    }),
   getDetail: (id) =>
     apiRequest(`/publications/duplicate-decisions/${id}/`, { auth: true }),
   confirmDistinct: (id, payload) =>
