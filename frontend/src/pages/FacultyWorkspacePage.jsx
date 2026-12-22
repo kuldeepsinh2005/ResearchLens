@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { facultyApi } from "../api/client.js";
 import AlertBanner from "../components/AlertBanner.jsx";
 import DiscoveryImportTab from "../components/faculty/DiscoveryImportTab.jsx";
+import FacultyDuplicateReviewTab from "../components/faculty/FacultyDuplicateReviewTab.jsx";
 import ManualSubmitTab from "../components/faculty/ManualSubmitTab.jsx";
 import MyPublicationsTab from "../components/faculty/MyPublicationsTab.jsx";
 
@@ -101,6 +102,7 @@ export default function FacultyWorkspacePage() {
     { id: "publications", label: "My Publications" },
     { id: "manual", label: "Manual Submit & Enrich" },
     { id: "discovery", label: "Discovery Import" },
+    { id: "duplicates", label: "Duplicate Reports" },
     { id: "profile", label: "Profile Settings" },
   ];
 
@@ -139,6 +141,7 @@ export default function FacultyWorkspacePage() {
       {activeTab === "discovery" && (
         <DiscoveryImportTab onImported={() => {}} />
       )}
+      {activeTab === "duplicates" && <FacultyDuplicateReviewTab />}
       {activeTab === "profile" && (
         <div className="max-w-2xl bg-white rounded-xl border border-slate-200 p-6 space-y-5">
           <AlertBanner message={profileErr} onDismiss={() => setProfileErr("")} />
