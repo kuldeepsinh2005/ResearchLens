@@ -178,10 +178,22 @@ class DuplicateDecisionAPITests(TestCase):
         )
         self.assertEqual(res_ok.status_code, 201)
         self.assertEqual(res_ok.data["decision"], DuplicateDecision.NEEDS_REVIEW)
+        self.assertNotIn("notes", res_ok.data)
         self.assertNotIn("department_ids", res_ok.data)
         self.assertNotIn("decision_history", res_ok.data)
         self.assertNotIn("faculty_profile_id", str(res_ok.data))
         dec_id = res_ok.data["id"]
+
+        # Admin-entered notes must NOT leak to faculty via GET /my/, while admin still sees them
+        self.client.force_authenticate(user=self.ce_admin)
+        defer_res = self.client.post(
+            f"/api/v1/publications/duplicate-decisions/{dec_id}/defer/",
+            {"expected_decision": "NEEDS_REVIEW", "notes": "INTERNAL_ADMIN_CONFIDENTIAL_NOTE"},
+            format="json",
+        )
+        self.assertEqual(defer_res.status_code, 200)
+        self.assertEqual(defer_res.data["notes"], "INTERNAL_ADMIN_CONFIDENTIAL_NOTE")
+        self.client.force_authenticate(user=self.ce_user)
 
         # Report involving own private/removed publication + public publication -> 201
         res_own_priv = self.client.post(
@@ -204,6 +216,10 @@ class DuplicateDecisionAPITests(TestCase):
 
         res_my = self.client.get("/api/v1/publications/duplicate-decisions/my/")
         self.assertEqual(res_my.status_code, 200)
+        for row in res_my.data["results"]:
+            self.assertNotIn("notes", row)
+            self.assertNotIn("decision_history", row)
+        self.assertNotIn("INTERNAL_ADMIN_CONFIDENTIAL_NOTE", str(res_my.data))
         my_ids = {r["id"] for r in res_my.data["results"]}
         self.assertIn(dec_id, my_ids)
         self.assertIn(res_own_priv.data["id"], my_ids)

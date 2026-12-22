@@ -546,9 +546,6 @@ export default function FacultyDuplicateReviewTab() {
                           item.publication_b_exists
                         )}
                       </div>
-                      {item.notes && (
-                        <div className="text-xs text-slate-600">Note: {item.notes}</div>
-                      )}
                       <div className="text-[11px] text-slate-500">
                         Updated: {formatTimestamp(item.updated_at)}
                       </div>

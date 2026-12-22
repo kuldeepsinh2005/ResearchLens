@@ -1343,7 +1343,7 @@ class AdminDuplicateDecisionDetailSerializer(AdminDuplicateDecisionListSerialize
 
 
 class FacultyDuplicateDecisionSerializer(serializers.ModelSerializer):
-    """Read-only faculty-safe view of a duplicate decision (no department_ids, actor_id, or history)."""
+    """Read-only faculty-safe view of a duplicate decision (no notes, department_ids, actor_id, or history)."""
 
     publication_a_exists = serializers.SerializerMethodField()
     publication_b_exists = serializers.SerializerMethodField()
@@ -1360,7 +1360,6 @@ class FacultyDuplicateDecisionSerializer(serializers.ModelSerializer):
             "publication_b_exists",
             "decision",
             "workflow_status",
-            "notes",
             "created_at",
             "updated_at",
             "evidence_snapshot",
