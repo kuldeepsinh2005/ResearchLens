@@ -227,6 +227,7 @@ class RepositoryDuplicateScanTests(TestCase):
             limit=2,
             scan_run_id=run_id,
             scan_started_at=started_at,
+            continuation_token=batch1["continuation_token"],
         )
         self.assertEqual(batch2["scanned_count"], 2)
         self.assertTrue(batch2["has_more"])
@@ -237,6 +238,7 @@ class RepositoryDuplicateScanTests(TestCase):
             limit=2,
             scan_run_id=run_id,
             scan_started_at=started_at,
+            continuation_token=batch2["continuation_token"],
         )
         self.assertEqual(batch3["scanned_count"], 1)
         self.assertFalse(batch3["has_more"])
@@ -469,6 +471,7 @@ class RepositoryDuplicateScanTests(TestCase):
             limit=1,
             scan_run_id=run_id,
             scan_started_at=started_at,
+            continuation_token=batch1["continuation_token"],
         )
         self.assertEqual(batch2["last_processed_id"], str(high_pub.id))
         self.assertEqual(batch2["pairs_evaluated"], 0)
@@ -530,6 +533,178 @@ class RepositoryDuplicateScanTests(TestCase):
         self.assertNotIn("SECRET_SQL_CREDENTIAL_OR_STACK_DETAIL", str(res["errors"]))
         self.assertNotIn("internal db row missing", str(res["errors"]))
         self.assertEqual(PublicationDuplicateDecision.objects.count(), 1)
+
+    def test_incremental_scan_ownership_lower_only_higher_only_and_both_updated(self):
+        base_time = datetime.now(timezone.utc)
+        cutoff = base_time - timedelta(minutes=5)
+        old_time = base_time - timedelta(hours=2)
+        new_time = base_time - timedelta(minutes=1)
+
+        pub_1 = _make_pub("Incremental Ownership Biometrics Paper", authors=["Alice Patel"])
+        pub_2 = _make_pub("Incremental Ownership Biometrics Paper", authors=["Alice Patel"])
+        low_pub, high_pub = (pub_1, pub_2) if str(pub_1.id) < str(pub_2.id) else (pub_2, pub_1)
+
+        # Case 1: Only lower UUID updated within incremental window -> lower UUID owns pair
+        Publication.objects.filter(pk=low_pub.id).update(created_at=old_time, updated_at=new_time)
+        Publication.objects.filter(pk=high_pub.id).update(created_at=old_time, updated_at=old_time)
+        res_low = scan_repository_duplicates(
+            limit=50, updated_after=cutoff, scan_started_at=base_time
+        )
+        self.assertEqual(res_low["scanned_count"], 1)
+        self.assertEqual(res_low["pairs_evaluated"], 1)
+        self.assertEqual(res_low["created_count"], 1)
+
+        # Case 2: Only higher UUID updated within incremental window -> higher UUID owns pair
+        PublicationDuplicateDecision.objects.all().delete()
+        Publication.objects.filter(pk=low_pub.id).update(updated_at=old_time)
+        Publication.objects.filter(pk=high_pub.id).update(updated_at=new_time)
+        res_high = scan_repository_duplicates(
+            limit=50, updated_after=cutoff, scan_started_at=base_time
+        )
+        self.assertEqual(res_high["scanned_count"], 1)
+        self.assertEqual(res_high["pairs_evaluated"], 1)
+        self.assertEqual(res_high["created_count"], 1)
+
+        # Case 3: Both updated within incremental window -> lower UUID owns pair across batches
+        PublicationDuplicateDecision.objects.all().delete()
+        Publication.objects.filter(pk__in=[low_pub.id, high_pub.id]).update(updated_at=new_time)
+        b1 = scan_repository_duplicates(
+            limit=1, updated_after=cutoff, scan_started_at=base_time
+        )
+        self.assertEqual(b1["last_processed_id"], str(low_pub.id))
+        self.assertEqual(b1["pairs_evaluated"], 1)
+        self.assertEqual(b1["created_count"], 1)
+
+        b2 = scan_repository_duplicates(
+            after_id=b1["next_cursor"],
+            limit=1,
+            updated_after=cutoff,
+            scan_run_id=b1["scan_run_id"],
+            scan_started_at=b1["scan_started_at"],
+            continuation_token=b1["continuation_token"],
+        )
+        self.assertEqual(b2["last_processed_id"], str(high_pub.id))
+        self.assertEqual(b2["pairs_evaluated"], 0)
+        self.assertEqual(b2["created_count"], 0)
+        self.assertEqual(b2["refreshed_count"], 0)
+
+    def test_continuation_rejects_omitted_changed_or_introduced_updated_after(self):
+        _make_pub("TokenCheck Paper A", authors=["Alice Patel"])
+        _make_pub("TokenCheck Paper B", authors=["Alice Patel"])
+        base_time = datetime.now(timezone.utc)
+        cutoff = (base_time - timedelta(hours=1)).isoformat()
+        changed_cutoff = (base_time - timedelta(minutes=30)).isoformat()
+
+        # Start incremental scan
+        inc_b1 = scan_repository_duplicates(
+            limit=1, updated_after=cutoff, scan_started_at=base_time.isoformat()
+        )
+        self.assertTrue(inc_b1["has_more"])
+
+        # 4. Omitting updated_after on continuation of incremental scan -> rejected
+        with self.assertRaises(ValidationError) as ctx_omit:
+            scan_repository_duplicates(
+                after_id=inc_b1["next_cursor"],
+                limit=1,
+                scan_run_id=inc_b1["scan_run_id"],
+                scan_started_at=inc_b1["scan_started_at"],
+                continuation_token=inc_b1["continuation_token"],
+            )
+        self.assertIn("updated_after", ctx_omit.exception.detail)
+
+        # 5. Changing updated_after on continuation of incremental scan -> rejected
+        with self.assertRaises(ValidationError) as ctx_change:
+            scan_repository_duplicates(
+                after_id=inc_b1["next_cursor"],
+                limit=1,
+                updated_after=changed_cutoff,
+                scan_run_id=inc_b1["scan_run_id"],
+                scan_started_at=inc_b1["scan_started_at"],
+                continuation_token=inc_b1["continuation_token"],
+            )
+        self.assertIn("updated_after", ctx_change.exception.detail)
+
+        # 6. Introducing updated_after on continuation of full scan -> rejected
+        full_b1 = scan_repository_duplicates(limit=1, scan_started_at=base_time.isoformat())
+        with self.assertRaises(ValidationError) as ctx_intro:
+            scan_repository_duplicates(
+                after_id=full_b1["next_cursor"],
+                limit=1,
+                updated_after=cutoff,
+                scan_run_id=full_b1["scan_run_id"],
+                scan_started_at=full_b1["scan_started_at"],
+                continuation_token=full_b1["continuation_token"],
+            )
+        self.assertIn("updated_after", ctx_intro.exception.detail)
+
+        # Missing or tampered continuation_token -> rejected
+        with self.assertRaises(ValidationError) as ctx_missing:
+            scan_repository_duplicates(
+                after_id=full_b1["next_cursor"],
+                limit=1,
+                scan_run_id=full_b1["scan_run_id"],
+                scan_started_at=full_b1["scan_started_at"],
+            )
+        self.assertIn("continuation_token", ctx_missing.exception.detail)
+
+        with self.assertRaises(ValidationError) as ctx_tampered:
+            scan_repository_duplicates(
+                after_id=full_b1["next_cursor"],
+                limit=1,
+                scan_run_id=full_b1["scan_run_id"],
+                scan_started_at=full_b1["scan_started_at"],
+                continuation_token="tampered.invalid.token",
+            )
+        self.assertIn("continuation_token", ctx_tampered.exception.detail)
+
+    def test_continuation_enforces_matching_dry_run_flag(self):
+        _make_pub("DryRunFlag Paper A", authors=["Alice Patel"])
+        _make_pub("DryRunFlag Paper B", authors=["Alice Patel"])
+        base_time = datetime.now(timezone.utc).isoformat()
+
+        # First batch dry_run=True
+        dry_b1 = scan_repository_duplicates(limit=1, dry_run=True, scan_started_at=base_time)
+        self.assertTrue(dry_b1["has_more"])
+
+        # Continuation switching dry_run=True -> dry_run=False -> rejected
+        with self.assertRaises(ValidationError) as ctx_tf:
+            scan_repository_duplicates(
+                after_id=dry_b1["next_cursor"],
+                limit=1,
+                dry_run=False,
+                scan_run_id=dry_b1["scan_run_id"],
+                scan_started_at=dry_b1["scan_started_at"],
+                continuation_token=dry_b1["continuation_token"],
+            )
+        self.assertIn("dry_run", ctx_tf.exception.detail)
+
+        # Matching dry_run=True -> dry_run=True -> accepted
+        dry_b2 = scan_repository_duplicates(
+            after_id=dry_b1["next_cursor"],
+            limit=1,
+            dry_run=True,
+            scan_run_id=dry_b1["scan_run_id"],
+            scan_started_at=dry_b1["scan_started_at"],
+            continuation_token=dry_b1["continuation_token"],
+        )
+        self.assertFalse(dry_b2["has_more"])
+        self.assertTrue(dry_b2["dry_run"])
+
+        # First batch dry_run=False
+        live_b1 = scan_repository_duplicates(limit=1, dry_run=False, scan_started_at=base_time)
+        self.assertTrue(live_b1["has_more"])
+
+        # Continuation switching dry_run=False -> dry_run=True -> rejected
+        with self.assertRaises(ValidationError) as ctx_ft:
+            scan_repository_duplicates(
+                after_id=live_b1["next_cursor"],
+                limit=1,
+                dry_run=True,
+                scan_run_id=live_b1["scan_run_id"],
+                scan_started_at=live_b1["scan_started_at"],
+                continuation_token=live_b1["continuation_token"],
+            )
+        self.assertIn("dry_run", ctx_ft.exception.detail)
 
 
 class RepositoryDuplicateScanConcurrencyTests(TransactionTestCase):

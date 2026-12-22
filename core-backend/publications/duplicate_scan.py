@@ -6,6 +6,15 @@ pagination, immutable `scan_started_at` boundaries, strict dry-run mode, and exp
 automated scan provenance (`reported_by=None`, `origin="REPOSITORY_SCAN"`).
 
 No Redis, Celery, background workers, offset pagination, or new database tables.
+
+Known limitation (accepted MVP trade-off):
+    Per-source candidate retrieval uses the existing `MAX_CANDIDATES = 100` database-level
+    limit from `duplicate_engine.py`. Because candidate retrieval is bounded and may be
+    asymmetric above 100 hits, lower-UUID pair ownership can miss a pair when the higher-UUID
+    publication retrieves the lower-UUID publication but the lower-UUID publication does not
+    retrieve the higher-UUID publication within its top-100 candidates. Repository-wide
+    duplicate discovery is therefore bounded and best-effort rather than mathematically
+    exhaustive.
 """
 
 from __future__ import annotations
@@ -15,6 +24,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from django.core import signing
 from django.db import IntegrityError
 from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import NotFound, ValidationError
@@ -36,6 +46,7 @@ DEFAULT_SCAN_BATCH_SIZE = 50
 MAX_SCAN_BATCH_SIZE = 200
 MAX_DRY_RUN_PREVIEW_ITEMS = 50
 MAX_SCAN_ERRORS = 50
+_CONTINUATION_TOKEN_SALT = "publications.duplicate_scan.v1"
 
 _MATCHING_TIERS = (
     "EXACT_DOI_MATCH",
@@ -102,6 +113,70 @@ def _publication_to_candidate_dict(pub: Publication) -> dict[str, Any]:
     }
 
 
+def _sign_continuation_token(
+    *,
+    scan_run_id: str,
+    scan_started_at: str,
+    updated_after: str | None,
+    dry_run: bool,
+) -> str:
+    payload = {
+        "scan_run_id": scan_run_id,
+        "scan_started_at": scan_started_at,
+        "updated_after": updated_after,
+        "dry_run": dry_run,
+    }
+    return signing.dumps(payload, salt=_CONTINUATION_TOKEN_SALT, compress=False)
+
+
+def _verify_continuation_token(
+    token: Any,
+    *,
+    scan_run_id: str,
+    scan_started_at: str,
+    updated_after: str | None,
+    dry_run: bool,
+) -> None:
+    if not isinstance(token, str) or not token.strip():
+        raise ValidationError(
+            {"continuation_token": "continuation_token is required when continuing a scan with after_id."}
+        )
+    try:
+        payload = signing.loads(token.strip(), salt=_CONTINUATION_TOKEN_SALT)
+    except signing.BadSignature as exc:
+        raise ValidationError(
+            {"continuation_token": "Invalid or tampered continuation_token."}
+        ) from exc
+    if not isinstance(payload, dict):
+        raise ValidationError({"continuation_token": "Invalid continuation_token payload."})
+
+    errors: dict[str, str] = {}
+    if payload.get("scan_run_id") != scan_run_id:
+        errors["scan_run_id"] = "scan_run_id does not match the original scan run."
+    if payload.get("scan_started_at") != scan_started_at:
+        errors["scan_started_at"] = "scan_started_at does not match the original scan boundary."
+    if payload.get("updated_after") != updated_after:
+        if payload.get("updated_after") is None and updated_after is not None:
+            errors["updated_after"] = (
+                "updated_after cannot be introduced on a continuation of a full scan."
+            )
+        elif payload.get("updated_after") is not None and updated_after is None:
+            errors["updated_after"] = (
+                "updated_after is required when continuing an incremental scan."
+            )
+        else:
+            errors["updated_after"] = (
+                "updated_after must match the original scan value across continuation batches."
+            )
+    token_dry_run = payload.get("dry_run")
+    if not isinstance(token_dry_run, bool) or token_dry_run is not dry_run:
+        errors["dry_run"] = (
+            "dry_run must match the original scan mode across continuation batches."
+        )
+    if errors:
+        raise ValidationError(errors)
+
+
 def scan_repository_duplicates(
     *,
     after_id: Any = None,
@@ -109,6 +184,7 @@ def scan_repository_duplicates(
     updated_after: Any = None,
     scan_started_at: Any = None,
     scan_run_id: Any = None,
+    continuation_token: Any = None,
     dry_run: bool = False,
     initiated_by_user=None,
 ) -> dict[str, Any]:
@@ -125,6 +201,8 @@ def scan_repository_duplicates(
 
     parsed_run_uuid = _parse_uuid_param(scan_run_id, "scan_run_id")
     parsed_scan_started = _parse_datetime_param(scan_started_at, "scan_started_at")
+    updated_after_dt = _parse_datetime_param(updated_after, "updated_after")
+    updated_after_iso = updated_after_dt.isoformat() if updated_after_dt else None
 
     # Continuation batches must preserve the original scan metadata — never silently regenerate.
     if after_uuid is not None:
@@ -137,6 +215,10 @@ def scan_repository_duplicates(
             missing_meta["scan_started_at"] = (
                 "scan_started_at is required when continuing a scan with after_id."
             )
+        if not isinstance(continuation_token, str) or not continuation_token.strip():
+            missing_meta["continuation_token"] = (
+                "continuation_token is required when continuing a scan with after_id."
+            )
         if missing_meta:
             raise ValidationError(missing_meta)
 
@@ -145,8 +227,23 @@ def scan_repository_duplicates(
 
     scan_started_dt = parsed_scan_started or datetime.now(timezone.utc)
     scan_started_iso = scan_started_dt.isoformat()
-    updated_after_dt = _parse_datetime_param(updated_after, "updated_after")
-    updated_after_iso = updated_after_dt.isoformat() if updated_after_dt else None
+
+    if after_uuid is not None:
+        _verify_continuation_token(
+            continuation_token,
+            scan_run_id=scan_run_id_str,
+            scan_started_at=scan_started_iso,
+            updated_after=updated_after_iso,
+            dry_run=dry_run,
+        )
+        active_token = continuation_token.strip()
+    else:
+        active_token = _sign_continuation_token(
+            scan_run_id=scan_run_id_str,
+            scan_started_at=scan_started_iso,
+            updated_after=updated_after_iso,
+            dry_run=dry_run,
+        )
 
     qs = (
         Publication.objects.prefetch_related("authors")
@@ -317,6 +414,7 @@ def scan_repository_duplicates(
     return {
         "scan_run_id": scan_run_id_str,
         "scan_started_at": scan_started_iso,
+        "continuation_token": active_token,
         "dry_run": dry_run,
         "limit": batch_size,
         "after_id": str(after_uuid) if after_uuid is not None else None,
