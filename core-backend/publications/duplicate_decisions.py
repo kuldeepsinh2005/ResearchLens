@@ -86,7 +86,12 @@ def _serialize_safe_pub_snapshot(pub: Publication) -> dict[str, Any]:
     }
 
 
-def build_safe_evidence_snapshot(pub_a: Publication, pub_b: Publication) -> dict[str, Any]:
+def build_safe_evidence_snapshot(
+    pub_a: Publication,
+    pub_b: Publication,
+    *,
+    discovery_metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Evaluate a pair via the centralized engine and return a public/admin-safe snapshot."""
     pub_a_dict = {
         "title": pub_a.title,
@@ -114,7 +119,7 @@ def build_safe_evidence_snapshot(pub_a: Publication, pub_b: Publication) -> dict
     }
     pair_eval = evaluate_publication_pair(pub_a_dict, pub_b)
     comparison = build_comparison_evidence(pub_a_dict, pub_b_dict, pair_eval)
-    return {
+    snapshot = {
         "pair_tier": pair_eval["tier"],
         "safe_to_reuse": pair_eval["safe_to_reuse"],
         "requires_review": pair_eval["requires_review"],
@@ -124,6 +129,9 @@ def build_safe_evidence_snapshot(pub_a: Publication, pub_b: Publication) -> dict
         "publication_a": _serialize_safe_pub_snapshot(pub_a),
         "publication_b": _serialize_safe_pub_snapshot(pub_b),
     }
+    if discovery_metadata:
+        snapshot["discovery"] = dict(discovery_metadata)
+    return snapshot
 
 
 def collect_department_ids(*publications: Publication) -> list[str]:
@@ -283,16 +291,68 @@ def resolve_canonical_chain(start_id) -> tuple[str, str | None]:
         current = next_id
 
 
+def _build_discovery_metadata(
+    *,
+    discovery_origin: str,
+    scan_run_id: str | None = None,
+    scan_started_at: str | None = None,
+    initiated_by_user=None,
+) -> dict[str, Any]:
+    if discovery_origin == "REPOSITORY_SCAN":
+        return {
+            "origin": "REPOSITORY_SCAN",
+            "scan_run_id": scan_run_id,
+            "scan_started_at": scan_started_at,
+            "initiated_by_role": (
+                getattr(initiated_by_user, "role", None)
+                if initiated_by_user is not None
+                else "SYSTEM"
+            ),
+        }
+    return {"origin": "MANUAL_REPORT"}
+
+
 def report_duplicate_pair(
     *,
     publication_a_id,
     publication_b_id,
-    actor_user,
+    actor_user=None,
     notes: str = "",
+    discovery_origin: str = "MANUAL_REPORT",
+    scan_run_id: str | None = None,
+    scan_started_at: str | None = None,
+    initiated_by_user=None,
 ) -> tuple[PublicationDuplicateDecision, bool]:
-    """Create or annotate a duplicate-review pair without overwriting admin decisions."""
+    """Create or annotate a duplicate-review pair without overwriting admin decisions.
+
+    Supports both manual reports (`discovery_origin="MANUAL_REPORT"`) and automated
+    repository scans (`discovery_origin="REPOSITORY_SCAN"`). Automated discovery sets
+    `reported_by=None`, preserves existing manual provenance, and never modifies
+    DEFERRED or RESOLVED decisions.
+    """
+    is_scan = discovery_origin == "REPOSITORY_SCAN"
     low_uuid, high_uuid = canonicalize_pair_uuids(publication_a_id, publication_b_id)
     clean_notes = (notes or "").strip()
+    effective_actor = None if is_scan else actor_user
+    discovery_meta = _build_discovery_metadata(
+        discovery_origin=discovery_origin,
+        scan_run_id=scan_run_id,
+        scan_started_at=scan_started_at,
+        initiated_by_user=initiated_by_user,
+    )
+    history_extra: dict[str, Any] = {"source": discovery_origin}
+    if is_scan:
+        history_extra.update(
+            {
+                "actor_role": "SYSTEM",
+                "scan_run_id": scan_run_id,
+                "scan_started_at": scan_started_at,
+                "initiated_by_id": (
+                    str(initiated_by_user.id) if initiated_by_user is not None else None
+                ),
+                "initiated_by_role": discovery_meta["initiated_by_role"],
+            }
+        )
 
     with transaction.atomic():
         locked_pubs = _lock_publications_ordered({str(low_uuid), str(high_uuid)})
@@ -303,7 +363,9 @@ def report_duplicate_pair(
 
         existing = _lock_pair_decision(low_uuid, high_uuid)
         if existing is None:
-            evidence_snapshot = build_safe_evidence_snapshot(pub_a, pub_b)
+            evidence_snapshot = build_safe_evidence_snapshot(
+                pub_a, pub_b, discovery_metadata=discovery_meta
+            )
             dept_ids = collect_department_ids(pub_a, pub_b)
             candidate_obj = PublicationDuplicateDecision(
                 publication_a=pub_a,
@@ -316,15 +378,16 @@ def report_duplicate_pair(
                 evidence_snapshot=evidence_snapshot,
                 decision_history=[],
                 notes=clean_notes,
-                reported_by=actor_user,
+                reported_by=effective_actor,
             )
             candidate_obj.decision_history = append_history_entry(
                 candidate_obj,
-                action="REPORT_RECEIVED",
+                action="SCAN_DISCOVERED" if is_scan else "REPORT_RECEIVED",
                 to_decision=DuplicateDecision.NEEDS_REVIEW,
                 to_status=DuplicateWorkflowStatus.PENDING,
-                actor_user=actor_user,
+                actor_user=effective_actor,
                 notes=clean_notes,
+                extra=history_extra,
             )
             try:
                 with transaction.atomic():
@@ -338,19 +401,58 @@ def report_duplicate_pair(
                     raise
 
         if existing.workflow_status == DuplicateWorkflowStatus.PENDING:
+            old_snap = (
+                existing.evidence_snapshot
+                if isinstance(existing.evidence_snapshot, dict)
+                else {}
+            )
+            # Preserve existing manual-report provenance when a scan refreshes evidence.
+            preserved_discovery = old_snap.get("discovery")
+            if is_scan and (
+                (isinstance(preserved_discovery, dict) and preserved_discovery.get("origin") == "MANUAL_REPORT")
+                or existing.reported_by_id is not None
+            ):
+                effective_discovery = (
+                    preserved_discovery
+                    if isinstance(preserved_discovery, dict)
+                    else {"origin": "MANUAL_REPORT"}
+                )
+            else:
+                effective_discovery = discovery_meta
+
+            new_snap = build_safe_evidence_snapshot(
+                pub_a, pub_b, discovery_metadata=effective_discovery
+            )
+            evidence_changed = (
+                old_snap.get("pair_tier") != new_snap.get("pair_tier")
+                or old_snap.get("evidence") != new_snap.get("evidence")
+            )
             update_fields = ["evidence_snapshot", "department_ids", "updated_at"]
-            existing.evidence_snapshot = build_safe_evidence_snapshot(pub_a, pub_b)
+            existing.evidence_snapshot = new_snap
             existing.department_ids = _merge_department_ids(
                 existing.department_ids, collect_department_ids(pub_a, pub_b)
             )
-            if _should_append_report_event(existing, actor_user=actor_user, notes=clean_notes):
+            if is_scan:
+                if evidence_changed:
+                    existing.decision_history = append_history_entry(
+                        existing,
+                        action="SCAN_REFRESHED",
+                        to_decision=existing.decision,
+                        to_status=existing.workflow_status,
+                        actor_user=None,
+                        notes=clean_notes,
+                        extra=history_extra,
+                    )
+                    update_fields.append("decision_history")
+            elif _should_append_report_event(existing, actor_user=effective_actor, notes=clean_notes):
                 existing.decision_history = append_history_entry(
                     existing,
                     action="REPORT_RECEIVED",
                     to_decision=existing.decision,
                     to_status=existing.workflow_status,
-                    actor_user=actor_user,
+                    actor_user=effective_actor,
                     notes=clean_notes,
+                    extra=history_extra,
                 )
                 update_fields.append("decision_history")
             if clean_notes:
@@ -360,14 +462,16 @@ def report_duplicate_pair(
             return existing, False
 
         # DEFERRED or RESOLVED: never overwrite decision, status, evidence, or decided_by.
-        if _should_append_report_event(existing, actor_user=actor_user, notes=clean_notes):
+        # Automated scans must not append history entries to deferred/resolved pairs.
+        if not is_scan and _should_append_report_event(existing, actor_user=effective_actor, notes=clean_notes):
             existing.decision_history = append_history_entry(
                 existing,
                 action="REPORT_RECEIVED",
                 to_decision=existing.decision,
                 to_status=existing.workflow_status,
-                actor_user=actor_user,
+                actor_user=effective_actor,
                 notes=clean_notes,
+                extra=history_extra,
             )
             existing.save(update_fields=["decision_history", "updated_at"])
         return existing, False

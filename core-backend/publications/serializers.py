@@ -1125,6 +1125,15 @@ def _sanitize_comparison(raw_comparison: dict | None) -> dict | None:
     }
 
 
+_ALLOWED_DISCOVERY_KEYS = ("origin", "scan_run_id", "scan_started_at", "initiated_by_role")
+
+
+def _sanitize_discovery_metadata(raw_discovery) -> dict | None:
+    if not isinstance(raw_discovery, dict):
+        return None
+    return {k: raw_discovery[k] for k in _ALLOWED_DISCOVERY_KEYS if k in raw_discovery}
+
+
 def _sanitize_evidence_snapshot(raw_snapshot: dict | None) -> dict:
     """Strictly allowlist safe bibliographic and matching fields; strip all internal IDs/states."""
     if not isinstance(raw_snapshot, dict):
@@ -1136,7 +1145,7 @@ def _sanitize_evidence_snapshot(raw_snapshot: dict | None) -> dict:
         else {}
     )
     safe_comparison = _sanitize_comparison(raw_snapshot.get("comparison"))
-    return {
+    out = {
         "pair_tier": raw_snapshot.get("pair_tier"),
         "safe_to_reuse": raw_snapshot.get("safe_to_reuse"),
         "requires_review": raw_snapshot.get("requires_review"),
@@ -1147,6 +1156,10 @@ def _sanitize_evidence_snapshot(raw_snapshot: dict | None) -> dict:
         "publication_a": _sanitize_pub_snapshot(raw_snapshot.get("publication_a")),
         "publication_b": _sanitize_pub_snapshot(raw_snapshot.get("publication_b")),
     }
+    safe_discovery = _sanitize_discovery_metadata(raw_snapshot.get("discovery"))
+    if safe_discovery:
+        out["discovery"] = safe_discovery
+    return out
 
 
 def can_view_publication_for_comparison(user, pub: Publication | None) -> bool:
@@ -1270,6 +1283,9 @@ def _sanitize_decision_history(raw_history: list | None) -> list[dict]:
         }
         if "superseded_by_canonical_uuid" in entry:
             item["superseded_by_canonical_uuid"] = entry["superseded_by_canonical_uuid"]
+        for safe_prov_key in ("source", "scan_run_id", "scan_started_at", "initiated_by_role"):
+            if safe_prov_key in entry:
+                item[safe_prov_key] = entry[safe_prov_key]
         sanitized.append(item)
     return sanitized
 

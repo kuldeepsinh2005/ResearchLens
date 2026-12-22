@@ -1,0 +1,448 @@
+"""Phase 4A.5.3 tests: bounded, deterministic, idempotent repository-wide duplicate discovery."""
+
+from __future__ import annotations
+
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+from django.db import close_old_connections
+from django.test import TestCase, TransactionTestCase
+from rest_framework.exceptions import ValidationError
+
+from accounts.models import User, UserRole
+from departments.models import Department
+from faculty.models import FacultyProfile
+from publications.duplicate_decisions import (
+    confirm_distinct,
+    confirm_duplicate_and_merge,
+    defer_decision,
+    report_duplicate_pair,
+)
+from publications.duplicate_scan import (
+    MAX_DRY_RUN_PREVIEW_ITEMS,
+    MAX_SCAN_BATCH_SIZE,
+    scan_repository_duplicates,
+)
+from publications.models import (
+    ApprovalStatus,
+    DuplicateDecision,
+    DuplicateWorkflowStatus,
+    MetadataSource,
+    Publication,
+    PublicationAuthor,
+    PublicationDuplicateDecision,
+)
+from publications.serializers import AdminDuplicateDecisionDetailSerializer
+
+
+def _make_pub(
+    title: str,
+    *,
+    doi: str | None = None,
+    year: int = 2025,
+    venue: str = "COMS2",
+    authors: list[str] | None = None,
+) -> Publication:
+    pub = Publication.objects.create(
+        title=title,
+        doi=doi,
+        publication_year=year,
+        venue_name=venue,
+        metadata_source=MetadataSource.OPENALEX,
+    )
+    for idx, name in enumerate(authors or [], start=1):
+        PublicationAuthor.objects.create(
+            publication=pub,
+            author_name=name,
+            author_position=idx,
+            faculty=None,
+            approval_status=None,
+        )
+    return pub
+
+
+class RepositoryDuplicateScanTests(TestCase):
+    def setUp(self):
+        self.dept_ce = Department.objects.create(code="CE", name="Computer Engineering")
+        self.super_admin = User.objects.create_user(
+            email="scan.super@ddu.ac.in", password="Password123!", role=UserRole.SUPER_ADMIN
+        )
+        self.fac_user = User.objects.create_user(
+            email="scan.fac@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        self.fac_profile = FacultyProfile.objects.create(
+            user=self.fac_user,
+            department=self.dept_ce,
+            full_name="Alice Patel",
+            designation="Professor",
+        )
+
+    def _pair_decision(self, pub_x: Publication, pub_y: Publication) -> PublicationDuplicateDecision:
+        low, high = (pub_x.id, pub_y.id) if str(pub_x.id) < str(pub_y.id) else (pub_y.id, pub_x.id)
+        return PublicationDuplicateDecision.objects.get(
+            publication_a_uuid=low, publication_b_uuid=high
+        )
+
+    def test_discovers_exact_doi_strong_and_fuzzy_excludes_new_and_self(self):
+        # 1. Exact DOI match (bypass DB unique constraint via mock in evaluate_publication_pair)
+        pub_doi_a = _make_pub("Quantum Cryptography Methods", doi="10.1000/q-doi", authors=["Alice Patel"])
+        pub_doi_b = _make_pub("Quantum Cryptography Methods Revised", doi=None, authors=["Alice Patel"])
+
+        # 2. Strong bibliographic match (same normalized title, year, venue, exact authors)
+        pub_strong_a = _make_pub(
+            "Deep Learning for Network Intrusion Detection",
+            venue="IEEE Access",
+            authors=["Alice Patel", "Bob Mehta"],
+        )
+        pub_strong_b = _make_pub(
+            "deep learning for network intrusion detection!",
+            venue="IEEE Access",
+            authors=["Alice Patel", "Bob Mehta"],
+        )
+
+        # 3. Fuzzy duplicate candidate (reordered significant tokens)
+        pub_fuzzy_a = _make_pub(
+            "Behavioral Biometrics: A Comparison of Keystroke Dynamics and Mouse Trajectories for Bot Detection",
+            venue="CCIS",
+            authors=["Alice Patel"],
+        )
+        pub_fuzzy_b = _make_pub(
+            "Keystroke Dynamics vs Mouse Trajectories for Bot Detection: A Behavioral Biometrics Comparison",
+            venue="CCIS",
+            authors=["Alice Patel"],
+        )
+
+        # 4. Completely unrelated publication (NEW)
+        pub_unrelated = _make_pub(
+            "Agricultural Soil Moisture Telemetry Using LoRaWAN Sensors",
+            venue="Sensors Journal",
+            authors=["Charlie Shah"],
+        )
+
+        from publications.duplicate_engine import evaluate_publication_pair as real_eval
+
+        def _fake_eval(source_dict, cand_pub):
+            ids = {source_dict.get("title"), cand_pub.title}
+            if ids == {pub_doi_a.title, pub_doi_b.title}:
+                return {
+                    "tier": "EXACT_DOI_MATCH",
+                    "safe_to_reuse": True,
+                    "requires_review": False,
+                    "evidence": {"doi_match": "EXACT", "matched_rules": ["DOI_EXACT"]},
+                    "summary": "Exact DOI match (simulated).",
+                }
+            return real_eval(source_dict, cand_pub)
+
+        with patch("publications.duplicate_scan.evaluate_publication_pair", side_effect=_fake_eval):
+            result = scan_repository_duplicates(limit=50, initiated_by_user=self.super_admin)
+
+        self.assertEqual(result["scanned_count"], 7)
+        self.assertEqual(result["error_count"], 0)
+        self.assertFalse(result["has_more"])
+        self.assertIsNone(result["next_cursor"])
+
+        # Each matching pair recorded once, self and unrelated excluded
+        self.assertEqual(PublicationDuplicateDecision.objects.count(), 3)
+        self.assertFalse(
+            PublicationDuplicateDecision.objects.filter(
+                publication_a_uuid=pub_unrelated.id
+            ).exists()
+        )
+        self.assertFalse(
+            PublicationDuplicateDecision.objects.filter(
+                publication_b_uuid=pub_unrelated.id
+            ).exists()
+        )
+
+        strong_dec = self._pair_decision(pub_strong_a, pub_strong_b)
+        fuzzy_dec = self._pair_decision(pub_fuzzy_a, pub_fuzzy_b)
+        doi_dec = self._pair_decision(pub_doi_a, pub_doi_b)
+        self.assertEqual(strong_dec.decision, DuplicateDecision.NEEDS_REVIEW)
+        self.assertEqual(fuzzy_dec.decision, DuplicateDecision.NEEDS_REVIEW)
+        self.assertEqual(doi_dec.decision, DuplicateDecision.NEEDS_REVIEW)
+
+        # Automated discovery provenance check
+        self.assertIsNone(strong_dec.reported_by)
+        self.assertEqual(strong_dec.evidence_snapshot["discovery"]["origin"], "REPOSITORY_SCAN")
+        self.assertEqual(
+            strong_dec.evidence_snapshot["discovery"]["scan_run_id"], result["scan_run_id"]
+        )
+        self.assertEqual(
+            strong_dec.evidence_snapshot["discovery"]["scan_started_at"], result["scan_started_at"]
+        )
+        self.assertEqual(strong_dec.decision_history[0]["action"], "SCAN_DISCOVERED")
+        self.assertEqual(strong_dec.decision_history[0]["actor_role"], "SYSTEM")
+        self.assertEqual(
+            strong_dec.decision_history[0]["initiated_by_id"], str(self.super_admin.id)
+        )
+
+        # Serializer omits internal initiated_by_id and actor_id
+        detail = AdminDuplicateDecisionDetailSerializer(
+            strong_dec, context={"request": type("Req", (), {"user": self.super_admin})()}
+        ).data
+        self.assertNotIn("actor_id", str(detail))
+        self.assertNotIn("initiated_by_id", str(detail))
+
+    def test_cursor_validation_batching_stable_boundary_and_updated_after(self):
+        pubs = [
+            _make_pub(f"Keystroke Biometrics Paper {i}", authors=["Alice Patel"])
+            for i in range(5)
+        ]
+        # Invalid inputs rejected
+        with self.assertRaises(ValidationError):
+            scan_repository_duplicates(after_id="not-a-uuid")
+        with self.assertRaises(ValidationError):
+            scan_repository_duplicates(limit=0)
+        with self.assertRaises(ValidationError):
+            scan_repository_duplicates(limit=MAX_SCAN_BATCH_SIZE + 1)
+        with self.assertRaises(ValidationError):
+            scan_repository_duplicates(updated_after="not-a-date")
+        with self.assertRaises(ValidationError):
+            scan_repository_duplicates(scan_started_at="not-a-date")
+        with self.assertRaises(ValidationError):
+            scan_repository_duplicates(dry_run="yes")  # type: ignore[arg-type]
+
+        # Bounded keyset pagination across deterministic UUID order
+        run_id = str(uuid.uuid4())
+        started_at = datetime.now(timezone.utc).isoformat()
+        batch1 = scan_repository_duplicates(
+            limit=2, scan_run_id=run_id, scan_started_at=started_at
+        )
+        self.assertEqual(batch1["scanned_count"], 2)
+        self.assertTrue(batch1["has_more"])
+        self.assertIsNotNone(batch1["next_cursor"])
+        self.assertEqual(batch1["scan_run_id"], run_id)
+        self.assertEqual(batch1["scan_started_at"], started_at)
+
+        # Publication created AFTER scan_started_at must be excluded from batch2
+        newer_pub = _make_pub("Keystroke Biometrics Paper Newer", authors=["Alice Patel"])
+        Publication.objects.filter(pk=newer_pub.id).update(
+            created_at=datetime.now(timezone.utc) + timedelta(minutes=5)
+        )
+
+        batch2 = scan_repository_duplicates(
+            after_id=batch1["next_cursor"],
+            limit=2,
+            scan_run_id=run_id,
+            scan_started_at=started_at,
+        )
+        self.assertEqual(batch2["scanned_count"], 2)
+        self.assertTrue(batch2["has_more"])
+        self.assertGreater(batch2["last_processed_id"], batch1["last_processed_id"])
+
+        batch3 = scan_repository_duplicates(
+            after_id=batch2["next_cursor"],
+            limit=2,
+            scan_run_id=run_id,
+            scan_started_at=started_at,
+        )
+        self.assertEqual(batch3["scanned_count"], 1)
+        self.assertFalse(batch3["has_more"])
+        self.assertIsNone(batch3["next_cursor"])
+
+        # updated_after filter limits source publications examined
+        cutoff = datetime.now(timezone.utc) + timedelta(hours=1)
+        inc_empty = scan_repository_duplicates(updated_after=cutoff)
+        self.assertEqual(inc_empty["scanned_count"], 0)
+        self.assertEqual(inc_empty["pairs_evaluated"], 0)
+
+        Publication.objects.filter(pk=pubs[0].id).update(updated_at=cutoff + timedelta(minutes=1))
+        inc_one = scan_repository_duplicates(updated_after=cutoff, dry_run=True)
+        self.assertEqual(inc_one["scanned_count"], 1)
+
+    def test_idempotency_preserves_deferred_distinct_duplicate_superseded_and_manual_provenance(self):
+        # Manual report pair (must preserve reported_by and MANUAL_REPORT origin)
+        pub_manual_a = _make_pub("Manual Keystroke Biometrics Study", authors=["Alice Patel"])
+        pub_manual_b = _make_pub("Manual Keystroke Biometrics Study", authors=["Alice Patel"])
+        manual_dec, _ = report_duplicate_pair(
+            publication_a_id=pub_manual_a.id,
+            publication_b_id=pub_manual_b.id,
+            actor_user=self.fac_user,
+            notes="Faculty manually reported",
+        )
+        manual_hist_len = len(manual_dec.decision_history)
+
+        # DEFERRED pair
+        pub_def_a = _make_pub("Deferred Anomaly Detection Model", authors=["Alice Patel"])
+        pub_def_b = _make_pub("Deferred Anomaly Detection Model", authors=["Alice Patel"])
+        def_dec, _ = report_duplicate_pair(
+            publication_a_id=pub_def_a.id,
+            publication_b_id=pub_def_b.id,
+            actor_user=self.super_admin,
+        )
+        defer_decision(
+            decision_id=def_dec.id,
+            actor_user=self.super_admin,
+            notes="Wait for proceedings",
+            expected_decision=DuplicateDecision.NEEDS_REVIEW,
+        )
+        def_dec.refresh_from_db()
+        def_hist = list(def_dec.decision_history)
+
+        # CONFIRMED_DISTINCT pair
+        pub_dist_a = _make_pub("Distinct Graph Neural Network", authors=["Alice Patel"])
+        pub_dist_b = _make_pub("Distinct Graph Neural Network", authors=["Alice Patel"])
+        dist_dec, _ = report_duplicate_pair(
+            publication_a_id=pub_dist_a.id,
+            publication_b_id=pub_dist_b.id,
+            actor_user=self.super_admin,
+        )
+        confirm_distinct(
+            decision_id=dist_dec.id,
+            actor_user=self.super_admin,
+            notes="Different editions",
+            expected_decision=DuplicateDecision.NEEDS_REVIEW,
+        )
+        dist_dec.refresh_from_db()
+        dist_hist = list(dist_dec.decision_history)
+
+        # CONFIRMED_DUPLICATE & SUPERSEDED pairs
+        pub_m1 = _make_pub("Merged Malware Detection Framework", authors=["Alice Patel"])
+        pub_m2 = _make_pub("Merged Malware Detection Framework", authors=["Alice Patel"])
+        pub_m3 = _make_pub("Merged Malware Detection Framework", authors=["Alice Patel"])
+        m12_dec, _ = report_duplicate_pair(
+            publication_a_id=pub_m1.id,
+            publication_b_id=pub_m2.id,
+            actor_user=self.super_admin,
+        )
+        report_duplicate_pair(
+            publication_a_id=pub_m2.id,
+            publication_b_id=pub_m3.id,
+            actor_user=self.super_admin,
+        )
+        confirm_duplicate_and_merge(
+            decision_id=m12_dec.id,
+            canonical_publication_id=pub_m1.id,
+            actor_user=self.super_admin,
+            notes="Merged m2 into m1",
+        )
+        m12_dec.refresh_from_db()
+        sup_dec = self._pair_decision(pub_m2, pub_m3)
+        self.assertEqual(m12_dec.decision, DuplicateDecision.CONFIRMED_DUPLICATE)
+        self.assertEqual(sup_dec.decision, DuplicateDecision.SUPERSEDED)
+        m12_hist = list(m12_dec.decision_history)
+        sup_hist = list(sup_dec.decision_history)
+
+        total_before = PublicationDuplicateDecision.objects.count()
+
+        # Run scanner twice
+        scan_repository_duplicates(limit=50, initiated_by_user=self.super_admin)
+        scan_repository_duplicates(limit=50, initiated_by_user=self.super_admin)
+
+        manual_dec.refresh_from_db()
+        def_dec.refresh_from_db()
+        dist_dec.refresh_from_db()
+        m12_dec.refresh_from_db()
+        sup_dec.refresh_from_db()
+
+        # Manual provenance preserved; no duplicate rows for same pair
+        self.assertEqual(manual_dec.reported_by_id, self.fac_user.id)
+        self.assertEqual(manual_dec.evidence_snapshot["discovery"]["origin"], "MANUAL_REPORT")
+        self.assertEqual(len(manual_dec.decision_history), manual_hist_len)
+
+        # Deferred / Distinct / Duplicate / Superseded untouched
+        self.assertEqual(def_dec.decision, DuplicateDecision.DEFERRED)
+        self.assertEqual(def_dec.workflow_status, DuplicateWorkflowStatus.DEFERRED)
+        self.assertEqual(def_dec.decision_history, def_hist)
+
+        self.assertEqual(dist_dec.decision, DuplicateDecision.CONFIRMED_DISTINCT)
+        self.assertEqual(dist_dec.workflow_status, DuplicateWorkflowStatus.RESOLVED)
+        self.assertEqual(dist_dec.decision_history, dist_hist)
+
+        self.assertEqual(m12_dec.decision, DuplicateDecision.CONFIRMED_DUPLICATE)
+        self.assertEqual(m12_dec.decision_history, m12_hist)
+
+        self.assertEqual(sup_dec.decision, DuplicateDecision.SUPERSEDED)
+        self.assertEqual(sup_dec.decision_history, sup_hist)
+
+        # Zero duplicate decision rows for existing pairs
+        self.assertEqual(
+            PublicationDuplicateDecision.objects.filter(
+                publication_a_uuid=manual_dec.publication_a_uuid,
+                publication_b_uuid=manual_dec.publication_b_uuid,
+            ).count(),
+            1,
+        )
+        self.assertGreaterEqual(PublicationDuplicateDecision.objects.count(), total_before)
+
+    def test_dry_run_performs_zero_writes_and_bounds_preview(self):
+        # Create 12 matching publications -> 66 unordered pairs (> MAX_DRY_RUN_PREVIEW_ITEMS=50)
+        for i in range(12):
+            _make_pub("DryRun Federated Learning Security", authors=["Alice Patel"])
+
+        # Seed one existing decision to verify WOULD_REFRESH vs WOULD_CREATE counts
+        all_pubs = list(Publication.objects.order_by("id"))
+        existing_dec, _ = report_duplicate_pair(
+            publication_a_id=all_pubs[0].id,
+            publication_b_id=all_pubs[1].id,
+            actor_user=self.fac_user,
+        )
+        hist_before = list(existing_dec.decision_history)
+        snap_before = dict(existing_dec.evidence_snapshot)
+        updated_before = existing_dec.updated_at
+
+        res = scan_repository_duplicates(limit=50, dry_run=True, initiated_by_user=self.super_admin)
+
+        self.assertTrue(res["dry_run"])
+        self.assertEqual(res["created_count"], 0)
+        self.assertEqual(res["refreshed_count"], 0)
+        self.assertEqual(res["would_create_count"], 65)
+        self.assertEqual(res["would_refresh_count"], 1)
+        self.assertEqual(res["pairs_evaluated"], 66)
+        self.assertEqual(len(res["preview"]), MAX_DRY_RUN_PREVIEW_ITEMS)
+        self.assertTrue(res["preview_truncated"])
+
+        # Verify preview does not leak titles or author lists
+        self.assertNotIn("DryRun Federated", str(res["preview"]))
+        self.assertNotIn("Alice Patel", str(res["preview"]))
+
+        # Database strictly unchanged
+        self.assertEqual(PublicationDuplicateDecision.objects.count(), 1)
+        existing_dec.refresh_from_db()
+        self.assertEqual(existing_dec.decision_history, hist_before)
+        self.assertEqual(existing_dec.evidence_snapshot, snap_before)
+        self.assertEqual(existing_dec.updated_at, updated_before)
+
+
+class RepositoryDuplicateScanConcurrencyTests(TransactionTestCase):
+    def test_concurrent_scans_do_not_create_duplicate_decision_rows(self):
+        pub_a = _make_pub("Concurrent Scan Privacy Preserving ML", authors=["Alice Patel"])
+        pub_b = _make_pub("Concurrent Scan Privacy Preserving ML", authors=["Alice Patel"])
+
+        barrier = threading.Barrier(2)
+        results: list[dict] = []
+        errors: list[Exception] = []
+        lock = threading.Lock()
+
+        def _worker():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=5)
+                res = scan_repository_duplicates(limit=50)
+                with lock:
+                    results.append(res)
+            except Exception as exc:
+                with lock:
+                    errors.append(exc)
+            finally:
+                close_old_connections()
+
+        t1 = threading.Thread(target=_worker)
+        t2 = threading.Thread(target=_worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 2)
+        low, high = (pub_a.id, pub_b.id) if str(pub_a.id) < str(pub_b.id) else (pub_b.id, pub_a.id)
+        self.assertEqual(
+            PublicationDuplicateDecision.objects.filter(
+                publication_a_uuid=low, publication_b_uuid=high
+            ).count(),
+            1,
+        )
+        self.assertEqual(sum(r["created_count"] for r in results), 1)
