@@ -1155,9 +1155,10 @@ def can_view_publication_for_comparison(user, pub: Publication | None) -> bool:
     Rules:
     - SUPER_ADMIN: always allowed (including stored snapshots for deleted publications).
     - Deleted publication (pub is None): denied for non-SUPER_ADMIN users.
-    - Public publication (at least one APPROVED, is_removed=False faculty author): allowed.
-    - DEPT_ADMIN (non-public): allowed only if live APPROVED, is_removed=False author belongs
-      to admin's own department.
+    - Public publication (matches get_public_publications_queryset(): at least one active
+      APPROVED, is_removed=False faculty author with active user and department): allowed.
+    - DEPT_ADMIN (non-public): allowed only if live active APPROVED, is_removed=False author
+      with active user and department belongs to admin's own department.
     - FACULTY (non-public): allowed only for APPROVED or PENDING non-removed own association.
       REJECTED or removed associations do NOT grant ongoing private publication access.
     - Public/unauthenticated visitor: public publications only.
@@ -1170,11 +1171,14 @@ def can_view_publication_for_comparison(user, pub: Publication | None) -> bool:
     if pub is None:
         return False
 
-    # Public visibility check
+    # Public visibility check — kept strictly aligned with get_public_publications_queryset()
     if pub.authors.filter(
         faculty_id__isnull=False,
         approval_status=ApprovalStatus.APPROVED,
         is_removed=False,
+        faculty__is_active=True,
+        faculty__user__is_active=True,
+        faculty__department__is_active=True,
     ).exists():
         return True
 
@@ -1186,6 +1190,9 @@ def can_view_publication_for_comparison(user, pub: Publication | None) -> bool:
             faculty__department_id=dept_id,
             approval_status=ApprovalStatus.APPROVED,
             is_removed=False,
+            faculty__is_active=True,
+            faculty__user__is_active=True,
+            faculty__department__is_active=True,
         ).exists()
 
     if role == UserRole.FACULTY:

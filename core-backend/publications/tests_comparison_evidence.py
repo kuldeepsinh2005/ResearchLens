@@ -444,3 +444,72 @@ class ComparisonAuthorizationAndIntegrationTests(TestCase):
         ).data
         self.assertNotIn("actor_id", str(detail))
         self.assertEqual(detail["evidence_snapshot"]["comparison"]["version"], 1)
+
+    def test_inactive_faculty_profile_not_public_and_redacted_for_dept_admin(self):
+        self.ce_author_priv.approval_status = ApprovalStatus.APPROVED
+        self.ce_author_priv.save(update_fields=["approval_status"])
+        self.ce_fac.is_active = False
+        self.ce_fac.save(update_fields=["is_active"])
+
+        # Public visitor cannot see inactive faculty's approved publication
+        proj_anon = project_duplicate_evidence_for_user(self.private_pair_dec, user=None)
+        self.assertTrue(proj_anon["comparison_redacted"])
+        self.assertTrue(self._side_for_pub(proj_anon, self.pub_ce_priv.id)["redacted"])
+        self.assertNotIn("SecretCE", str(proj_anon))
+
+        # Other department faculty cannot see inactive faculty's approved publication
+        proj_it = project_duplicate_evidence_for_user(self.private_pair_dec, user=self.it_user)
+        self.assertTrue(self._side_for_pub(proj_it, self.pub_ce_priv.id)["redacted"])
+        self.assertNotIn("SecretCE", str(proj_it))
+
+        # DEPT_ADMIN cannot access publication through an inactive faculty profile association
+        proj_admin = project_duplicate_evidence_for_user(self.private_pair_dec, user=self.ce_admin)
+        self.assertTrue(proj_admin["comparison_redacted"])
+        self.assertTrue(self._side_for_pub(proj_admin, self.pub_ce_priv.id)["redacted"])
+        self.assertNotIn("SecretCE", str(proj_admin))
+
+    def test_inactive_faculty_user_not_public_and_redacted_for_dept_admin(self):
+        self.ce_author_priv.approval_status = ApprovalStatus.APPROVED
+        self.ce_author_priv.save(update_fields=["approval_status"])
+        self.ce_user.is_active = False
+        self.ce_user.save(update_fields=["is_active"])
+
+        proj_anon = project_duplicate_evidence_for_user(self.private_pair_dec, user=None)
+        self.assertTrue(proj_anon["comparison_redacted"])
+        self.assertTrue(self._side_for_pub(proj_anon, self.pub_ce_priv.id)["redacted"])
+        self.assertNotIn("SecretCE", str(proj_anon))
+
+        proj_admin = project_duplicate_evidence_for_user(self.private_pair_dec, user=self.ce_admin)
+        self.assertTrue(proj_admin["comparison_redacted"])
+        self.assertTrue(self._side_for_pub(proj_admin, self.pub_ce_priv.id)["redacted"])
+        self.assertNotIn("SecretCE", str(proj_admin))
+
+    def test_inactive_department_not_public_and_redacted_for_dept_admin(self):
+        self.ce_author_priv.approval_status = ApprovalStatus.APPROVED
+        self.ce_author_priv.save(update_fields=["approval_status"])
+        self.dept_ce.is_active = False
+        self.dept_ce.save(update_fields=["is_active"])
+
+        proj_anon = project_duplicate_evidence_for_user(self.private_pair_dec, user=None)
+        self.assertTrue(proj_anon["comparison_redacted"])
+        self.assertTrue(self._side_for_pub(proj_anon, self.pub_ce_priv.id)["redacted"])
+        self.assertNotIn("SecretCE", str(proj_anon))
+
+        proj_admin = project_duplicate_evidence_for_user(self.private_pair_dec, user=self.ce_admin)
+        self.assertTrue(proj_admin["comparison_redacted"])
+        self.assertTrue(self._side_for_pub(proj_admin, self.pub_ce_priv.id)["redacted"])
+        self.assertNotIn("SecretCE", str(proj_admin))
+
+    def test_active_approved_associations_still_grant_expected_access(self):
+        self.ce_author_priv.approval_status = ApprovalStatus.APPROVED
+        self.ce_author_priv.save(update_fields=["approval_status"])
+        self.it_author_priv.approval_status = ApprovalStatus.APPROVED
+        self.it_author_priv.save(update_fields=["approval_status"])
+
+        for viewer in (None, self.ce_user, self.ce_admin, self.it_admin, self.super_admin):
+            proj = project_duplicate_evidence_for_user(self.private_pair_dec, user=viewer)
+            self.assertFalse(proj["comparison_redacted"])
+            self.assertFalse(proj["publication_a"]["redacted"])
+            self.assertFalse(proj["publication_b"]["redacted"])
+            self.assertEqual(proj["comparison"]["version"], 1)
+
