@@ -998,9 +998,11 @@ export default function ManualSubmitTab({ onSubmitted }) {
                   Duplicate Check: {dupPreview.classification}
                   {dupPreview.classification === "NEW"
                     ? " — No matching publication found in ResearchLens."
-                    : dupPreview.requires_review
-                    ? " — Review required before submitting."
-                    : " — Existing publication found."}
+                    : dupPreview.classification === "EXACT_DOI_MATCH"
+                    ? " — Submission is blocked because a publication with this normalized DOI already exists."
+                    : dupPreview.classification === "STRONG_BIBLIOGRAPHIC_MATCH"
+                    ? " — Possible strong match found. You may link to the existing record or still submit as a new publication for Super Admin duplicate review."
+                    : " — Possible duplicate found. You may still submit as a new publication for Super Admin duplicate review."}
                 </div>
                 {dupPreview.reason && <div>{dupPreview.reason}</div>}
                 {(dupPreview.candidates || []).map((c) => (

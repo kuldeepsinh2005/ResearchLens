@@ -764,7 +764,8 @@ class ManualPublicationSubmissionTests(TestCase):
         self.assertEqual(dup_doi_res.status_code, 400)
         self.assertEqual(str(dup_doi_res.data["existing_publication_id"]), str(pub.id))
 
-        # Duplicate normalized title + year (no DOI) rejected with 400 + existing_publication_id
+        # Duplicate normalized title + year (no DOI) is now allowed to create a separate
+        # publication record for subsequent Super Admin duplicate review.
         dup_title_res = self.client.post(
             "/api/v1/publications/manual-submit/",
             {
@@ -780,8 +781,8 @@ class ManualPublicationSubmissionTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(dup_title_res.status_code, 400)
-        self.assertEqual(str(dup_title_res.data["existing_publication_id"]), str(pub.id))
+        self.assertEqual(dup_title_res.status_code, 201)
+        self.assertNotEqual(str(dup_title_res.data["publication"]["id"]), str(pub.id))
 
     def test_workflow_b_author_validation_and_integrity_error(self):
         self.client.force_authenticate(user=self.user_a)

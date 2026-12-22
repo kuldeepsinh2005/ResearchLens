@@ -160,9 +160,14 @@ class ManualSubmitDuplicateIntegrationTests(TestCase):
         self.assertEqual(Publication.objects.count(), pub_before)
 
     def test_strong_match_fuzzy_match_missing_year_and_multiple_candidates(self):
-        self.client.force_authenticate(user=self.user)
+        from publications.duplicate_decisions import confirm_distinct
+        from publications.duplicate_scan import scan_repository_duplicates
+        from publications.models import DuplicateDecision, PublicationDuplicateDecision
 
-        # Strong bibliographic match (no DOI) -> blocked on submit, safe_to_reuse=True
+        self.client.force_authenticate(user=self.user)
+        initial_count = Publication.objects.count()
+
+        # Strong bibliographic match (no DOI) -> ALLOWED to create a separate publication
         sub_strong = self.client.post(
             "/api/v1/publications/manual-submit/",
             self._base_payload(
@@ -177,11 +182,13 @@ class ManualSubmitDuplicateIntegrationTests(TestCase):
             ),
             format="json",
         )
-        self.assertEqual(sub_strong.status_code, 400)
-        self.assertEqual(sub_strong.data["classification"], "STRONG_BIBLIOGRAPHIC_MATCH")
-        self.assertTrue(sub_strong.data["safe_to_reuse"])
+        self.assertEqual(sub_strong.status_code, 201)
+        strong_pub_id = sub_strong.data["publication"]["id"]
+        self.assertNotEqual(strong_pub_id, str(self.pub_doi.id))
+        self.assertEqual(Publication.objects.count(), initial_count + 1)
+        self.assertEqual(sub_strong.data["approval_status"], ApprovalStatus.APPROVED)
 
-        # Reordered title (Example B) -> FUZZY_DUPLICATE_CANDIDATE (blocked for human review)
+        # Reordered title (Example B) -> FUZZY_DUPLICATE_CANDIDATE -> ALLOWED to create a separate publication
         sub_fuzzy = self.client.post(
             "/api/v1/publications/manual-submit/",
             self._base_payload(
@@ -191,10 +198,35 @@ class ManualSubmitDuplicateIntegrationTests(TestCase):
             ),
             format="json",
         )
-        self.assertEqual(sub_fuzzy.status_code, 400)
-        self.assertEqual(sub_fuzzy.data["classification"], "FUZZY_DUPLICATE_CANDIDATE")
-        self.assertFalse(sub_fuzzy.data["safe_to_reuse"])
-        self.assertTrue(sub_fuzzy.data["requires_review"])
+        self.assertEqual(sub_fuzzy.status_code, 201)
+        fuzzy_pub_id = sub_fuzzy.data["publication"]["id"]
+        self.assertNotEqual(fuzzy_pub_id, str(self.pub_doi.id))
+        self.assertEqual(Publication.objects.count(), initial_count + 2)
+        self.assertEqual(sub_fuzzy.data["approval_status"], ApprovalStatus.APPROVED)
+
+        # Newly created strong/fuzzy pair is discoverable by repository-wide duplicate scan
+        scan_res = scan_repository_duplicates(limit=50)
+        self.assertGreaterEqual(scan_res["created_count"], 2)
+        low_s, high_s = sorted([str(self.pub_doi.id), str(strong_pub_id)])
+        strong_dec = PublicationDuplicateDecision.objects.get(
+            publication_a_uuid=low_s, publication_b_uuid=high_s
+        )
+        self.assertEqual(strong_dec.decision, DuplicateDecision.NEEDS_REVIEW)
+
+        # CONFIRMED_DISTINCT decision is respected by subsequent scans
+        super_admin = User.objects.create_user(
+            email="manualdup.super@ddu.ac.in", password="Password123!", role=UserRole.SUPER_ADMIN
+        )
+        confirm_distinct(
+            decision_id=strong_dec.id,
+            actor_user=super_admin,
+            notes="Verified distinct editions",
+            expected_decision=DuplicateDecision.NEEDS_REVIEW,
+        )
+        rescan = scan_repository_duplicates(limit=50)
+        strong_dec.refresh_from_db()
+        self.assertEqual(strong_dec.decision, DuplicateDecision.CONFIRMED_DISTINCT)
+        self.assertGreaterEqual(rescan["preserved_count"], 1)
 
         # Missing publication year in preview still finds match via DOI / tokens
         prev_no_year = self.client.post(

@@ -772,9 +772,12 @@ def create_manual_publication(*, faculty_profile, user, validated_data: dict):
     }
 
     # Always revalidate duplicates against the live repository at submission time.
+    # Policy: block EXACT_DOI_MATCH only; allow STRONG_BIBLIOGRAPHIC_MATCH,
+    # FUZZY_DUPLICATE_CANDIDATE, and NEW to create a separate publication for later
+    # Super Admin duplicate review via repository-wide scanning.
     dup = classify_candidate(candidate)
     dup_class = dup["classification"]
-    if dup_class != "NEW":
+    if dup_class == "EXACT_DOI_MATCH":
         safe_candidates = [
             _serialize_safe_duplicate_candidate(c)
             for c in (dup.get("candidates") or [])
@@ -789,26 +792,15 @@ def create_manual_publication(*, faculty_profile, user, validated_data: dict):
         if safe_candidates:
             detail["existing_publication_id"] = safe_candidates[0]["id"]
 
-        if dup_class == "EXACT_DOI_MATCH":
-            if dup["requires_review"]:
-                detail["doi"] = (
-                    "A canonical publication with this DOI already exists, but metadata "
-                    "discrepancies were detected. Review carefully before linking."
-                )
-            else:
-                detail["doi"] = (
-                    "A canonical publication with this DOI already exists. "
-                    "Link to the existing publication instead of creating a duplicate."
-                )
-        elif dup_class == "STRONG_BIBLIOGRAPHIC_MATCH":
-            detail["title"] = (
-                "A matching canonical publication already exists in the repository. "
-                "Link to the existing publication instead of creating a duplicate."
+        if dup["requires_review"]:
+            detail["doi"] = (
+                "A canonical publication with this DOI already exists, but metadata "
+                "discrepancies were detected. Review carefully before linking."
             )
         else:
-            detail["title"] = (
-                "A potential duplicate publication already exists in the repository; "
-                "human review is required before creating or reusing a record."
+            detail["doi"] = (
+                "A canonical publication with this DOI already exists. "
+                "Link to the existing publication instead of creating a duplicate."
             )
         raise DuplicateSubmissionError(detail)
 

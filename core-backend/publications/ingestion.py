@@ -555,12 +555,20 @@ def ingest_publication_candidate(
                 "warnings": [dedup["reason"]],
             }
 
+    # In MANUAL_CREATE mode, never silently auto-reuse a STRONG_BIBLIOGRAPHIC_MATCH:
+    # faculty intentionally submitting a new publication without an exact DOI conflict
+    # must create a separate record for subsequent Super Admin duplicate review.
+    allow_auto_reuse = not (
+        ingestion_mode == "MANUAL_CREATE"
+        and dedup is not None
+        and dedup.get("classification") == "STRONG_BIBLIOGRAPHIC_MATCH"
+    )
     reuse_pub_id = (
         str(confirmed_publication_id)
         if confirmed_publication_id is not None
         else (
             dedup["matching_publication_id"]
-            if dedup and dedup["safe_to_reuse"] and not dedup.get("requires_review")
+            if allow_auto_reuse and dedup and dedup["safe_to_reuse"] and not dedup.get("requires_review")
             else None
         )
     )
