@@ -2,6 +2,8 @@
 
 from rest_framework import serializers
 
+from accounts.models import UserRole
+
 from .models import (
     ApprovalStatus,
     DuplicateDecision,
@@ -960,6 +962,34 @@ _ALLOWED_EVIDENCE_KEYS = (
     "summary",
 )
 
+_COMPARISON_FIELD_ORDER = ("doi", "title", "publication_year", "venue", "authors")
+_ALLOWED_COMPARISON_META_KEYS = {
+    "doi": ("doi_match",),
+    "title": (
+        "title_exact",
+        "title_seq_ratio",
+        "title_token_jaccard",
+        "title_token_containment",
+        "shared_significant_tokens",
+        "left_only_significant_tokens",
+        "right_only_significant_tokens",
+    ),
+    "publication_year": ("year_diff",),
+    "venue": ("venue_match",),
+    "authors": (
+        "matched_exact",
+        "matched_variant",
+        "left_unmatched",
+        "right_unmatched",
+        "author_exact_matches",
+        "author_variant_matches",
+        "author_exact_overlap",
+    ),
+}
+_REDACTED_COMPARISON_DETAIL = (
+    "Comparison details are restricted because one or both publications are not visible to your account."
+)
+
 
 def _sanitize_pub_snapshot(snapshot: dict | None) -> dict | None:
     if not isinstance(snapshot, dict):
@@ -975,11 +1005,123 @@ def _sanitize_pub_snapshot(snapshot: dict | None) -> dict | None:
     ]
     return {
         "id": snapshot.get("id"),
+        "redacted": False,
         "title": snapshot.get("title"),
         "doi": snapshot.get("doi"),
         "publication_year": snapshot.get("publication_year"),
         "venue_name": snapshot.get("venue_name"),
         "authors": safe_authors,
+    }
+
+
+def _build_redacted_pub_stub(pub_uuid) -> dict:
+    return {
+        "id": str(pub_uuid) if pub_uuid is not None else None,
+        "redacted": True,
+        "title": "Restricted publication",
+        "doi": None,
+        "publication_year": None,
+        "venue_name": None,
+        "authors": [],
+    }
+
+
+def _build_redacted_comparison() -> dict:
+    return {
+        "version": 1,
+        "classification": None,
+        "safe_to_reuse": None,
+        "requires_review": None,
+        "matched_rules": [],
+        "metadata_discrepancies": [],
+        "summary": _REDACTED_COMPARISON_DETAIL,
+        "comparison_redacted": True,
+        "significant_tokens": {
+            "shared": [],
+            "left_only": [],
+            "right_only": [],
+        },
+        "fields": [
+            {
+                "field": field_name,
+                "status": "UNAVAILABLE",
+                "match_kind": "REDACTED",
+                "left_value": None,
+                "right_value": None,
+                "detail": _REDACTED_COMPARISON_DETAIL,
+                "meta": {},
+            }
+            for field_name in _COMPARISON_FIELD_ORDER
+        ],
+    }
+
+
+def _sanitize_author_match_list(raw_list) -> list[dict]:
+    if not isinstance(raw_list, list):
+        return []
+    return [
+        {"left": item.get("left"), "right": item.get("right")}
+        for item in raw_list
+        if isinstance(item, dict) and "left" in item and "right" in item
+    ]
+
+
+def _sanitize_comparison(raw_comparison: dict | None) -> dict | None:
+    """Strictly allowlist comparison evidence fields and drop any unexpected keys."""
+    if not isinstance(raw_comparison, dict):
+        return None
+    raw_tokens = raw_comparison.get("significant_tokens")
+    safe_tokens = {
+        "shared": list(raw_tokens.get("shared") or []) if isinstance(raw_tokens, dict) else [],
+        "left_only": list(raw_tokens.get("left_only") or []) if isinstance(raw_tokens, dict) else [],
+        "right_only": list(raw_tokens.get("right_only") or []) if isinstance(raw_tokens, dict) else [],
+    }
+    safe_fields: list[dict] = []
+    for raw_field in raw_comparison.get("fields") or []:
+        if not isinstance(raw_field, dict):
+            continue
+        field_name = raw_field.get("field")
+        if field_name not in _ALLOWED_COMPARISON_META_KEYS:
+            continue
+        raw_meta = raw_field.get("meta") if isinstance(raw_field.get("meta"), dict) else {}
+        safe_meta: dict = {}
+        for key in _ALLOWED_COMPARISON_META_KEYS[field_name]:
+            if key not in raw_meta:
+                continue
+            if key in ("matched_exact", "matched_variant"):
+                safe_meta[key] = _sanitize_author_match_list(raw_meta[key])
+            elif key in (
+                "shared_significant_tokens",
+                "left_only_significant_tokens",
+                "right_only_significant_tokens",
+                "left_unmatched",
+                "right_unmatched",
+            ):
+                safe_meta[key] = list(raw_meta[key] or [])
+            else:
+                safe_meta[key] = raw_meta[key]
+        safe_fields.append(
+            {
+                "field": field_name,
+                "status": raw_field.get("status"),
+                "match_kind": raw_field.get("match_kind"),
+                "left_value": raw_field.get("left_value"),
+                "right_value": raw_field.get("right_value"),
+                "detail": raw_field.get("detail"),
+                "meta": safe_meta,
+            }
+        )
+    return {
+        "version": raw_comparison.get("version", 1),
+        "classification": raw_comparison.get("classification"),
+        "safe_to_reuse": raw_comparison.get("safe_to_reuse"),
+        "requires_review": raw_comparison.get("requires_review"),
+        "matched_rules": list(raw_comparison.get("matched_rules") or []),
+        "metadata_discrepancies": list(raw_comparison.get("metadata_discrepancies") or []),
+        "summary": raw_comparison.get("summary") or "",
+        "comparison_redacted": False,
+        "significant_tokens": safe_tokens,
+        "fields": safe_fields,
     }
 
 
@@ -993,14 +1135,109 @@ def _sanitize_evidence_snapshot(raw_snapshot: dict | None) -> dict:
         if isinstance(raw_evidence, dict)
         else {}
     )
+    safe_comparison = _sanitize_comparison(raw_snapshot.get("comparison"))
     return {
         "pair_tier": raw_snapshot.get("pair_tier"),
         "safe_to_reuse": raw_snapshot.get("safe_to_reuse"),
         "requires_review": raw_snapshot.get("requires_review"),
         "summary": raw_snapshot.get("summary"),
+        "comparison_redacted": False,
         "evidence": safe_evidence,
+        "comparison": safe_comparison,
         "publication_a": _sanitize_pub_snapshot(raw_snapshot.get("publication_a")),
         "publication_b": _sanitize_pub_snapshot(raw_snapshot.get("publication_b")),
+    }
+
+
+def can_view_publication_for_comparison(user, pub: Publication | None) -> bool:
+    """Evaluate per-publication visibility for duplicate comparison read-time projection.
+
+    Rules:
+    - SUPER_ADMIN: always allowed (including stored snapshots for deleted publications).
+    - Deleted publication (pub is None): denied for non-SUPER_ADMIN users.
+    - Public publication (at least one APPROVED, is_removed=False faculty author): allowed.
+    - DEPT_ADMIN (non-public): allowed only if live APPROVED, is_removed=False author belongs
+      to admin's own department.
+    - FACULTY (non-public): allowed only for APPROVED or PENDING non-removed own association.
+      REJECTED or removed associations do NOT grant ongoing private publication access.
+    - Public/unauthenticated visitor: public publications only.
+    """
+    is_authenticated = bool(user is not None and getattr(user, "is_authenticated", False))
+    role = getattr(user, "role", None) if is_authenticated else None
+
+    if role == UserRole.SUPER_ADMIN:
+        return True
+    if pub is None:
+        return False
+
+    # Public visibility check
+    if pub.authors.filter(
+        faculty_id__isnull=False,
+        approval_status=ApprovalStatus.APPROVED,
+        is_removed=False,
+    ).exists():
+        return True
+
+    if role == UserRole.DEPT_ADMIN:
+        dept_id = getattr(user, "department_id", None)
+        if dept_id is None:
+            return False
+        return pub.authors.filter(
+            faculty__department_id=dept_id,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+        ).exists()
+
+    if role == UserRole.FACULTY:
+        faculty_profile = getattr(user, "faculty_profile", None)
+        if faculty_profile is None:
+            return False
+        return pub.authors.filter(
+            faculty=faculty_profile,
+            is_removed=False,
+            approval_status__in=(ApprovalStatus.APPROVED, ApprovalStatus.PENDING),
+        ).exists()
+
+    return False
+
+
+def project_duplicate_evidence_for_user(
+    decision_obj: PublicationDuplicateDecision,
+    user=None,
+) -> dict:
+    """Project duplicate evidence snapshot at read time based on independent A/B authorization.
+
+    - Both authorized: return sanitized bibliographic data + complete comparison evidence.
+    - Only one authorized: return authorized side only; redact other side + all cross-side evidence.
+    - Neither authorized: redact both sides + all cross-side evidence.
+    """
+    can_view_a = can_view_publication_for_comparison(user, decision_obj.publication_a)
+    can_view_b = can_view_publication_for_comparison(user, decision_obj.publication_b)
+
+    if can_view_a and can_view_b:
+        return _sanitize_evidence_snapshot(decision_obj.evidence_snapshot)
+
+    raw_snapshot = decision_obj.evidence_snapshot if isinstance(decision_obj.evidence_snapshot, dict) else {}
+    pub_a_out = (
+        _sanitize_pub_snapshot(raw_snapshot.get("publication_a"))
+        if can_view_a
+        else _build_redacted_pub_stub(decision_obj.publication_a_uuid)
+    )
+    pub_b_out = (
+        _sanitize_pub_snapshot(raw_snapshot.get("publication_b"))
+        if can_view_b
+        else _build_redacted_pub_stub(decision_obj.publication_b_uuid)
+    )
+    return {
+        "pair_tier": None,
+        "safe_to_reuse": None,
+        "requires_review": None,
+        "summary": _REDACTED_COMPARISON_DETAIL,
+        "comparison_redacted": True,
+        "evidence": {},
+        "comparison": _build_redacted_comparison(),
+        "publication_a": pub_a_out,
+        "publication_b": pub_b_out,
     }
 
 
@@ -1064,7 +1301,9 @@ class AdminDuplicateDecisionListSerializer(serializers.ModelSerializer):
         return obj.publication_b_id is not None
 
     def get_evidence_snapshot(self, obj: PublicationDuplicateDecision) -> dict:
-        return _sanitize_evidence_snapshot(obj.evidence_snapshot)
+        request = self.context.get("request")
+        user = getattr(request, "user", None) if request is not None else None
+        return project_duplicate_evidence_for_user(obj, user=user)
 
 
 class AdminDuplicateDecisionDetailSerializer(AdminDuplicateDecisionListSerializer):
@@ -1112,7 +1351,9 @@ class FacultyDuplicateDecisionSerializer(serializers.ModelSerializer):
         return obj.publication_b_id is not None
 
     def get_evidence_snapshot(self, obj: PublicationDuplicateDecision) -> dict:
-        return _sanitize_evidence_snapshot(obj.evidence_snapshot)
+        request = self.context.get("request")
+        user = getattr(request, "user", None) if request is not None else None
+        return project_duplicate_evidence_for_user(obj, user=user)
 
 
 class DuplicateReportInputSerializer(serializers.Serializer):

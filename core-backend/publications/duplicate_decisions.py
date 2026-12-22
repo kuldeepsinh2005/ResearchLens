@@ -19,7 +19,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Q
 from rest_framework.exceptions import NotFound, ValidationError
 
-from .duplicate_engine import evaluate_publication_pair
+from .duplicate_engine import build_comparison_evidence, evaluate_publication_pair
 from .models import (
     ApprovalStatus,
     DuplicateDecision,
@@ -91,6 +91,8 @@ def build_safe_evidence_snapshot(pub_a: Publication, pub_b: Publication) -> dict
     pub_a_dict = {
         "title": pub_a.title,
         "doi": pub_a.doi,
+        "normalized_doi": pub_a.normalized_doi,
+        "normalized_title": pub_a.normalized_title,
         "publication_year": pub_a.publication_year,
         "venue_name": pub_a.venue_name,
         "authors": [
@@ -98,12 +100,26 @@ def build_safe_evidence_snapshot(pub_a: Publication, pub_b: Publication) -> dict
             for a in sorted(pub_a.authors.all(), key=lambda a: a.author_position)
         ],
     }
+    pub_b_dict = {
+        "title": pub_b.title,
+        "doi": pub_b.doi,
+        "normalized_doi": pub_b.normalized_doi,
+        "normalized_title": pub_b.normalized_title,
+        "publication_year": pub_b.publication_year,
+        "venue_name": pub_b.venue_name,
+        "authors": [
+            {"author_name": a.author_name}
+            for a in sorted(pub_b.authors.all(), key=lambda a: a.author_position)
+        ],
+    }
     pair_eval = evaluate_publication_pair(pub_a_dict, pub_b)
+    comparison = build_comparison_evidence(pub_a_dict, pub_b_dict, pair_eval)
     return {
         "pair_tier": pair_eval["tier"],
         "safe_to_reuse": pair_eval["safe_to_reuse"],
         "requires_review": pair_eval["requires_review"],
         "evidence": pair_eval["evidence"],
+        "comparison": comparison,
         "summary": pair_eval["summary"],
         "publication_a": _serialize_safe_pub_snapshot(pub_a),
         "publication_b": _serialize_safe_pub_snapshot(pub_b),

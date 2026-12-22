@@ -835,7 +835,7 @@ class AdminDuplicateDecisionDetailView(APIView):
             pk=pk,
         )
         return Response(
-            AdminDuplicateDecisionDetailSerializer(decision_obj).data,
+            AdminDuplicateDecisionDetailSerializer(decision_obj, context={"request": request}).data,
             status=status.HTTP_200_OK,
         )
 
@@ -895,7 +895,7 @@ class DuplicateDecisionReportView(APIView):
             else AdminDuplicateDecisionDetailSerializer
         )
         return Response(
-            serializer_cls(decision_obj).data,
+            serializer_cls(decision_obj, context={"request": request}).data,
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 
@@ -915,7 +915,7 @@ class _BaseDuplicateDecisionTransitionView(APIView):
             expected_decision=serializer.validated_data["expected_decision"],
         )
         return Response(
-            AdminDuplicateDecisionDetailSerializer(updated).data,
+            AdminDuplicateDecisionDetailSerializer(updated, context={"request": request}).data,
             status=status.HTTP_200_OK,
         )
 
@@ -952,7 +952,9 @@ class DuplicateDecisionConfirmDuplicateView(APIView):
         decision_obj = PublicationDuplicateDecision.objects.get(pk=merge_result["decision_id"])
         return Response(
             {
-                "decision": AdminDuplicateDecisionDetailSerializer(decision_obj).data,
+                "decision": AdminDuplicateDecisionDetailSerializer(
+                    decision_obj, context={"request": request}
+                ).data,
                 "merge_result": merge_result,
             },
             status=status.HTTP_200_OK,

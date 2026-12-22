@@ -127,39 +127,58 @@ def _is_defensible_author_variant(norm_a: str, norm_b: str) -> bool:
     return True
 
 
+def _match_author_pairs(
+    cand_names: list[str], pub_names: list[str]
+) -> tuple[list[dict[str, str]], list[dict[str, str]], list[str], list[str]]:
+    """One-to-one conservative author matching returning display-name breakdowns.
+
+    Inputs are original raw author display names. Returns:
+        (exact_matches, variant_matches, left_unmatched, right_unmatched)
+    """
+    cand_pairs = [(raw, normalize_person_name(raw)) for raw in cand_names if raw and normalize_person_name(raw)]
+    pub_pairs = [(raw, normalize_person_name(raw)) for raw in pub_names if raw and normalize_person_name(raw)]
+    if not cand_pairs or not pub_pairs:
+        return [], [], [raw for raw, _ in cand_pairs], [raw for raw, _ in pub_pairs]
+
+    remaining_pub = list(range(len(pub_pairs)))
+    exact_matches: list[dict[str, str]] = []
+    variant_matches: list[dict[str, str]] = []
+    unmatched_cand_indices: list[int] = []
+
+    for c_idx, (_c_raw, c_norm) in enumerate(cand_pairs):
+        found_pos = None
+        for pos, p_idx in enumerate(remaining_pub):
+            if c_norm == pub_pairs[p_idx][1]:
+                found_pos = pos
+                break
+        if found_pos is not None:
+            p_idx = remaining_pub.pop(found_pos)
+            exact_matches.append({"left": cand_pairs[c_idx][0], "right": pub_pairs[p_idx][0]})
+        else:
+            unmatched_cand_indices.append(c_idx)
+
+    still_unmatched_cand: list[str] = []
+    for c_idx in unmatched_cand_indices:
+        c_raw, c_norm = cand_pairs[c_idx]
+        found_pos = None
+        for pos, p_idx in enumerate(remaining_pub):
+            if _is_defensible_author_variant(c_norm, pub_pairs[p_idx][1]):
+                found_pos = pos
+                break
+        if found_pos is not None:
+            p_idx = remaining_pub.pop(found_pos)
+            variant_matches.append({"left": c_raw, "right": pub_pairs[p_idx][0]})
+        else:
+            still_unmatched_cand.append(c_raw)
+
+    right_unmatched = [pub_pairs[p_idx][0] for p_idx in remaining_pub]
+    return exact_matches, variant_matches, still_unmatched_cand, right_unmatched
+
+
 def _count_compatible_authors(cand_names: list[str], pub_names: list[str]) -> tuple[int, int]:
     """One-to-one conservative author matching returning (exact_matches, variant_matches)."""
-    if not cand_names or not pub_names:
-        return 0, 0
-    remaining_pub = list(range(len(pub_names)))
-    exact_matched = 0
-    variant_matched = 0
-    unmatched_cand: list[int] = []
-
-    for c_idx, c_norm in enumerate(cand_names):
-        found_pos = None
-        for pos, p_idx in enumerate(remaining_pub):
-            if c_norm == pub_names[p_idx]:
-                found_pos = pos
-                break
-        if found_pos is not None:
-            remaining_pub.pop(found_pos)
-            exact_matched += 1
-        else:
-            unmatched_cand.append(c_idx)
-
-    for c_idx in unmatched_cand:
-        c_norm = cand_names[c_idx]
-        found_pos = None
-        for pos, p_idx in enumerate(remaining_pub):
-            if _is_defensible_author_variant(c_norm, pub_names[p_idx]):
-                found_pos = pos
-                break
-        if found_pos is not None:
-            remaining_pub.pop(found_pos)
-            variant_matched += 1
-
-    return exact_matched, variant_matched
+    exact_matches, variant_matches, _, _ = _match_author_pairs(cand_names, pub_names)
+    return len(exact_matches), len(variant_matches)
 
 
 def _serialize_candidate_pub(pub: Publication) -> dict[str, Any]:
@@ -469,6 +488,322 @@ def evaluate_record_pair(
         "requires_review": requires_review,
         "evidence": evidence,
         "summary": summary,
+    }
+
+
+def _parse_year_value(raw_year: Any) -> tuple[int | None, bool]:
+    """Return (parsed_year, is_unparseable) for comparison evidence."""
+    if raw_year is None or raw_year == "":
+        return None, False
+    if isinstance(raw_year, bool):
+        return None, True
+    if isinstance(raw_year, int):
+        return (raw_year, False) if raw_year >= 1 else (None, True)
+    if isinstance(raw_year, str):
+        cleaned = raw_year.strip()
+        if not cleaned:
+            return None, False
+        if cleaned.isdigit():
+            val = int(cleaned)
+            return (val, False) if val >= 1 else (None, True)
+        return None, True
+    return None, True
+
+
+def _significant_title_token_set(norm_title: str) -> set[str]:
+    if not norm_title:
+        return set()
+    return {tok for tok in norm_title.split() if len(tok) >= 4 and tok not in _STOPWORDS}
+
+
+def build_comparison_evidence(
+    record_a: dict[str, Any],
+    record_b: dict[str, Any],
+    pair_eval: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build structured, explainable field-by-field comparison evidence without altering matching rules.
+
+    Preserves the four-status contract (`MATCH`, `DIFFERENT`, `UNAVAILABLE`, `NOT_COMPARABLE`)
+    with `match_kind` distinguishing exact, normalized, bibliographic similarity, conflict,
+    discrepancy, no match, missing data, and unparseable values. No invented scores/percentages.
+    """
+    if pair_eval is None:
+        pair_eval = evaluate_record_pair(record_a, record_b)
+
+    ev = pair_eval.get("evidence") or {}
+    matched_rules = list(ev.get("matched_rules") or [])
+    discrepancies = list(ev.get("metadata_discrepancies") or [])
+
+    # 1. DOI
+    raw_doi_a = (record_a.get("doi") or "").strip() or None
+    raw_doi_b = (record_b.get("doi") or record_b.get("normalized_doi") or "").strip() or None
+    norm_doi_a = normalize_doi(raw_doi_a)
+    norm_doi_b = normalize_doi(record_b.get("normalized_doi") or raw_doi_b)
+    if norm_doi_a and norm_doi_b:
+        if norm_doi_a == norm_doi_b:
+            doi_field = {
+                "field": "doi",
+                "status": "MATCH",
+                "match_kind": "NORMALIZED_EXACT",
+                "left_value": norm_doi_a,
+                "right_value": norm_doi_b,
+                "detail": f"Normalized DOIs match ({norm_doi_a}).",
+                "meta": {"doi_match": "EXACT"},
+            }
+        else:
+            doi_field = {
+                "field": "doi",
+                "status": "DIFFERENT",
+                "match_kind": "CONFLICT",
+                "left_value": norm_doi_a,
+                "right_value": norm_doi_b,
+                "detail": "Normalized DOIs differ; this is a metadata conflict.",
+                "meta": {"doi_match": "CONFLICT"},
+            }
+    else:
+        doi_field = {
+            "field": "doi",
+            "status": "UNAVAILABLE",
+            "match_kind": "MISSING_DATA",
+            "left_value": norm_doi_a or raw_doi_a,
+            "right_value": norm_doi_b or raw_doi_b,
+            "detail": "DOI is missing on one or both records.",
+            "meta": {"doi_match": "MISSING"},
+        }
+
+    # 2. Title & significant tokens
+    raw_title_a = (record_a.get("title") or "").strip() or None
+    raw_title_b = (record_b.get("title") or "").strip() or None
+    norm_title_a = record_a.get("normalized_title") or normalize_title(raw_title_a)
+    norm_title_b = record_b.get("normalized_title") or normalize_title(raw_title_b)
+    sig_a = _significant_title_token_set(norm_title_a)
+    sig_b = _significant_title_token_set(norm_title_b)
+    shared_sig = sorted(sig_a & sig_b)
+    left_only_sig = sorted(sig_a - sig_b)
+    right_only_sig = sorted(sig_b - sig_a)
+    significant_tokens = {
+        "shared": shared_sig,
+        "left_only": left_only_sig,
+        "right_only": right_only_sig,
+    }
+
+    title_meta = {
+        "title_exact": bool(ev.get("title_exact")),
+        "title_seq_ratio": ev.get("title_seq_ratio"),
+        "title_token_jaccard": ev.get("title_token_jaccard"),
+        "title_token_containment": ev.get("title_token_containment"),
+        "shared_significant_tokens": shared_sig,
+        "left_only_significant_tokens": left_only_sig,
+        "right_only_significant_tokens": right_only_sig,
+    }
+    title_similarity_rules = [
+        r for r in matched_rules if r in ("TITLE_SEQ_RATIO", "TOKEN_JACCARD_REORDER", "TOKEN_CONTAINMENT")
+    ]
+    if not raw_title_a or not raw_title_b or not norm_title_a or not norm_title_b:
+        title_field = {
+            "field": "title",
+            "status": "UNAVAILABLE",
+            "match_kind": "MISSING_DATA",
+            "left_value": raw_title_a,
+            "right_value": raw_title_b,
+            "detail": "Title is missing on one or both records.",
+            "meta": title_meta,
+        }
+    elif raw_title_a == raw_title_b:
+        title_field = {
+            "field": "title",
+            "status": "MATCH",
+            "match_kind": "EXACT",
+            "left_value": raw_title_a,
+            "right_value": raw_title_b,
+            "detail": "Titles match exactly.",
+            "meta": title_meta,
+        }
+    elif norm_title_a == norm_title_b:
+        title_field = {
+            "field": "title",
+            "status": "MATCH",
+            "match_kind": "NORMALIZED_EXACT",
+            "left_value": raw_title_a,
+            "right_value": raw_title_b,
+            "detail": "Normalized titles match (differences are limited to casing, punctuation, or whitespace).",
+            "meta": title_meta,
+        }
+    elif title_similarity_rules:
+        title_field = {
+            "field": "title",
+            "status": "DIFFERENT",
+            "match_kind": "BIBLIOGRAPHIC_SIMILARITY",
+            "left_value": raw_title_a,
+            "right_value": raw_title_b,
+            "detail": (
+                "Titles are not an exact match, but show bibliographic similarity "
+                f"({', '.join(title_similarity_rules)})."
+            ),
+            "meta": title_meta,
+        }
+    else:
+        title_field = {
+            "field": "title",
+            "status": "DIFFERENT",
+            "match_kind": "NO_MATCH",
+            "left_value": raw_title_a,
+            "right_value": raw_title_b,
+            "detail": "Normalized titles differ and no title similarity rule triggered.",
+            "meta": title_meta,
+        }
+
+    # 3. Publication year
+    year_a, year_a_bad = _parse_year_value(record_a.get("publication_year"))
+    year_b, year_b_bad = _parse_year_value(record_b.get("publication_year"))
+    if year_a_bad or year_b_bad:
+        year_field = {
+            "field": "publication_year",
+            "status": "NOT_COMPARABLE",
+            "match_kind": "UNPARSEABLE",
+            "left_value": record_a.get("publication_year"),
+            "right_value": record_b.get("publication_year"),
+            "detail": "Publication year could not be parsed on one or both records.",
+            "meta": {"year_diff": None},
+        }
+    elif year_a is None or year_b is None:
+        year_field = {
+            "field": "publication_year",
+            "status": "UNAVAILABLE",
+            "match_kind": "MISSING_DATA",
+            "left_value": year_a,
+            "right_value": year_b,
+            "detail": "Publication year is missing on one or both records.",
+            "meta": {"year_diff": None},
+        }
+    elif year_a == year_b:
+        year_field = {
+            "field": "publication_year",
+            "status": "MATCH",
+            "match_kind": "EXACT",
+            "left_value": year_a,
+            "right_value": year_b,
+            "detail": f"Both records report publication year {year_a}.",
+            "meta": {"year_diff": 0},
+        }
+    else:
+        diff = abs(year_a - year_b)
+        year_field = {
+            "field": "publication_year",
+            "status": "DIFFERENT",
+            "match_kind": "DISCREPANCY",
+            "left_value": year_a,
+            "right_value": year_b,
+            "detail": f"Publication years differ by {diff} year(s).",
+            "meta": {"year_diff": diff},
+        }
+
+    # 4. Venue
+    raw_venue_a = (record_a.get("venue_name") or "").strip() or None
+    raw_venue_b = (record_b.get("venue_name") or "").strip() or None
+    norm_venue_a = normalize_title(raw_venue_a)
+    norm_venue_b = normalize_title(raw_venue_b)
+    if norm_venue_a and norm_venue_b:
+        if norm_venue_a == norm_venue_b:
+            venue_field = {
+                "field": "venue",
+                "status": "MATCH",
+                "match_kind": "NORMALIZED_EXACT",
+                "left_value": raw_venue_a,
+                "right_value": raw_venue_b,
+                "detail": "Normalized venue names match.",
+                "meta": {"venue_match": "EXACT"},
+            }
+        else:
+            venue_field = {
+                "field": "venue",
+                "status": "DIFFERENT",
+                "match_kind": "DISCREPANCY",
+                "left_value": raw_venue_a,
+                "right_value": raw_venue_b,
+                "detail": "Normalized venue names differ.",
+                "meta": {"venue_match": "CONFLICT"},
+            }
+    else:
+        venue_field = {
+            "field": "venue",
+            "status": "UNAVAILABLE",
+            "match_kind": "MISSING_DATA",
+            "left_value": raw_venue_a,
+            "right_value": raw_venue_b,
+            "detail": "Venue is missing on one or both records.",
+            "meta": {"venue_match": "MISSING"},
+        }
+
+    # 5. Authors (display names only; no internal IDs or association states)
+    raw_authors_a = _extract_candidate_author_names(record_a)
+    raw_authors_b = _extract_candidate_author_names(record_b)
+    exact_matches, variant_matches, left_unmatched, right_unmatched = _match_author_pairs(
+        raw_authors_a, raw_authors_b
+    )
+    author_meta = {
+        "matched_exact": exact_matches,
+        "matched_variant": variant_matches,
+        "left_unmatched": left_unmatched,
+        "right_unmatched": right_unmatched,
+        "author_exact_matches": len(exact_matches),
+        "author_variant_matches": len(variant_matches),
+        "author_exact_overlap": ev.get("author_exact_overlap"),
+    }
+    if not raw_authors_a or not raw_authors_b:
+        authors_field = {
+            "field": "authors",
+            "status": "UNAVAILABLE",
+            "match_kind": "MISSING_DATA",
+            "left_value": raw_authors_a or None,
+            "right_value": raw_authors_b or None,
+            "detail": "Author list is missing on one or both records.",
+            "meta": author_meta,
+        }
+    elif not left_unmatched and not right_unmatched and not variant_matches and exact_matches:
+        authors_field = {
+            "field": "authors",
+            "status": "MATCH",
+            "match_kind": "NORMALIZED_EXACT",
+            "left_value": raw_authors_a,
+            "right_value": raw_authors_b,
+            "detail": f"All {len(exact_matches)} normalized author name(s) match.",
+            "meta": author_meta,
+        }
+    elif exact_matches or variant_matches:
+        authors_field = {
+            "field": "authors",
+            "status": "DIFFERENT",
+            "match_kind": "BIBLIOGRAPHIC_SIMILARITY",
+            "left_value": raw_authors_a,
+            "right_value": raw_authors_b,
+            "detail": (
+                f"{len(exact_matches)} exact and {len(variant_matches)} variant author match(es); "
+                f"{len(left_unmatched)} left-only and {len(right_unmatched)} right-only unmatched."
+            ),
+            "meta": author_meta,
+        }
+    else:
+        authors_field = {
+            "field": "authors",
+            "status": "DIFFERENT",
+            "match_kind": "NO_MATCH",
+            "left_value": raw_authors_a,
+            "right_value": raw_authors_b,
+            "detail": "No matching normalized author names found between the two records.",
+            "meta": author_meta,
+        }
+
+    return {
+        "version": 1,
+        "classification": pair_eval.get("tier"),
+        "safe_to_reuse": bool(pair_eval.get("safe_to_reuse")),
+        "requires_review": bool(pair_eval.get("requires_review")),
+        "matched_rules": matched_rules,
+        "metadata_discrepancies": discrepancies,
+        "summary": pair_eval.get("summary") or "",
+        "significant_tokens": significant_tokens,
+        "fields": [doi_field, title_field, year_field, venue_field, authors_field],
     }
 
 
