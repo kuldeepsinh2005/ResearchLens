@@ -277,6 +277,14 @@ class DuplicateDecisionScanAPITests(TestCase):
         )
         self.assertEqual(res_run.status_code, 400)
 
+        # Mismatched scan_started_at -> 400
+        mismatched_started_at = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        res_started = self.client.post(
+            SCAN_URL, {**base_cont, "scan_started_at": mismatched_started_at}, format="json"
+        )
+        self.assertEqual(res_started.status_code, 400)
+        self.assertIn("scan_started_at", res_started.data)
+
         # Omitted or changed updated_after -> 400
         no_ua = {k: v for k, v in base_cont.items() if k != "updated_after"}
         self.assertEqual(self.client.post(SCAN_URL, no_ua, format="json").status_code, 400)
@@ -290,6 +298,24 @@ class DuplicateDecisionScanAPITests(TestCase):
         self.assertEqual(res_dry.status_code, 400)
         self.assertIn("dry_run", res_dry.data)
 
+        # Switched dry_run False -> True -> 400
+        live_b1 = self.client.post(SCAN_URL, {"limit": 1, "dry_run": False}, format="json")
+        self.assertEqual(live_b1.status_code, 200)
+        res_ft = self.client.post(
+            SCAN_URL,
+            {
+                "after_id": live_b1.data["next_cursor"],
+                "limit": 1,
+                "scan_run_id": live_b1.data["scan_run_id"],
+                "scan_started_at": live_b1.data["scan_started_at"],
+                "continuation_token": live_b1.data["continuation_token"],
+                "dry_run": True,
+            },
+            format="json",
+        )
+        self.assertEqual(res_ft.status_code, 400)
+        self.assertIn("dry_run", res_ft.data)
+
     def test_invalid_request_parameters_and_sanitized_errors(self):
         self.client.force_authenticate(user=self.super_admin)
 
@@ -297,7 +323,12 @@ class DuplicateDecisionScanAPITests(TestCase):
             {"limit": 0},
             {"limit": 201},
             {"limit": "abc"},
+            {"limit": "10"},
+            {"limit": 1.9},
+            {"limit": 10.0},
             {"limit": True},
+            {"limit": None},
+            {"unknown_field": "unexpected"},
             {"after_id": "not-a-uuid"},
             {"updated_after": "not-a-timestamp"},
             {"dry_run": "yes"},

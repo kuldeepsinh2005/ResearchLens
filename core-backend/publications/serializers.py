@@ -1446,10 +1446,25 @@ class DuplicateScanInputSerializer(serializers.Serializer):
     )
     dry_run = serializers.BooleanField(required=False, default=False)
 
+    def to_internal_value(self, data):
+        if isinstance(data, dict):
+            unknown_keys = sorted(set(data.keys()) - set(self.fields.keys()))
+            if unknown_keys:
+                raise serializers.ValidationError(
+                    {key: "Unknown field is not allowed." for key in unknown_keys}
+                )
+            if "limit" in data:
+                raw_limit = data["limit"]
+                if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+                    raise serializers.ValidationError(
+                        {"limit": "limit must be an actual integer between 1 and 200."}
+                    )
+        return super().to_internal_value(data)
+
     def validate_limit(self, value):
         raw = self.initial_data.get("limit") if isinstance(self.initial_data, dict) else None
-        if isinstance(raw, bool):
-            raise serializers.ValidationError("limit must be an integer, not a boolean.")
+        if raw is not None and (isinstance(raw, bool) or not isinstance(raw, int)):
+            raise serializers.ValidationError("limit must be an actual integer between 1 and 200.")
         return value
 
     def validate_dry_run(self, value):
