@@ -555,13 +555,38 @@ def ingest_publication_candidate(
                 "warnings": [dedup["reason"]],
             }
 
-    # In MANUAL_CREATE mode, never silently auto-reuse a STRONG_BIBLIOGRAPHIC_MATCH:
-    # faculty intentionally submitting a new publication without an exact DOI conflict
-    # must create a separate record for subsequent Super Admin duplicate review.
+    # In MANUAL_CREATE mode, an EXACT_DOI_MATCH discovered at ingestion time must be
+    # rejected BEFORE entering the reuse branch so no association side effects occur.
+    if (
+        ingestion_mode == "MANUAL_CREATE"
+        and confirmed_publication_id is None
+        and dedup is not None
+        and dedup.get("classification") == "EXACT_DOI_MATCH"
+    ):
+        return {
+            "action": "CONFIRMATION_REQUIRED",
+            "classification": dedup["classification"],
+            "publication_id": None,
+            "safe_to_reuse": False,
+            "requires_review": True,
+            "requires_confirmation": True,
+            "candidates": dedup["candidates"],
+            "evidence": dedup.get("evidence"),
+            "created_associations": [],
+            "preserved_associations": [],
+            "ambiguous_authors": [],
+            "external_authors": [],
+            "warnings": [dedup["reason"]],
+        }
+
+    # In MANUAL_CREATE mode, never silently auto-reuse EXACT_DOI_MATCH or
+    # STRONG_BIBLIOGRAPHIC_MATCH: faculty must never get an unintended association
+    # side effect or silent reuse on manual creation.
     allow_auto_reuse = not (
         ingestion_mode == "MANUAL_CREATE"
         and dedup is not None
-        and dedup.get("classification") == "STRONG_BIBLIOGRAPHIC_MATCH"
+        and dedup.get("classification")
+        in ("EXACT_DOI_MATCH", "STRONG_BIBLIOGRAPHIC_MATCH")
     )
     reuse_pub_id = (
         str(confirmed_publication_id)

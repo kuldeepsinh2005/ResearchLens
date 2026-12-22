@@ -257,6 +257,209 @@ class ManualSubmitDuplicateIntegrationTests(TestCase):
         self.assertEqual(prev_multi.data["classification"], "FUZZY_DUPLICATE_CANDIDATE")
         self.assertGreaterEqual(len(prev_multi.data["candidates"]), 2)
 
+    def test_exact_doi_appearing_at_ingestion_blocks_without_association_side_effects(self):
+        from publications.deduplication import (
+            classify_publication_candidate as real_legacy_classify,
+        )
+
+        self.client.force_authenticate(user=self.user)
+        author_fields = (
+            "id",
+            "faculty_id",
+            "author_name",
+            "author_position",
+            "approval_status",
+            "is_removed",
+            "updated_by_id",
+            "unclaimed_faculty_ids",
+        )
+        assoc_before = list(
+            PublicationAuthor.objects.filter(publication=self.pub_doi)
+            .order_by("author_position", "id")
+            .values(*author_fields)
+        )
+        pub_before = Publication.objects.count()
+        title_before = self.pub_doi.title
+
+        # First call (in create_manual_publication via classify_candidate) sees NEW;
+        # second call (in ingestion via classify_publication_candidate) sees the real
+        # EXACT_DOI_MATCH to simulate a concurrent insert between the two checks.
+        calls = {"service": 0, "ingestion": 0}
+
+        def _pre_check_new(candidate, **kwargs):
+            calls["service"] += 1
+            return {
+                "classification": "NEW",
+                "matching_publication_id": None,
+                "candidate_publication_ids": [],
+                "candidates": [],
+                "safe_to_reuse": False,
+                "requires_review": False,
+                "reason": "No match (simulated pre-race check).",
+                "evidence": None,
+            }
+
+        def _ingestion_sees_exact_doi(candidate, **kwargs):
+            calls["ingestion"] += 1
+            return real_legacy_classify(candidate, **kwargs)
+
+        with patch(
+            "publications.duplicate_engine.classify_candidate", side_effect=_pre_check_new
+        ), patch(
+            "publications.ingestion.classify_publication_candidate",
+            side_effect=_ingestion_sees_exact_doi,
+        ):
+            # Position 1 is Bob Mehta (linked on pub_doi), Position 2 is Alice Patel (unlinked).
+            # Without the early guard, the old REUSED branch would link Alice to position 2.
+            res = self.client.post(
+                "/api/v1/publications/manual-submit/",
+                self._base_payload(
+                    title="Completely Distinct Racing Title",
+                    doi=self.pub_doi.doi,
+                    publication_year=2025,
+                    authors=[
+                        {"author_name": "Bob Mehta", "author_position": 1},
+                        {
+                            "author_name": "Alice Patel",
+                            "author_position": 2,
+                            "faculty_profile_id": str(self.faculty.id),
+                        },
+                    ],
+                ),
+                format="json",
+            )
+
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(calls["service"], 1)
+        self.assertEqual(calls["ingestion"], 1)
+        self.assertEqual(Publication.objects.count(), pub_before)
+        assoc_after = list(
+            PublicationAuthor.objects.filter(publication=self.pub_doi)
+            .order_by("author_position", "id")
+            .values(*author_fields)
+        )
+        self.assertEqual(assoc_after, assoc_before)
+        self.pub_doi.refresh_from_db()
+        self.assertEqual(self.pub_doi.title, title_before)
+
+    def test_exact_doi_db_uniqueness_race_blocks_without_association_side_effects(self):
+        from publications.duplicate_engine import classify_candidate as real_classify
+
+        self.client.force_authenticate(user=self.user)
+        author_fields = (
+            "id",
+            "faculty_id",
+            "author_name",
+            "author_position",
+            "approval_status",
+            "is_removed",
+            "updated_by_id",
+            "unclaimed_faculty_ids",
+        )
+        assoc_before = list(
+            PublicationAuthor.objects.filter(publication=self.pub_doi)
+            .order_by("author_position", "id")
+            .values(*author_fields)
+        )
+        pub_before = Publication.objects.count()
+
+        # Both classify checks miss the existing DOI row so the real PostgreSQL
+        # uq_publication_normalized_doi constraint fires inside ingestion's transaction.atomic().
+        new_result = {
+            "classification": "NEW",
+            "matching_publication_id": None,
+            "candidate_publication_ids": [],
+            "candidates": [],
+            "safe_to_reuse": False,
+            "requires_review": False,
+            "reason": "No match (simulated pre-constraint race).",
+            "evidence": None,
+        }
+        with patch(
+            "publications.duplicate_engine.classify_candidate", return_value=new_result
+        ), patch(
+            "publications.ingestion.classify_publication_candidate", return_value=new_result
+        ):
+            res = self.client.post(
+                "/api/v1/publications/manual-submit/",
+                self._base_payload(
+                    title="Race Losing Manual Title",
+                    doi=self.pub_doi.doi,
+                    publication_year=2025,
+                    authors=[
+                        {"author_name": "Bob Mehta", "author_position": 1},
+                        {
+                            "author_name": "Alice Patel",
+                            "author_position": 2,
+                            "faculty_profile_id": str(self.faculty.id),
+                        },
+                    ],
+                ),
+                format="json",
+            )
+
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("doi", res.data)
+        self.assertEqual(str(res.data["existing_publication_id"]), str(self.pub_doi.id))
+        self.assertEqual(Publication.objects.count(), pub_before)
+        assoc_after = list(
+            PublicationAuthor.objects.filter(publication=self.pub_doi)
+            .order_by("author_position", "id")
+            .values(*author_fields)
+        )
+        self.assertEqual(assoc_after, assoc_before)
+        # Ensure normal classification still sees the winning row cleanly
+        self.assertEqual(
+            real_classify({"title": "Any", "doi": self.pub_doi.doi})["classification"],
+            "EXACT_DOI_MATCH",
+        )
+
+    def test_other_ingestion_mode_exact_doi_reuse_remains_unchanged(self):
+        from publications.ingestion import ingest_publication_candidate
+
+        other_user = User.objects.create_user(
+            email="manualdup.other@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
+        )
+        other_fac = FacultyProfile.objects.create(
+            user=other_user,
+            department=self.dept,
+            full_name="Carol Shah",
+            designation="Assistant Professor",
+        )
+        PublicationAuthor.objects.create(
+            publication=self.pub_doi,
+            faculty=None,
+            author_name="Carol Shah",
+            author_position=3,
+            approval_status=None,
+        )
+        res = ingest_publication_candidate(
+            candidate={
+                "title": self.pub_doi.title,
+                "doi": self.pub_doi.doi,
+                "publication_year": 2025,
+                "venue_name": "COMS2",
+                "authors": [
+                    {"author_name": "Alice Patel", "author_position": 1},
+                    {"author_name": "Bob Mehta", "author_position": 2},
+                    {"author_name": "Carol Shah", "author_position": 3},
+                ],
+            },
+            actor_faculty=other_fac,
+            actor_user=other_user,
+            ingestion_mode="DISCOVERY_IMPORT",
+            actor_author_position=3,
+        )
+        self.assertEqual(res["action"], "REUSED")
+        self.assertEqual(res["publication_id"], str(self.pub_doi.id))
+        self.assertTrue(
+            PublicationAuthor.objects.filter(
+                publication=self.pub_doi,
+                faculty=other_fac,
+                approval_status=ApprovalStatus.PENDING,
+            ).exists()
+        )
+
     @patch("publications.views.search_enrichment_candidates")
     def test_enrichment_search_attaches_safe_duplicate_check(self, mock_search):
         mock_search.return_value = {
