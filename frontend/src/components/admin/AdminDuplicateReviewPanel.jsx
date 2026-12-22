@@ -95,7 +95,12 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
 
   const listReqIdRef = useRef(0);
   const detailReqIdRef = useRef(0);
+  const selectedIdRef = useRef(null);
   const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -132,6 +137,7 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
     if (!decisionId) return;
     const reqId = ++detailReqIdRef.current;
     setLoadingDetail(true);
+    selectedIdRef.current = decisionId;
     setSelectedId(decisionId);
     if (resetForm) {
       setActionNotes("");
@@ -159,7 +165,8 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
   };
 
   const handleTransition = async (actionType) => {
-    if (!selectedDetail) return;
+    if (!selectedDetail || submittingAction) return;
+    const targetDecisionId = selectedDetail.id;
     const trimmedNotes = actionNotes.trim();
 
     if (
@@ -181,27 +188,33 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
     try {
       let updated;
       if (actionType === "confirm_distinct") {
-        updated = await duplicateDecisionsApi.confirmDistinct(selectedDetail.id, payload);
-        setSuccess("Decision marked as CONFIRMED_DISTINCT.");
+        updated = await duplicateDecisionsApi.confirmDistinct(targetDecisionId, payload);
+        if (isMountedRef.current) setSuccess("Decision marked as CONFIRMED_DISTINCT.");
       } else if (actionType === "defer") {
-        updated = await duplicateDecisionsApi.defer(selectedDetail.id, payload);
-        setSuccess("Decision deferred.");
+        updated = await duplicateDecisionsApi.defer(targetDecisionId, payload);
+        if (isMountedRef.current) setSuccess("Decision deferred.");
       } else if (actionType === "reopen") {
-        updated = await duplicateDecisionsApi.reopen(selectedDetail.id, payload);
-        setSuccess("Decision reopened.");
+        updated = await duplicateDecisionsApi.reopen(targetDecisionId, payload);
+        if (isMountedRef.current) setSuccess("Decision reopened.");
       }
       if (!isMountedRef.current) return;
-      setSelectedDetail(updated);
-      setActionNotes("");
-      setCanonicalTargetId("");
-      setConfirmMergeChecked(false);
+      if (selectedIdRef.current === targetDecisionId) {
+        setSelectedDetail(updated);
+        setActionNotes("");
+        setCanonicalTargetId("");
+        setConfirmMergeChecked(false);
+      }
       await loadQueue();
       if (onChanged) await onChanged();
     } catch (err) {
       if (!isMountedRef.current) return;
       setError(err.message || "Could not update duplicate decision.");
-      // Refresh both detail and queue to recover from stale expected_decision errors
-      await Promise.all([loadDetail(selectedDetail.id, { resetForm: false }), loadQueue()]);
+      // Refresh both detail (only if still selected) and queue to recover from stale errors
+      const refreshes = [loadQueue()];
+      if (selectedIdRef.current === targetDecisionId) {
+        refreshes.push(loadDetail(targetDecisionId, { resetForm: false }));
+      }
+      await Promise.all(refreshes);
     } finally {
       if (isMountedRef.current) {
         setSubmittingAction(false);
@@ -210,7 +223,8 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
   };
 
   const handleConfirmMerge = async () => {
-    if (!isSuperAdmin || !selectedDetail) return;
+    if (!isSuperAdmin || !selectedDetail || submittingAction) return;
+    const targetDecisionId = selectedDetail.id;
     if (!selectedDetail.publication_a_exists || !selectedDetail.publication_b_exists) {
       setError("Both publications must exist before merging.");
       return;
@@ -232,22 +246,28 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
     setError("");
     setSuccess("");
     try {
-      const res = await duplicateDecisionsApi.confirmDuplicate(selectedDetail.id, {
+      const res = await duplicateDecisionsApi.confirmDuplicate(targetDecisionId, {
         canonical_publication_id: canonicalTargetId,
         notes: actionNotes.trim(),
       });
       if (!isMountedRef.current) return;
-      setSelectedDetail(res?.decision || null);
-      setActionNotes("");
-      setCanonicalTargetId("");
-      setConfirmMergeChecked(false);
+      if (selectedIdRef.current === targetDecisionId) {
+        setSelectedDetail(res?.decision || null);
+        setActionNotes("");
+        setCanonicalTargetId("");
+        setConfirmMergeChecked(false);
+      }
       setSuccess("Duplicate confirmed and publications merged canonically.");
       await loadQueue();
       if (onChanged) await onChanged();
     } catch (err) {
       if (!isMountedRef.current) return;
       setError(err.message || "Failed to confirm duplicate and merge.");
-      await Promise.all([loadDetail(selectedDetail.id, { resetForm: false }), loadQueue()]);
+      const refreshes = [loadQueue()];
+      if (selectedIdRef.current === targetDecisionId) {
+        refreshes.push(loadDetail(targetDecisionId, { resetForm: false }));
+      }
+      await Promise.all(refreshes);
     } finally {
       if (isMountedRef.current) {
         setSubmittingAction(false);
@@ -700,8 +720,9 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
                 </div>
                 <button
                   type="button"
+                  disabled={submittingAction}
                   onClick={() => loadDetail(item.id)}
-                  className="shrink-0 px-3 py-1.5 rounded-lg border border-indigo-200 text-indigo-700 text-xs font-medium hover:bg-indigo-50"
+                  className="shrink-0 px-3 py-1.5 rounded-lg border border-indigo-200 text-indigo-700 text-xs font-medium hover:bg-indigo-50 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isSelected ? "Reload Detail" : "Review Pair"}
                 </button>
@@ -729,15 +750,17 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
             </div>
             <button
               type="button"
+              disabled={submittingAction}
               onClick={() => {
                 detailReqIdRef.current += 1;
+                selectedIdRef.current = null;
                 setSelectedId(null);
                 setSelectedDetail(null);
                 setCanonicalTargetId("");
                 setConfirmMergeChecked(false);
                 setActionNotes("");
               }}
-              className="text-xs text-slate-600 underline hover:text-slate-900"
+              className="text-xs text-slate-600 underline hover:text-slate-900 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Close
             </button>
@@ -770,10 +793,11 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
                     </label>
                     <textarea
                       rows={2}
+                      disabled={submittingAction}
                       value={actionNotes}
                       onChange={(e) => setActionNotes(e.target.value)}
                       placeholder="Add concise reasoning for this decision..."
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm disabled:opacity-50"
                     />
                   </div>
 
@@ -819,6 +843,7 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
                         <label className="flex items-start gap-2 cursor-pointer">
                           <input
                             type="radio"
+                            disabled={submittingAction}
                             name={`canonical-target-${selectedDetail.id}`}
                             value={String(selectedDetail.publication_a_uuid)}
                             checked={
@@ -842,6 +867,7 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
                         <label className="flex items-start gap-2 cursor-pointer">
                           <input
                             type="radio"
+                            disabled={submittingAction}
                             name={`canonical-target-${selectedDetail.id}`}
                             value={String(selectedDetail.publication_b_uuid)}
                             checked={
@@ -867,6 +893,7 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
                       <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
                         <input
                           type="checkbox"
+                          disabled={submittingAction}
                           checked={confirmMergeChecked}
                           onChange={(e) => setConfirmMergeChecked(e.target.checked)}
                         />
