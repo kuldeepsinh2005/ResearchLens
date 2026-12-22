@@ -762,12 +762,20 @@ def _get_admin_duplicate_decisions_queryset(user):
 
 
 def _get_faculty_duplicate_decisions_queryset(user, faculty_profile):
-    """Return duplicate decisions involving any of the faculty's publications or reported by them."""
+    """Return duplicate decisions involving publications with an eligible faculty association."""
+    eligible_statuses = (ApprovalStatus.APPROVED, ApprovalStatus.PENDING)
     return (
         PublicationDuplicateDecision.objects.filter(
-            Q(reported_by=user)
-            | Q(publication_a__authors__faculty=faculty_profile)
-            | Q(publication_b__authors__faculty=faculty_profile)
+            Q(
+                publication_a__authors__faculty=faculty_profile,
+                publication_a__authors__is_removed=False,
+                publication_a__authors__approval_status__in=eligible_statuses,
+            )
+            | Q(
+                publication_b__authors__faculty=faculty_profile,
+                publication_b__authors__is_removed=False,
+                publication_b__authors__approval_status__in=eligible_statuses,
+            )
         )
         .distinct()
     )

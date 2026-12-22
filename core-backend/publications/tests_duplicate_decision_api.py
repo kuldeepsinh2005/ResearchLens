@@ -223,7 +223,7 @@ class DuplicateDecisionAPITests(TestCase):
             actor_user=self.it_admin,
         )
 
-        # 3 & 4. Faculty GET /my/ still returns eligible detections with full privacy protections
+        # 3 & 4. Faculty GET /my/ returns eligible detections only (removed pub excluded) with full privacy
         self.client.force_authenticate(user=self.ce_user)
         res_my = self.client.get("/api/v1/publications/duplicate-decisions/my/")
         self.assertEqual(res_my.status_code, 200)
@@ -235,7 +235,8 @@ class DuplicateDecisionAPITests(TestCase):
         self.assertNotIn("faculty_profile_id", str(res_my.data))
         my_ids = {r["id"] for r in res_my.data["results"]}
         self.assertIn(dec_id, my_ids)
-        self.assertIn(res_super_report.data["id"], my_ids)
+        # pub_ce_private has is_removed=True -> must NOT grant visibility in /my/
+        self.assertNotIn(res_super_report.data["id"], my_ids)
         self.assertNotIn(str(it_dec.id), my_ids)
 
         # Faculty is forbidden from all admin endpoints
@@ -273,6 +274,73 @@ class DuplicateDecisionAPITests(TestCase):
             ).status_code,
             403,
         )
+
+    def test_faculty_my_queryset_eligibility_rules(self):
+        # Test A: Eligible own publication (APPROVED + PENDING, non-removed) -> included
+        pending_own_pub = _pub("CE Pending Non-Removed Paper", venue="COMS2")
+        PublicationAuthor.objects.create(
+            publication=pending_own_pub,
+            faculty=self.ce_fac,
+            author_name="Alice Patel",
+            author_position=1,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=False,
+        )
+        dec_eligible_own, _ = report_duplicate_pair(
+            publication_a_id=self.pub_ce_a.id,
+            publication_b_id=pending_own_pub.id,
+            actor_user=self.super_admin,
+        )
+
+        # Test B: Cross-repository detection (one eligible CE pub + one IT pub) -> included
+        dec_cross_repo, _ = report_duplicate_pair(
+            publication_a_id=self.pub_ce_a.id,
+            publication_b_id=self.pub_it.id,
+            actor_user=self.super_admin,
+        )
+
+        # Test C: Legacy reported_by=user with neither publication associated -> excluded
+        other_pub_1 = _pub("Unrelated Other Paper 1", venue="Other Venue")
+        other_pub_2 = _pub("Unrelated Other Paper 2", venue="Other Venue")
+        dec_legacy_reported, _ = report_duplicate_pair(
+            publication_a_id=other_pub_1.id,
+            publication_b_id=other_pub_2.id,
+            actor_user=self.ce_user,
+        )
+
+        # Test D: Removed association only -> excluded
+        dec_removed_only, _ = report_duplicate_pair(
+            publication_a_id=self.pub_ce_private.id,  # is_removed=True
+            publication_b_id=other_pub_1.id,
+            actor_user=self.super_admin,
+        )
+
+        # Test E: Rejected association only -> excluded
+        rejected_own_pub = _pub("CE Rejected Paper", venue="COMS2")
+        PublicationAuthor.objects.create(
+            publication=rejected_own_pub,
+            faculty=self.ce_fac,
+            author_name="Alice Patel",
+            author_position=1,
+            approval_status=ApprovalStatus.REJECTED,
+            is_removed=False,
+        )
+        dec_rejected_only, _ = report_duplicate_pair(
+            publication_a_id=rejected_own_pub.id,
+            publication_b_id=other_pub_2.id,
+            actor_user=self.super_admin,
+        )
+
+        self.client.force_authenticate(user=self.ce_user)
+        res = self.client.get("/api/v1/publications/duplicate-decisions/my/")
+        self.assertEqual(res.status_code, 200)
+        returned_ids = {row["id"] for row in res.data["results"]}
+
+        self.assertIn(str(dec_eligible_own.id), returned_ids)
+        self.assertIn(str(dec_cross_repo.id), returned_ids)
+        self.assertNotIn(str(dec_legacy_reported.id), returned_ids)
+        self.assertNotIn(str(dec_removed_only.id), returned_ids)
+        self.assertNotIn(str(dec_rejected_only.id), returned_ids)
 
     def test_dept_admin_scoping_transitions_cross_dept_and_no_actor_id(self):
         # CE-only decision
