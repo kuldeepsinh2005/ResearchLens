@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { adminFacultyApi, departmentsApi } from "../api/client.js";
 import AlertBanner from "../components/AlertBanner.jsx";
+import AdminDuplicateReviewPanel from "../components/admin/AdminDuplicateReviewPanel.jsx";
 import AdminPublicationManagementPanel from "../components/admin/AdminPublicationManagementPanel.jsx";
 import DuplicateMergePanel from "../components/admin/DuplicateMergePanel.jsx";
 import PaginationControls from "../components/PaginationControls.jsx";
@@ -1099,6 +1100,8 @@ export default function AdminWorkspacePage() {
           onPageChange={setFacultyPage}
         />
       </section>
+
+      <AdminDuplicateReviewPanel isSuperAdmin={isSuperAdmin} onChanged={loadData} />
 
       <AdminPublicationManagementPanel isSuperAdmin={isSuperAdmin} />
 

@@ -326,3 +326,40 @@ export const adminFacultyApi = {
   discoverWorks: (id) =>
     apiRequest(`/admin/faculty/${id}/discover-works/`, { method: "POST", auth: true }),
 };
+
+export const duplicateDecisionsApi = {
+  list: (params = {}) =>
+    apiRequest(`/publications/duplicate-decisions/${toQueryString(params)}`, { auth: true }),
+  getDetail: (id) =>
+    apiRequest(`/publications/duplicate-decisions/${id}/`, { auth: true }),
+  confirmDistinct: (id, payload) =>
+    apiRequest(`/publications/duplicate-decisions/${id}/confirm-distinct/`, {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }),
+  defer: (id, payload) =>
+    apiRequest(`/publications/duplicate-decisions/${id}/defer/`, {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }),
+  reopen: (id, payload) =>
+    apiRequest(`/publications/duplicate-decisions/${id}/reopen/`, {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }),
+  confirmDuplicate: (id, payload) =>
+    apiRequest(`/publications/duplicate-decisions/${id}/confirm-duplicate/`, {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }),
+  scan: (payload = {}) =>
+    apiRequest("/publications/duplicate-decisions/scan/", {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }),
+};
