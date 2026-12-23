@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import html
 import logging
 import re
 import time
@@ -25,6 +26,7 @@ from .providers import (
     CrossrefClient,
     OpenAlexClient,
     collect_provider_stats,
+    enrichment_http_client,
     search_enrichment_candidates,
 )
 
@@ -2378,30 +2380,55 @@ def _get_missing_enrichment_fields(record: dict[str, Any] | None) -> list[str]:
     return missing
 
 
+_MAX_ENRICHMENT_QUERY_AUTHORS = 2
+_MAX_ENRICHMENT_QUERY_VENUE_CHARS = 80
+
+
+def _clean_query_fragment(value: Any) -> str:
+    """Decode HTML entities, strip redundant BibTeX braces/escapes, and collapse whitespace."""
+    if not isinstance(value, str):
+        return ""
+    text = html.unescape(value)
+    text = text.replace(r"\&", "&").replace("{", "").replace("}", "")
+    text = _WHITESPACE_RE.sub(" ", text).strip()
+    return text.rstrip(".,;:").strip()
+
+
+def _truncate_at_word_boundary(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    clipped = text[:max_chars].rsplit(" ", 1)[0].strip()
+    return clipped or text[:max_chars].strip()
+
+
 def _build_enrichment_query(record: dict[str, Any]) -> str | None:
-    """Build a bibliographic search query without requiring publication year."""
+    """Build a concise bibliographic search query without requiring publication year.
+
+    Preserves the title, up to two author names, optional cleaned venue (bounded to avoid
+    overly verbose conference proceedings titles), and optional publication year.
+    """
     parts: list[str] = []
-    title = (record.get("title") or "").strip() if isinstance(record.get("title"), str) else ""
+    title = _clean_query_fragment(record.get("title"))
     if title:
         parts.append(title)
     authors = record.get("authors") or []
     author_names: list[str] = []
     for entry in authors:
         if isinstance(entry, dict):
-            name = (entry.get("author_name") or entry.get("name") or "").strip()
+            name = _clean_query_fragment(entry.get("author_name") or entry.get("name"))
         elif isinstance(entry, str):
-            name = entry.strip()
+            name = _clean_query_fragment(entry)
         else:
             name = ""
         if name:
             author_names.append(name)
-        if len(author_names) >= 3:
+        if len(author_names) >= _MAX_ENRICHMENT_QUERY_AUTHORS:
             break
     if author_names:
         parts.append(" ".join(author_names))
-    venue = (record.get("venue_name") or "").strip() if isinstance(record.get("venue_name"), str) else ""
+    venue = _clean_query_fragment(record.get("venue_name"))
     if venue:
-        parts.append(venue)
+        parts.append(_truncate_at_word_boundary(venue, _MAX_ENRICHMENT_QUERY_VENUE_CHARS))
     year = _parse_positive_year(record.get("publication_year"))
     if year is not None:
         parts.append(str(year))
@@ -2473,7 +2500,7 @@ def enrich_scholar_records(
     cache_misses = 0
     batch_start = time.monotonic()
 
-    with collect_provider_stats() as provider_stats:
+    with collect_provider_stats() as provider_stats, enrichment_http_client():
         for item in parsed_items:
             idx = item.get("index")
             if target_set is not None and idx not in target_set:

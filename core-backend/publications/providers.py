@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import datetime
+import html
 import logging
 import re
 import time
@@ -28,6 +29,29 @@ logger = logging.getLogger(__name__)
 _active_provider_stats: contextvars.ContextVar[dict[str, int] | None] = (
     contextvars.ContextVar("active_provider_stats", default=None)
 )
+
+_active_http_clients: contextvars.ContextVar[dict[str, httpx.Client] | None] = (
+    contextvars.ContextVar("active_http_clients", default=None)
+)
+
+
+@contextlib.contextmanager
+def enrichment_http_client(timeout: float = PROVIDER_TIMEOUT_SECONDS):
+    """Provide request-scoped httpx.Client instances reused per provider and always closed."""
+    with contextlib.ExitStack() as stack:
+        clients = {
+            MetadataSource.CROSSREF: stack.enter_context(
+                httpx.Client(timeout=timeout, headers=CrossrefClient(timeout=timeout)._headers())
+            ),
+            MetadataSource.OPENALEX: stack.enter_context(
+                httpx.Client(timeout=timeout, headers=OpenAlexClient(timeout=timeout)._headers())
+            ),
+        }
+        token = _active_http_clients.set(clients)
+        try:
+            yield clients
+        finally:
+            _active_http_clients.reset(token)
 
 
 @contextlib.contextmanager
@@ -116,6 +140,15 @@ def _clean_str(value: Any) -> str | None:
     return cleaned or None
 
 
+def _normalize_search_query(value: Any) -> str | None:
+    """Decode HTML entities and collapse whitespace for bibliographic search queries."""
+    if not isinstance(value, str):
+        return None
+    decoded = html.unescape(value)
+    cleaned = _WHITESPACE_RE.sub(" ", decoded).strip()
+    return cleaned or None
+
+
 def _parse_iso_date(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
@@ -183,8 +216,13 @@ class CrossrefClient:
 
     BASE_URL = "https://api.crossref.org/works"
 
-    def __init__(self, timeout: float = PROVIDER_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self,
+        timeout: float = PROVIDER_TIMEOUT_SECONDS,
+        http_client: httpx.Client | None = None,
+    ) -> None:
         self.timeout = timeout
+        self._http_client = http_client
 
     def _headers(self) -> dict[str, str]:
         mailto = getattr(settings, "CROSSREF_MAILTO", "") or ""
@@ -202,20 +240,28 @@ class CrossrefClient:
         if mailto:
             params["mailto"] = mailto
 
+        cleaned_query = _normalize_search_query(query)
         if doi:
             url = f"{self.BASE_URL}/{quote(doi, safe='')}"
-        elif query:
+        elif cleaned_query:
             url = self.BASE_URL
-            params["query.bibliographic"] = query
+            params["query.bibliographic"] = cleaned_query
             params["rows"] = MAX_QUERY_RESULTS
         else:
             return [], None
 
         search_mode = "doi" if doi else "query"
+        active_clients = _active_http_clients.get()
+        shared_client = self._http_client or (
+            active_clients.get(MetadataSource.CROSSREF) if active_clients else None
+        )
         start = time.monotonic()
         try:
-            with httpx.Client(timeout=self.timeout, headers=self._headers()) as client:
-                response = client.get(url, params=params)
+            if shared_client is not None:
+                response = shared_client.get(url, params=params)
+            else:
+                with httpx.Client(timeout=self.timeout, headers=self._headers()) as client:
+                    response = client.get(url, params=params)
         except httpx.TimeoutException as exc:
             _record_provider_event(
                 provider=MetadataSource.CROSSREF,
@@ -425,8 +471,13 @@ class OpenAlexClient:
 
     BASE_URL = "https://api.openalex.org/works"
 
-    def __init__(self, timeout: float = PROVIDER_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self,
+        timeout: float = PROVIDER_TIMEOUT_SECONDS,
+        http_client: httpx.Client | None = None,
+    ) -> None:
         self.timeout = timeout
+        self._http_client = http_client
 
     def _headers(self) -> dict[str, str]:
         mailto = getattr(settings, "OPENALEX_MAILTO", "") or ""
@@ -444,20 +495,28 @@ class OpenAlexClient:
         if mailto:
             params["mailto"] = mailto
 
+        cleaned_query = _normalize_search_query(query)
         if doi:
             url = f"{self.BASE_URL}/https://doi.org/{quote(doi, safe='/')}"
-        elif query:
+        elif cleaned_query:
             url = self.BASE_URL
-            params["search"] = query
+            params["search"] = cleaned_query
             params["per-page"] = MAX_QUERY_RESULTS
         else:
             return [], None
 
         search_mode = "doi" if doi else "query"
+        active_clients = _active_http_clients.get()
+        shared_client = self._http_client or (
+            active_clients.get(MetadataSource.OPENALEX) if active_clients else None
+        )
         start = time.monotonic()
         try:
-            with httpx.Client(timeout=self.timeout, headers=self._headers()) as client:
-                response = client.get(url, params=params)
+            if shared_client is not None:
+                response = shared_client.get(url, params=params)
+            else:
+                with httpx.Client(timeout=self.timeout, headers=self._headers()) as client:
+                    response = client.get(url, params=params)
         except httpx.TimeoutException as exc:
             _record_provider_event(
                 provider=MetadataSource.OPENALEX,
@@ -846,19 +905,27 @@ def search_enrichment_candidates(
     non-empty value, DOI lookup is preferred for deterministic matching.
     """
     normalized_doi_val = normalize_doi(doi)
-    cleaned_query = _clean_str(query)
+    cleaned_query = _normalize_search_query(query)
 
     lookup_doi = normalized_doi_val
     lookup_query = None if lookup_doi else cleaned_query
 
-    crossref_candidates, crossref_warning = CrossrefClient().search(
-        doi=lookup_doi,
-        query=lookup_query,
-    )
-    openalex_candidates, openalex_warning = OpenAlexClient().search(
-        doi=lookup_doi,
-        query=lookup_query,
-    )
+    active_clients = _active_http_clients.get()
+    if active_clients is not None:
+        crossref_candidates, crossref_warning = CrossrefClient(
+            http_client=active_clients.get(MetadataSource.CROSSREF)
+        ).search(doi=lookup_doi, query=lookup_query)
+        openalex_candidates, openalex_warning = OpenAlexClient(
+            http_client=active_clients.get(MetadataSource.OPENALEX)
+        ).search(doi=lookup_doi, query=lookup_query)
+    else:
+        with enrichment_http_client() as clients:
+            crossref_candidates, crossref_warning = CrossrefClient(
+                http_client=clients.get(MetadataSource.CROSSREF)
+            ).search(doi=lookup_doi, query=lookup_query)
+            openalex_candidates, openalex_warning = OpenAlexClient(
+                http_client=clients.get(MetadataSource.OPENALEX)
+            ).search(doi=lookup_doi, query=lookup_query)
 
     warnings: list[dict[str, str]] = []
     if crossref_warning:

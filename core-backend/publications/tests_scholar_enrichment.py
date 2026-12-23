@@ -368,3 +368,108 @@ class ScholarMetadataEnrichmentTests(TestCase):
         self.assertTrue(any("WARNING:" in line for line in disc_logs.output if "enrichment_batch" in line))
         self.assertNotIn("Secret Sensitive Title", prov_joined2)
         self.assertNotIn("Secret Sensitive Title", disc_joined2)
+
+    @patch("publications.providers.httpx.Client")
+    def test_enrichment_reuses_single_http_client_and_closes_on_success(self, mock_client_cls):
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.__exit__.return_value = False
+        mock_client_cls.return_value = mock_client
+
+        empty_cr = MagicMock(status_code=200, headers={})
+        empty_cr.json.return_value = {"message": {"items": []}}
+        empty_oa = MagicMock(status_code=200, headers={})
+        empty_oa.json.return_value = {"results": []}
+        mock_client.get.side_effect = [empty_cr, empty_oa, empty_cr, empty_oa]
+
+        res = self.client.post(
+            "/api/v1/discovery/enrich/",
+            {
+                "records": [
+                    {"title": "First Shared Client Paper", "authors": ["Alice Patel"]},
+                    {"title": "Second Shared Client Paper", "authors": ["Alice Patel"]},
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        # Exactly one httpx.Client per provider (2 total) created and closed across all 4 requests
+        self.assertEqual(mock_client_cls.call_count, 2)
+        self.assertEqual(mock_client.__enter__.call_count, 2)
+        self.assertEqual(mock_client.__exit__.call_count, 2)
+        self.assertEqual(mock_client.get.call_count, 4)
+        # Per-provider headers are passed when constructing each provider client
+        for call in mock_client_cls.call_args_list:
+            self.assertIn("headers", call.kwargs)
+            self.assertIn("User-Agent", call.kwargs["headers"])
+
+    @patch("publications.providers.httpx.Client")
+    def test_enrichment_closes_http_client_when_provider_raises(self, mock_client_cls):
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.__exit__.return_value = False
+        mock_client_cls.return_value = mock_client
+
+        mock_client.get.side_effect = [
+            httpx.ReadTimeout("timeout"),
+            httpx.ConnectError("connection reset"),
+        ]
+
+        res = self.client.post(
+            "/api/v1/discovery/enrich/",
+            {"records": [{"title": "Exception Close Test Paper", "authors": ["Alice Patel"]}]},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["items"][0]["status"], "PROVIDER_ERROR")
+        self.assertEqual(mock_client_cls.call_count, 2)
+        self.assertEqual(mock_client.__exit__.call_count, 2)
+
+    def test_build_enrichment_query_decodes_html_entities_and_bounds_verbosity(self):
+        from publications.discovery import _build_enrichment_query
+
+        long_venue = (
+            "Proceedings of the International Conference on Advanced Computing, "
+            "Communication, Security, and Intelligent Systems, Vol. 12, Part 3."
+        )
+        query = _build_enrichment_query(
+            {
+                "title": "  ML &amp; NLP&#39;s {Role} in   Healthcare.\n",
+                "authors": ["Alice Patel", "Bob Mehta", "Carol Shah"],
+                "venue_name": f"  {long_venue}  ",
+                "publication_year": 2025,
+            }
+        )
+        self.assertIsNotNone(query)
+        self.assertNotIn("&amp;", query)
+        self.assertNotIn("&#39;", query)
+        self.assertNotIn("{", query)
+        self.assertNotIn("}", query)
+        self.assertNotIn("\n", query)
+        self.assertIn("ML & NLP's Role in Healthcare", query)
+        self.assertIn("Alice Patel Bob Mehta", query)
+        # Third author omitted to keep bibliographic query concise
+        self.assertNotIn("Carol Shah", query)
+        self.assertIn("2025", query)
+        self.assertIn("Proceedings of the International Conference", query)
+        self.assertLess(len(query), len(long_venue) + 80)
+
+    @patch("publications.providers.httpx.Client")
+    def test_crossref_query_normalization_decodes_html_entities(self, mock_client_cls):
+        from publications.providers import CrossrefClient
+
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.__exit__.return_value = False
+        resp = MagicMock(status_code=200, headers={})
+        resp.json.return_value = {"message": {"items": []}}
+        mock_client.get.return_value = resp
+        mock_client_cls.return_value = mock_client
+
+        candidates, warning = CrossrefClient().search(
+            query="  Security &amp;   Privacy\tfor IoT  "
+        )
+        self.assertEqual(candidates, [])
+        self.assertIsNone(warning)
+        sent_params = mock_client.get.call_args.kwargs["params"]
+        self.assertEqual(sent_params["query.bibliographic"], "Security & Privacy for IoT")
