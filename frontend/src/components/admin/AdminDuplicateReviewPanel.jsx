@@ -26,7 +26,19 @@ const UNRESOLVED_DECISIONS = new Set(["NEEDS_REVIEW", "REOPENED", "DEFERRED"]);
 const PENDING_DECISIONS = new Set(["NEEDS_REVIEW", "REOPENED"]);
 const REOPENABLE_DECISIONS = new Set(["DEFERRED", "CONFIRMED_DISTINCT"]);
 
+const QUEUE_PAGE_SIZE = 10;
 const EMPTY_PAGE = { count: 0, results: [], next: null, previous: null };
+
+function isInvalidPageError(err) {
+  if (!err || err.status !== 404) return false;
+  const detail =
+    typeof err.data?.detail === "string"
+      ? err.data.detail
+      : typeof err.message === "string"
+      ? err.message
+      : "";
+  return /^invalid page\.?$/i.test(detail.trim());
+}
 
 function normalizePage(res) {
   return {
@@ -96,6 +108,7 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
   const listReqIdRef = useRef(0);
   const detailReqIdRef = useRef(0);
   const selectedIdRef = useRef(null);
+  const skipNextLoadPageRef = useRef(null);
   const isMountedRef = useRef(true);
 
   useEffect(() => {
@@ -112,15 +125,43 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
   const loadQueue = useCallback(async () => {
     const reqId = ++listReqIdRef.current;
     setLoadingList(true);
+    const params = { page };
+    if (filters.workflow_status) params.workflow_status = filters.workflow_status;
+    if (filters.decision) params.decision = filters.decision;
     try {
-      const params = { page };
-      if (filters.workflow_status) params.workflow_status = filters.workflow_status;
-      if (filters.decision) params.decision = filters.decision;
       const res = await duplicateDecisionsApi.list(params);
       if (!isMountedRef.current || listReqIdRef.current !== reqId) return;
       setQueueData(normalizePage(res));
     } catch (err) {
       if (!isMountedRef.current || listReqIdRef.current !== reqId) return;
+      if (page > 1 && isInvalidPageError(err)) {
+        // Clear stale rows immediately before single bounded recovery against page 1
+        setQueueData(EMPTY_PAGE);
+        try {
+          const baseParams = { page: 1 };
+          if (filters.workflow_status) baseParams.workflow_status = filters.workflow_status;
+          if (filters.decision) baseParams.decision = filters.decision;
+          const firstPageRes = await duplicateDecisionsApi.list(baseParams);
+          if (!isMountedRef.current || listReqIdRef.current !== reqId) return;
+          const normalizedFirst = normalizePage(firstPageRes);
+          const lastValidPage =
+            normalizedFirst.count > 0
+              ? Math.max(1, Math.ceil(normalizedFirst.count / QUEUE_PAGE_SIZE))
+              : 1;
+          if (lastValidPage === 1) {
+            skipNextLoadPageRef.current = 1;
+            setQueueData(normalizedFirst);
+            setPage(1);
+          } else {
+            setPage(lastValidPage);
+          }
+          return;
+        } catch (recoveryErr) {
+          if (!isMountedRef.current || listReqIdRef.current !== reqId) return;
+          setError(recoveryErr.message || "Failed to load duplicate review queue.");
+          return;
+        }
+      }
       setError(err.message || "Failed to load duplicate review queue.");
     } finally {
       if (isMountedRef.current && listReqIdRef.current === reqId) {
@@ -130,8 +171,12 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
   }, [filters.decision, filters.workflow_status, page]);
 
   useEffect(() => {
+    if (skipNextLoadPageRef.current !== null && skipNextLoadPageRef.current === page) {
+      skipNextLoadPageRef.current = null;
+      return;
+    }
     loadQueue();
-  }, [loadQueue]);
+  }, [loadQueue, page]);
 
   const loadDetail = useCallback(async (decisionId, { resetForm = true } = {}) => {
     if (!decisionId) return;
@@ -735,7 +780,7 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
       <PaginationControls
         count={queueData.count}
         page={page}
-        pageSize={10}
+        pageSize={QUEUE_PAGE_SIZE}
         hasNext={Boolean(queueData.next)}
         hasPrevious={Boolean(queueData.previous)}
         onPageChange={setPage}
