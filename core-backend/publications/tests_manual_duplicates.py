@@ -272,6 +272,8 @@ class ManualSubmitDuplicateIntegrationTests(TestCase):
             "is_removed",
             "updated_by_id",
             "unclaimed_faculty_ids",
+            "created_at",
+            "updated_at",
         )
         assoc_before = list(
             PublicationAuthor.objects.filter(publication=self.pub_doi)
@@ -355,6 +357,8 @@ class ManualSubmitDuplicateIntegrationTests(TestCase):
             "is_removed",
             "updated_by_id",
             "unclaimed_faculty_ids",
+            "created_at",
+            "updated_at",
         )
         assoc_before = list(
             PublicationAuthor.objects.filter(publication=self.pub_doi)
@@ -362,6 +366,7 @@ class ManualSubmitDuplicateIntegrationTests(TestCase):
             .values(*author_fields)
         )
         pub_before = Publication.objects.count()
+        title_before = self.pub_doi.title
 
         # Both classify checks miss the existing DOI row so the real PostgreSQL
         # uq_publication_normalized_doi constraint fires inside ingestion's transaction.atomic().
@@ -400,8 +405,11 @@ class ManualSubmitDuplicateIntegrationTests(TestCase):
 
         self.assertEqual(res.status_code, 400)
         self.assertIn("doi", res.data)
+        self.assertIn("doi", str(res.data["doi"]).lower())
         self.assertEqual(str(res.data["existing_publication_id"]), str(self.pub_doi.id))
         self.assertEqual(Publication.objects.count(), pub_before)
+        self.pub_doi.refresh_from_db()
+        self.assertEqual(self.pub_doi.title, title_before)
         assoc_after = list(
             PublicationAuthor.objects.filter(publication=self.pub_doi)
             .order_by("author_position", "id")

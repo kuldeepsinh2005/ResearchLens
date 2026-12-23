@@ -1,6 +1,97 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { discoveryApi } from "../../api/client.js";
 import AlertBanner from "../AlertBanner.jsx";
+
+const DISCOVERY_PAGE_SIZE = 10;
+
+const CLASSIFICATION_PRIORITY = {
+  NEW: 0,
+  FUZZY_DUPLICATE_CANDIDATE: 1,
+  STRONG_BIBLIOGRAPHIC_MATCH: 2,
+  EXACT_DOI_MATCH: 3,
+};
+
+function parseValidYear(rawYear) {
+  if (
+    rawYear === null ||
+    rawYear === undefined ||
+    rawYear === "" ||
+    typeof rawYear === "boolean"
+  ) {
+    return null;
+  }
+  const num = typeof rawYear === "number" ? rawYear : Number(String(rawYear).trim());
+  if (!Number.isInteger(num) || num < 1) return null;
+  return num;
+}
+
+function getClassificationRank(classification) {
+  if (
+    classification &&
+    Object.prototype.hasOwnProperty.call(CLASSIFICATION_PRIORITY, classification)
+  ) {
+    return CLASSIFICATION_PRIORITY[classification];
+  }
+  return Object.keys(CLASSIFICATION_PRIORITY).length;
+}
+
+function sortDiscoveryEntries(entries, getFields) {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  return [...entries].sort((a, b) => {
+    const fa = getFields(a);
+    const fb = getFields(b);
+    const yearA = parseValidYear(fa.year);
+    const yearB = parseValidYear(fb.year);
+    if (yearA !== yearB) {
+      if (yearA === null) return 1;
+      if (yearB === null) return -1;
+      return yearB - yearA;
+    }
+    const classA = getClassificationRank(fa.classification);
+    const classB = getClassificationRank(fb.classification);
+    if (classA !== classB) return classA - classB;
+    const titleA = String(fa.title || "").trim().toLowerCase();
+    const titleB = String(fb.title || "").trim().toLowerCase();
+    return titleA.localeCompare(titleB);
+  });
+}
+
+function LocalPaginationBar({ totalCount, page, pageSize = DISCOVERY_PAGE_SIZE, onPageChange }) {
+  if (!totalCount || totalCount <= 0) return null;
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const start = (safePage - 1) * pageSize + 1;
+  const end = Math.min(totalCount, safePage * pageSize);
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 mt-3 text-xs text-slate-600">
+      <div>
+        Showing <span className="font-semibold text-slate-900">{start}–{end}</span> of{" "}
+        <span className="font-semibold text-slate-900">{totalCount}</span> • Page{" "}
+        <span className="font-semibold text-slate-900">{safePage}</span> of{" "}
+        <span className="font-semibold text-slate-900">{totalPages}</span>
+      </div>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={safePage <= 1}
+          onClick={() => onPageChange(safePage - 1)}
+          className="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 font-medium hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          Previous
+        </button>
+        <button
+          type="button"
+          disabled={safePage >= totalPages}
+          onClick={() => onPageChange(safePage + 1)}
+          className="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 font-medium hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          Next
+        </button>
+      </div>
+    </div>
+  );
+}
 
 function canSafelyReuseAutoCandidate(dedup) {
   if (!dedup || !dedup.safe_to_reuse || dedup.requires_review) return false;
@@ -75,6 +166,11 @@ export default function DiscoveryImportTab({ onImported }) {
   const [autoLoading, setAutoLoading] = useState(false);
   const [autoError, setAutoError] = useState("");
 
+  // Independent client-side pagination states (10 records per page)
+  const [autoPage, setAutoPage] = useState(1);
+  const [previewPage, setPreviewPage] = useState(1);
+  const [coveragePage, setCoveragePage] = useState(1);
+
   const handleAutoDiscover = async () => {
     setAutoError("");
     setAutoImportRes(null);
@@ -85,6 +181,7 @@ export default function DiscoveryImportTab({ onImported }) {
       setAutoSelected({});
       setAutoConfirmedMatches({});
       setAutoPositions({});
+      setAutoPage(1);
     } catch (err) {
       setAutoError(err.message || "Automatic works discovery failed.");
     } finally {
@@ -164,6 +261,8 @@ export default function DiscoveryImportTab({ onImported }) {
     setCoverageData(null);
     setCoverageFilter("ALL");
     setCoverageError("");
+    setPreviewPage(1);
+    setCoveragePage(1);
   };
 
   const handleFormatChange = (nextFormat) => {
@@ -218,6 +317,7 @@ export default function DiscoveryImportTab({ onImported }) {
       setPreviewedSignature(currentSignature);
       setConfirmedMatches({});
       setAuthorPositions({});
+      setPreviewPage(1);
     } catch (err) {
       setError(err.message || "Preview failed.");
     } finally {
@@ -236,18 +336,21 @@ export default function DiscoveryImportTab({ onImported }) {
       const res = await discoveryApi.coverage(payload);
       setCoverageData(res);
       setCoverageFilter("ALL");
+      setCoveragePage(1);
       // Populate existing preview panels so faculty reuse existing import workflows.
       if (res.scholar_preview) {
         setPreviewData(res.scholar_preview);
         setPreviewedSignature(currentSignature);
         setConfirmedMatches({});
         setAuthorPositions({});
+        setPreviewPage(1);
       }
       if (res.openalex_preview) {
         setAutoData(res.openalex_preview);
         setAutoSelected({});
         setAutoConfirmedMatches({});
         setAutoPositions({});
+        setAutoPage(1);
       }
     } catch (err) {
       setCoverageError(err.message || "Coverage comparison failed.");
@@ -289,6 +392,73 @@ export default function DiscoveryImportTab({ onImported }) {
       setLoading(false);
     }
   };
+
+  // Sorted (non-mutating) derived views preserving original indices for selection & import
+  const sortedAutoCandidates = useMemo(() => {
+    const raw = autoData?.candidates || [];
+    const wrapped = raw.map((item, origIdx) => ({ item, origIdx }));
+    return sortDiscoveryEntries(wrapped, ({ item }) => ({
+      title: item?.candidate?.title,
+      year: item?.candidate?.publication_year,
+      classification: item?.deduplication?.classification,
+    }));
+  }, [autoData]);
+
+  const safeAutoPage = Math.min(
+    autoPage,
+    Math.max(1, Math.ceil(sortedAutoCandidates.length / DISCOVERY_PAGE_SIZE))
+  );
+  const paginatedAutoCandidates = useMemo(() => {
+    const start = (safeAutoPage - 1) * DISCOVERY_PAGE_SIZE;
+    return sortedAutoCandidates.slice(start, start + DISCOVERY_PAGE_SIZE);
+  }, [safeAutoPage, sortedAutoCandidates]);
+
+  const sortedFilteredCoverageItems = useMemo(() => {
+    const raw = coverageData?.items || [];
+    const filtered = raw.filter((entry) => {
+      if (coverageFilter === "ALL") return true;
+      if (coverageFilter === "AMBIGUOUS") return Boolean(entry.is_ambiguous);
+      if (coverageFilter === "MISSING_RL") return entry.researchlens_status === "MISSING";
+      if (coverageFilter === "PRESENT_RL") return entry.researchlens_status === "PRESENT";
+      if (coverageFilter === "NEEDS_REVIEW") return Boolean(entry.needs_review);
+      return entry.coverage === coverageFilter;
+    });
+    return sortDiscoveryEntries(filtered, (entry) => ({
+      title: entry.scholar_item?.record?.title || entry.openalex_item?.candidate?.title,
+      year:
+        entry.scholar_item?.record?.publication_year ??
+        entry.openalex_item?.candidate?.publication_year,
+      classification: entry.match_classification,
+    }));
+  }, [coverageData, coverageFilter]);
+
+  const safeCoveragePage = Math.min(
+    coveragePage,
+    Math.max(1, Math.ceil(sortedFilteredCoverageItems.length / DISCOVERY_PAGE_SIZE))
+  );
+  const paginatedCoverageItems = useMemo(() => {
+    const start = (safeCoveragePage - 1) * DISCOVERY_PAGE_SIZE;
+    return sortedFilteredCoverageItems.slice(start, start + DISCOVERY_PAGE_SIZE);
+  }, [safeCoveragePage, sortedFilteredCoverageItems]);
+
+  const sortedPreviewItems = useMemo(
+    () =>
+      sortDiscoveryEntries(previewData?.items || [], (item) => ({
+        title: item?.record?.title,
+        year: item?.record?.publication_year,
+        classification: item?.classification,
+      })),
+    [previewData]
+  );
+
+  const safePreviewPage = Math.min(
+    previewPage,
+    Math.max(1, Math.ceil(sortedPreviewItems.length / DISCOVERY_PAGE_SIZE))
+  );
+  const paginatedPreviewItems = useMemo(() => {
+    const start = (safePreviewPage - 1) * DISCOVERY_PAGE_SIZE;
+    return sortedPreviewItems.slice(start, start + DISCOVERY_PAGE_SIZE);
+  }, [safePreviewPage, sortedPreviewItems]);
 
   return (
     <div className="space-y-6">
@@ -344,7 +514,7 @@ export default function DiscoveryImportTab({ onImported }) {
                   </button>
                 </div>
                 <div className="space-y-2">
-                  {autoData.candidates.map((item, idx) => {
+                  {paginatedAutoCandidates.map(({ item, origIdx: idx }) => {
                     const c = item.candidate;
                     const dedup = item.deduplication;
                     const badge = getAutoClassificationBadge(dedup);
@@ -489,6 +659,11 @@ export default function DiscoveryImportTab({ onImported }) {
                     );
                   })}
                 </div>
+                <LocalPaginationBar
+                  totalCount={sortedAutoCandidates.length}
+                  page={safeAutoPage}
+                  onPageChange={setAutoPage}
+                />
               </>
             )}
             {autoImportRes && (
@@ -701,7 +876,10 @@ export default function DiscoveryImportTab({ onImported }) {
               <button
                 key={f.key}
                 type="button"
-                onClick={() => setCoverageFilter(f.key)}
+                onClick={() => {
+                  setCoverageFilter(f.key);
+                  setCoveragePage(1);
+                }}
                 className={`px-2.5 py-1 rounded border font-medium ${
                   coverageFilter === f.key
                     ? "bg-slate-900 text-white border-slate-900"
@@ -714,16 +892,12 @@ export default function DiscoveryImportTab({ onImported }) {
           </div>
 
           <div className="space-y-2">
-            {(coverageData.items || [])
-              .filter((entry) => {
-                if (coverageFilter === "ALL") return true;
-                if (coverageFilter === "AMBIGUOUS") return Boolean(entry.is_ambiguous);
-                if (coverageFilter === "MISSING_RL") return entry.researchlens_status === "MISSING";
-                if (coverageFilter === "PRESENT_RL") return entry.researchlens_status === "PRESENT";
-                if (coverageFilter === "NEEDS_REVIEW") return Boolean(entry.needs_review);
-                return entry.coverage === coverageFilter;
-              })
-              .map((entry, idx) => {
+            {paginatedCoverageItems.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-slate-300 py-5 text-center text-xs text-slate-500">
+                No coverage items match the selected filter.
+              </div>
+            ) : (
+              paginatedCoverageItems.map((entry, idx) => {
                 const sRec = entry.scholar_item?.record;
                 const oaCand = entry.openalex_item?.candidate;
                 const title = sRec?.title || oaCand?.title || "Untitled / Invalid Entry";
@@ -831,8 +1005,14 @@ export default function DiscoveryImportTab({ onImported }) {
                     )}
                   </div>
                 );
-              })}
+              })
+            )}
           </div>
+          <LocalPaginationBar
+            totalCount={sortedFilteredCoverageItems.length}
+            page={safeCoveragePage}
+            onPageChange={setCoveragePage}
+          />
         </section>
       )}
 
@@ -898,7 +1078,7 @@ export default function DiscoveryImportTab({ onImported }) {
           })()}
 
           <div className="space-y-3">
-            {(previewData.items || []).map((item) => {
+            {paginatedPreviewItems.map((item) => {
               const idxKey = String(item.index);
               const candidateList = item.candidates || [];
               const parsedAuthors = item.record?.authors || [];
@@ -1071,6 +1251,11 @@ export default function DiscoveryImportTab({ onImported }) {
               );
             })}
           </div>
+          <LocalPaginationBar
+            totalCount={sortedPreviewItems.length}
+            page={safePreviewPage}
+            onPageChange={setPreviewPage}
+          />
         </section>
       )}
 
