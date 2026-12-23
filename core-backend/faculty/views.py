@@ -8,6 +8,7 @@ from django.shortcuts import get_object_or_404
 from rest_framework import generics, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -35,10 +36,15 @@ from .serializers import (
 )
 
 
+class _AdminFacultyPagination(PageNumberPagination):
+    page_size = 10
+
+
 class AdminFacultyViewSet(viewsets.ModelViewSet):
     """Department-scoped faculty onboarding, admin updates, and activation lifecycle."""
 
     permission_classes = [IsDeptAdminOrSuperAdmin]
+    pagination_class = _AdminFacultyPagination
     http_method_names = ["get", "post", "patch", "head", "options"]
 
     def get_queryset(self):

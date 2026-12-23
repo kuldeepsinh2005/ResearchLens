@@ -735,6 +735,7 @@ export default function AdminDuplicateReviewPanel({ isSuperAdmin, onChanged }) {
       <PaginationControls
         count={queueData.count}
         page={page}
+        pageSize={10}
         hasNext={Boolean(queueData.next)}
         hasPrevious={Boolean(queueData.previous)}
         onPageChange={setPage}

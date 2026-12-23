@@ -386,6 +386,7 @@ export default function AdminPublicationManagementPanel({ isSuperAdmin }) {
       <PaginationControls
         count={pubData.count}
         page={page}
+        pageSize={10}
         hasNext={Boolean(pubData.next)}
         hasPrevious={Boolean(pubData.previous)}
         onPageChange={setPage}

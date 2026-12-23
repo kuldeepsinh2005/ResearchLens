@@ -1095,6 +1095,7 @@ export default function AdminWorkspacePage() {
         <PaginationControls
           count={facultyData.count}
           page={facultyPage}
+          pageSize={10}
           hasNext={Boolean(facultyData.next)}
           hasPrevious={Boolean(facultyData.previous)}
           onPageChange={setFacultyPage}

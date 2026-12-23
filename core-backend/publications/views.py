@@ -5,6 +5,7 @@ from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
 from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -113,11 +114,16 @@ class PublicationListView(generics.ListAPIView):
         )
 
 
+class _AdminTenPerPagePagination(PageNumberPagination):
+    page_size = 10
+
+
 class AdminPublicationListView(generics.ListAPIView):
     """Admin canonical publication listing scoped to SUPER_ADMIN or department-exclusive DEPT_ADMIN."""
 
     permission_classes = [IsDeptAdminOrSuperAdmin]
     serializer_class = AdminPublicationSerializer
+    pagination_class = _AdminTenPerPagePagination
 
     def get_queryset(self):
         return filter_public_publications_queryset(
@@ -817,6 +823,7 @@ class AdminDuplicateDecisionListView(generics.ListAPIView):
 
     permission_classes = [IsDeptAdminOrSuperAdmin]
     serializer_class = AdminDuplicateDecisionListSerializer
+    pagination_class = _AdminTenPerPagePagination
 
     def get_queryset(self):
         qs = _get_admin_duplicate_decisions_queryset(self.request.user)
