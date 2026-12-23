@@ -4,6 +4,27 @@ import AlertBanner from "../AlertBanner.jsx";
 
 const DISCOVERY_PAGE_SIZE = 10;
 
+const ENRICHABLE_FIELD_LABELS = {
+  doi: "DOI",
+  publication_year: "Year",
+  venue_name: "Venue",
+  publisher: "Publisher",
+  paper_url: "Paper URL",
+  source_url: "Source URL",
+};
+
+function getMissingEnrichFields(record) {
+  if (!record || typeof record !== "object") return [];
+  const missing = [];
+  if (!record.doi || !String(record.doi).trim()) missing.push("doi");
+  if (!parseValidYear(record.publication_year)) missing.push("publication_year");
+  if (!record.venue_name || !String(record.venue_name).trim()) missing.push("venue_name");
+  if (!record.publisher || !String(record.publisher).trim()) missing.push("publisher");
+  if (!record.paper_url || !String(record.paper_url).trim()) missing.push("paper_url");
+  if (!record.source_url || !String(record.source_url).trim()) missing.push("source_url");
+  return missing;
+}
+
 const CLASSIFICATION_PRIORITY = {
   NEW: 0,
   FUZZY_DUPLICATE_CANDIDATE: 1,
@@ -151,6 +172,14 @@ export default function DiscoveryImportTab({ onImported }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
+  // Faculty-initiated metadata enrichment state for Scholar preview
+  const [enrichedRecords, setEnrichedRecords] = useState(null);
+  const [enrichByIdx, setEnrichByIdx] = useState({});
+  const [enrichSelectedChoice, setEnrichSelectedChoice] = useState({});
+  const [enrichStatusMsg, setEnrichStatusMsg] = useState("");
+  const [enrichLoading, setEnrichLoading] = useState(false);
+  const [enrichError, setEnrichError] = useState("");
+
   // Phase 2B unified coverage comparison (Scholar export vs OpenAlex vs ResearchLens)
   const [coverageData, setCoverageData] = useState(null);
   const [coverageFilter, setCoverageFilter] = useState("ALL");
@@ -261,6 +290,11 @@ export default function DiscoveryImportTab({ onImported }) {
     setCoverageData(null);
     setCoverageFilter("ALL");
     setCoverageError("");
+    setEnrichedRecords(null);
+    setEnrichByIdx({});
+    setEnrichSelectedChoice({});
+    setEnrichStatusMsg("");
+    setEnrichError("");
     setPreviewPage(1);
     setCoveragePage(1);
   };
@@ -317,6 +351,11 @@ export default function DiscoveryImportTab({ onImported }) {
       setPreviewedSignature(currentSignature);
       setConfirmedMatches({});
       setAuthorPositions({});
+      setEnrichedRecords(null);
+      setEnrichByIdx({});
+      setEnrichSelectedChoice({});
+      setEnrichStatusMsg("");
+      setEnrichError("");
       setPreviewPage(1);
     } catch (err) {
       setError(err.message || "Preview failed.");
@@ -359,11 +398,118 @@ export default function DiscoveryImportTab({ onImported }) {
     }
   };
 
+  const handleEnrichMissing = async () => {
+    if (!previewData?.items?.length) return;
+    const baseRecords =
+      enrichedRecords || previewData.items.map((item) => item.record || {});
+    const missingIndices = previewData.items
+      .filter((item) => item.record && getMissingEnrichFields(item.record).length > 0)
+      .map((item) => item.index);
+    if (missingIndices.length === 0) {
+      setEnrichStatusMsg("No previewed records have missing metadata fields.");
+      return;
+    }
+
+    setEnrichLoading(true);
+    setEnrichError("");
+    setEnrichStatusMsg("");
+    try {
+      const res = await discoveryApi.enrich({
+        records: baseRecords,
+        indices: missingIndices,
+      });
+      const nextMap = {};
+      for (const item of res?.items || []) {
+        nextMap[item.index] = item;
+      }
+      setEnrichByIdx(nextMap);
+      setEnrichSelectedChoice({});
+      const s = res?.summary || {};
+      setEnrichStatusMsg(
+        `Enrichment checked ${s.total_requested ?? missingIndices.length} record(s): ` +
+          `${s.suggestions_found ?? 0} with suggestions, ${s.ambiguous ?? 0} ambiguous, ` +
+          `${s.no_match ?? 0} no match, ${s.provider_error ?? 0} provider error(s).`
+      );
+    } catch (err) {
+      setEnrichError(err.message || "Metadata enrichment failed.");
+    } finally {
+      setEnrichLoading(false);
+    }
+  };
+
+  const handleAcceptEnrichment = async (itemIndex, suggestion) => {
+    if (!previewData?.items?.length || !suggestion?.fillable_fields) return;
+    const currentRecords =
+      enrichedRecords || previewData.items.map((item) => ({ ...(item.record || {}) }));
+    const nextRecords = currentRecords.map((rec, i) => {
+      if (i !== itemIndex) return rec;
+      const updated = { ...rec };
+      // Fill ONLY missing fields; never overwrite valid values or GOOGLE_SCHOLAR provenance
+      for (const [field, val] of Object.entries(suggestion.fillable_fields)) {
+        const cur = updated[field];
+        const isMissing =
+          field === "publication_year"
+            ? !parseValidYear(cur)
+            : cur === null || cur === undefined || !String(cur).trim();
+        if (isMissing && val !== null && val !== undefined && String(val).trim() !== "") {
+          updated[field] = val;
+        }
+      }
+      updated.metadata_source = rec.metadata_source || "GOOGLE_SCHOLAR";
+      return updated;
+    });
+
+    setEnrichLoading(true);
+    setEnrichError("");
+    try {
+      const rePreview = await discoveryApi.preview({ records: nextRecords });
+      setEnrichedRecords(nextRecords);
+      setPreviewData(rePreview);
+      // Clear stale match/position decisions for the enriched record
+      const idxKey = String(itemIndex);
+      setConfirmedMatches((m) => {
+        const next = { ...m };
+        delete next[idxKey];
+        return next;
+      });
+      setAuthorPositions((p) => {
+        const next = { ...p };
+        delete next[idxKey];
+        return next;
+      });
+      setEnrichByIdx((prev) => {
+        const next = { ...prev };
+        delete next[itemIndex];
+        return next;
+      });
+      setEnrichStatusMsg(
+        `Applied accepted metadata to Item #${itemIndex + 1} (provenance preserved as GOOGLE_SCHOLAR) and re-checked duplicates.`
+      );
+    } catch (err) {
+      setEnrichError(err.message || "Failed to re-preview record after applying enrichment.");
+    } finally {
+      setEnrichLoading(false);
+    }
+  };
+
+  const handleRejectEnrichment = (itemIndex) => {
+    setEnrichByIdx((prev) => {
+      const next = { ...prev };
+      delete next[itemIndex];
+      return next;
+    });
+    setEnrichSelectedChoice((prev) => {
+      const next = { ...prev };
+      delete next[itemIndex];
+      return next;
+    });
+  };
+
   const handleImport = async () => {
     setError("");
     setLoading(true);
     try {
-      const payload = buildPayload();
+      const payload = enrichedRecords ? { records: enrichedRecords } : buildPayload();
       const cleanMatches = {};
       const confirmedNewIndices = [];
       for (const [k, v] of Object.entries(confirmedMatches)) {
@@ -1037,7 +1183,22 @@ export default function DiscoveryImportTab({ onImported }) {
             <span className="px-2.5 py-1 rounded bg-rose-50 text-rose-700">
               INVALID: {previewData.summary?.INVALID}
             </span>
+            <button
+              type="button"
+              disabled={enrichLoading || loading}
+              onClick={handleEnrichMissing}
+              className="ml-auto rounded-lg bg-slate-900 text-white px-3 py-1.5 font-medium hover:bg-slate-800 disabled:opacity-50"
+            >
+              {enrichLoading ? "Enriching..." : "Enrich Missing Metadata"}
+            </button>
           </div>
+
+          <AlertBanner message={enrichError} onDismiss={() => setEnrichError("")} />
+          <AlertBanner
+            type="success"
+            message={enrichStatusMsg}
+            onDismiss={() => setEnrichStatusMsg("")}
+          />
 
           {(() => {
             const preCounts = { ready: 0, requiresReview: 0, invalid: 0 };
@@ -1117,6 +1278,22 @@ export default function DiscoveryImportTab({ onImported }) {
                 });
               };
 
+              const missingMetaFields = item.record ? getMissingEnrichFields(item.record) : [];
+              const missingYear = item.record && !parseValidYear(item.record.publication_year);
+              const enrichInfo = enrichByIdx[item.index] || null;
+              const enrichSuggestions = enrichInfo?.suggestions || [];
+              const chosenIdx = enrichSelectedChoice[item.index];
+              const activeSuggestion =
+                enrichInfo?.status === "AMBIGUOUS"
+                  ? typeof chosenIdx === "number"
+                    ? enrichSuggestions[chosenIdx] || null
+                    : null
+                  : enrichSuggestions.length === 1
+                  ? enrichSuggestions[0]
+                  : typeof chosenIdx === "number"
+                  ? enrichSuggestions[chosenIdx] || null
+                  : enrichSuggestions[0] || null;
+
               return (
                 <div
                   key={item.index}
@@ -1139,6 +1316,130 @@ export default function DiscoveryImportTab({ onImported }) {
                       </span>
                     </div>
                   </div>
+
+                  {missingMetaFields.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="text-slate-500 font-medium">Missing metadata:</span>
+                      {missingMetaFields.map((field) => (
+                        <span
+                          key={field}
+                          className={`px-1.5 py-0.5 rounded border font-medium ${
+                            field === "publication_year"
+                              ? "border-rose-300 bg-rose-50 text-rose-800"
+                              : "border-amber-200 bg-amber-50 text-amber-800"
+                          }`}
+                        >
+                          {ENRICHABLE_FIELD_LABELS[field] || field}
+                          {field === "publication_year" ? " (required to import)" : ""}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {missingYear && (
+                    <div className="text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded px-2.5 py-1.5">
+                      Missing required publication year — this record cannot be imported until a valid year is recovered.
+                    </div>
+                  )}
+
+                  {enrichInfo && (
+                    <div className="rounded-lg border border-indigo-200 bg-indigo-50/40 p-3 space-y-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-indigo-900">
+                          Metadata Enrichment ({enrichInfo.status})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleRejectEnrichment(item.index)}
+                          className="text-slate-600 underline hover:text-slate-900"
+                        >
+                          Reject / Dismiss
+                        </button>
+                      </div>
+
+                      {(enrichInfo.warnings || []).map((w, wi) => (
+                        <div key={wi} className="text-amber-800">
+                          <strong>{w.provider}:</strong> {w.message}
+                        </div>
+                      ))}
+
+                      {enrichSuggestions.length === 0 && (
+                        <div className="text-slate-600">
+                          {enrichInfo.status === "PROVIDER_ERROR"
+                            ? "Both Crossref and OpenAlex failed for this record. Original metadata is unchanged."
+                            : "No matching provider metadata found to fill missing fields."}
+                        </div>
+                      )}
+
+                      {enrichInfo.status === "AMBIGUOUS" && enrichSuggestions.length > 0 && (
+                        <div className="text-amber-900 font-medium">
+                          Multiple plausible candidates found — select one manually or reject.
+                        </div>
+                      )}
+
+                      {enrichSuggestions.length > 0 && (
+                        <div className="space-y-2">
+                          {enrichSuggestions.map((sug, sIdx) => (
+                            <label
+                              key={`${sug.provider}-${sIdx}`}
+                              className="flex items-start gap-2 rounded border border-indigo-100 bg-white p-2 cursor-pointer"
+                            >
+                              {enrichSuggestions.length > 1 && (
+                                <input
+                                  type="radio"
+                                  name={`enrich-${item.index}`}
+                                  checked={chosenIdx === sIdx}
+                                  onChange={() =>
+                                    setEnrichSelectedChoice((prev) => ({
+                                      ...prev,
+                                      [item.index]: sIdx,
+                                    }))
+                                  }
+                                />
+                              )}
+                              <div className="space-y-0.5 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-semibold text-[10px]">
+                                    {sug.provider}
+                                  </span>
+                                  <span className="text-slate-500">{sug.match_tier}</span>
+                                </div>
+                                <div className="text-slate-900 font-medium">
+                                  {sug.candidate?.title}
+                                </div>
+                                <div className="text-slate-600">
+                                  Will fill:{" "}
+                                  <strong>
+                                    {sug.fields_to_fill
+                                      .map((f) => `${ENRICHABLE_FIELD_LABELS[f] || f}: ${sug.fillable_fields[f]}`)
+                                      .join(" • ")}
+                                  </strong>
+                                </div>
+                              </div>
+                            </label>
+                          ))}
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={enrichLoading || !activeSuggestion}
+                              onClick={() => handleAcceptEnrichment(item.index, activeSuggestion)}
+                              className="rounded bg-indigo-600 text-white px-3 py-1 font-medium hover:bg-indigo-700 disabled:opacity-50"
+                            >
+                              Accept Suggestion
+                            </button>
+                            <button
+                              type="button"
+                              disabled={enrichLoading}
+                              onClick={() => handleRejectEnrichment(item.index)}
+                              className="rounded border border-slate-300 bg-white text-slate-700 px-3 py-1 font-medium hover:bg-slate-50"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {item.evidence?.summary && !isDiscrepantDoi && !isFuzzy && (
                     <div className="text-xs text-slate-500">{item.evidence.summary}</div>

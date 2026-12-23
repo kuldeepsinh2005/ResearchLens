@@ -713,6 +713,30 @@ class DiscoveryPreviewSerializer(serializers.Serializer):
         return attrs
 
 
+class DiscoveryEnrichSerializer(DiscoveryPreviewSerializer):
+    """Validate explicit read-only Scholar metadata enrichment requests."""
+
+    indices = serializers.ListField(
+        child=serializers.IntegerField(min_value=0),
+        required=False,
+        allow_empty=True,
+    )
+
+    def validate_indices(self, value):
+        raw_list = self.initial_data.get("indices") if isinstance(self.initial_data, dict) else None
+        if isinstance(raw_list, list):
+            for raw_item in raw_list:
+                if isinstance(raw_item, bool) or not isinstance(raw_item, int):
+                    raise serializers.ValidationError(
+                        "indices must contain non-negative integers only."
+                    )
+        deduped: list[int] = []
+        for idx in value:
+            if idx not in deduped:
+                deduped.append(idx)
+        return deduped
+
+
 class DiscoveryImportSerializer(DiscoveryPreviewSerializer):
     """Validate discovery import payload with candidate and author-position confirmations."""
 

@@ -298,6 +298,8 @@ export const publicationsApi = {
 export const discoveryApi = {
   preview: (payload) =>
     apiRequest("/discovery/preview/", { method: "POST", body: payload, auth: true }),
+  enrich: (payload) =>
+    apiRequest("/discovery/enrich/", { method: "POST", body: payload, auth: true }),
   coverage: (payload) =>
     apiRequest("/discovery/coverage/", { method: "POST", body: payload, auth: true }),
   importRecords: (payload) =>

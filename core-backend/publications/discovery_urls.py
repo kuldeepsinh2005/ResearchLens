@@ -4,6 +4,7 @@ from django.urls import path
 
 from .views import (
     DiscoveryCoverageView,
+    DiscoveryEnrichView,
     DiscoveryImportView,
     DiscoveryPreviewView,
     FacultyWorksDiscoveryImportView,
@@ -14,6 +15,7 @@ app_name = "discovery"
 
 urlpatterns = [
     path("preview/", DiscoveryPreviewView.as_view(), name="discovery-preview"),
+    path("enrich/", DiscoveryEnrichView.as_view(), name="discovery-enrich"),
     path("coverage/", DiscoveryCoverageView.as_view(), name="discovery-coverage"),
     path("import/", DiscoveryImportView.as_view(), name="discovery-import"),
     path(

@@ -25,6 +25,7 @@ from .duplicate_decisions import (
 from .duplicate_scan import scan_repository_duplicates
 from .discovery import (
     compare_scholar_and_openalex_coverage,
+    enrich_scholar_records,
     import_discovered_records,
     import_faculty_works_candidates,
     parse_bibtex_entries,
@@ -46,6 +47,7 @@ from .serializers import (
     AdminDuplicateDecisionListSerializer,
     AdminPublicationSerializer,
     CorrectAuthorPositionSerializer,
+    DiscoveryEnrichSerializer,
     DiscoveryImportSerializer,
     DiscoveryPreviewSerializer,
     DuplicateConfirmMergeInputSerializer,
@@ -581,6 +583,27 @@ class DiscoveryPreviewView(APIView):
         parsed_items = _parse_discovery_payload(serializer.validated_data)
         return Response(
             preview_discovery_records(parsed_items),
+            status=status.HTTP_200_OK,
+        )
+
+
+class DiscoveryEnrichView(APIView):
+    """Read-only Crossref + OpenAlex metadata enrichment preview for Scholar imports."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request):
+        try:
+            _ = request.user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+        serializer = DiscoveryEnrichSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        parsed_items = _parse_discovery_payload(serializer.validated_data)
+        indices = serializer.validated_data.get("indices")
+        return Response(
+            enrich_scholar_records(parsed_items, indices=indices),
             status=status.HTTP_200_OK,
         )
 
