@@ -140,3 +140,31 @@ SIMPLE_JWT = {
 OPENALEX_MAILTO = os.getenv("OPENALEX_MAILTO", "researchlens-dev@ddu.ac.in")
 CROSSREF_MAILTO = os.getenv("CROSSREF_MAILTO", "researchlens-dev@ddu.ac.in")
 NLP_SERVICE_URL = os.getenv("NLP_SERVICE_URL", "http://nlp:8001")
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "enrichment": {
+            "format": "%(levelname)s %(asctime)s %(name)s %(message)s",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "enrichment",
+        },
+    },
+    "loggers": {
+        "publications.providers": {
+            "handlers": ["console"],
+            "level": "INFO",
+            "propagate": False,
+        },
+        "publications.discovery": {
+            "handlers": ["console"],
+            "level": "INFO",
+            "propagate": False,
+        },
+    },
+}

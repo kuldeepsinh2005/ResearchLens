@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime
+import logging
 import re
+import time
 import uuid
 from typing import Any
 from urllib.parse import urlparse
@@ -19,7 +21,14 @@ from faculty.models import FacultyProfile
 from .author_matching import get_active_faculty_profiles, match_authors_to_faculty
 from .duplicate_engine import classify_candidate, evaluate_record_pair
 from .models import ApprovalStatus, MetadataSource, Publication, PublicationAuthor, VenueType
-from .providers import CrossrefClient, OpenAlexClient, search_enrichment_candidates
+from .providers import (
+    CrossrefClient,
+    OpenAlexClient,
+    collect_provider_stats,
+    search_enrichment_candidates,
+)
+
+logger = logging.getLogger(__name__)
 from .services import _get_constraint_name, normalize_doi, normalize_title
 
 MAX_AUTHOR_NAME_LENGTH = 200
@@ -2454,171 +2463,234 @@ def enrich_scholar_records(
         "suggestions_found": 0,
         "ambiguous": 0,
         "no_match": 0,
+        "partial_error": 0,
         "no_missing_fields": 0,
         "provider_error": 0,
         "skipped_invalid": 0,
         "missing_required_year": 0,
     }
+    cache_hits = 0
+    cache_misses = 0
+    batch_start = time.monotonic()
 
-    for item in parsed_items:
-        idx = item.get("index")
-        if target_set is not None and idx not in target_set:
-            continue
-        summary["total_requested"] += 1
-
-        record = item.get("record")
-        if not isinstance(record, dict):
-            summary["skipped_invalid"] += 1
-            results.append(
-                {
-                    "index": idx,
-                    "status": "SKIPPED_INVALID",
-                    "original": None,
-                    "missing_fields": [],
-                    "missing_required_year": False,
-                    "search_mode": None,
-                    "requires_manual_selection": False,
-                    "suggestions": [],
-                    "warnings": [],
-                }
-            )
-            continue
-
-        missing_fields = _get_missing_enrichment_fields(record)
-        missing_required_year = "publication_year" in missing_fields
-        if missing_required_year:
-            summary["missing_required_year"] += 1
-
-        if not missing_fields:
-            summary["no_missing_fields"] += 1
-            results.append(
-                {
-                    "index": idx,
-                    "status": "NO_MISSING_FIELDS",
-                    "original": record,
-                    "missing_fields": [],
-                    "missing_required_year": False,
-                    "search_mode": None,
-                    "requires_manual_selection": False,
-                    "suggestions": [],
-                    "warnings": [],
-                }
-            )
-            continue
-
-        lookup_doi = normalize_doi(record.get("doi"))
-        lookup_query = None if lookup_doi else _build_enrichment_query(record)
-        if not lookup_doi and not lookup_query:
-            summary["skipped_invalid"] += 1
-            results.append(
-                {
-                    "index": idx,
-                    "status": "SKIPPED_INVALID",
-                    "original": record,
-                    "missing_fields": missing_fields,
-                    "missing_required_year": missing_required_year,
-                    "search_mode": None,
-                    "requires_manual_selection": False,
-                    "suggestions": [],
-                    "warnings": [],
-                }
-            )
-            continue
-
-        cache_key = (lookup_doi, lookup_query)
-        if cache_key not in provider_cache:
-            provider_cache[cache_key] = search_enrichment_candidates(
-                doi=lookup_doi,
-                query=lookup_query,
-            )
-        provider_res = provider_cache[cache_key]
-        warnings = list(provider_res.get("warnings") or [])
-        raw_candidates = list(provider_res.get("candidates") or [])
-
-        suggestions: list[dict[str, Any]] = []
-        for cand in raw_candidates:
-            pair_eval = evaluate_record_pair(record, cand)
-            tier = pair_eval.get("tier")
-            if tier not in _PLAUSIBLE_ENRICHMENT_TIERS:
+    with collect_provider_stats() as provider_stats:
+        for item in parsed_items:
+            idx = item.get("index")
+            if target_set is not None and idx not in target_set:
                 continue
-            fillable = _extract_fillable_fields(missing_fields, cand)
-            if not fillable:
-                continue
-            suggestions.append(
-                {
-                    "provider": cand.get("metadata_source"),
-                    "match_tier": tier,
-                    "requires_review": bool(pair_eval.get("requires_review")),
-                    "summary": pair_eval.get("summary") or "",
-                    "candidate": {
-                        "title": cand.get("title"),
-                        "doi": cand.get("doi"),
-                        "publication_year": cand.get("publication_year"),
-                        "venue_name": cand.get("venue_name"),
-                        "publisher": cand.get("publisher"),
-                        "paper_url": cand.get("paper_url"),
-                        "source_url": cand.get("source_url"),
-                        "metadata_source": cand.get("metadata_source"),
-                    },
-                    "fillable_fields": fillable,
-                    "fields_to_fill": sorted(fillable.keys()),
-                }
-            )
+            item_start = time.monotonic()
+            summary["total_requested"] += 1
 
-        suggestions.sort(key=_candidate_sort_key)
-
-        failed_providers = {w.get("provider") for w in warnings if isinstance(w, dict)}
-        both_failed = (
-            MetadataSource.CROSSREF in failed_providers
-            and MetadataSource.OPENALEX in failed_providers
-        )
-
-        if not suggestions:
-            if both_failed:
-                item_status = "PROVIDER_ERROR"
-                summary["provider_error"] += 1
-            else:
-                item_status = "NO_MATCH"
-                summary["no_match"] += 1
-            requires_manual = False
-        elif len(suggestions) == 1:
-            item_status = "SUGGESTIONS_FOUND"
-            summary["suggestions_found"] += 1
-            requires_manual = bool(suggestions[0]["requires_review"])
-        else:
-            # Multiple plausible candidates: never auto-select an uncertain candidate
-            distinct_work_keys = {
-                (
-                    normalize_doi(s["candidate"].get("doi")) or "",
-                    normalize_title(s["candidate"].get("title")) or "",
-                    s["candidate"].get("publication_year"),
+            record = item.get("record")
+            if not isinstance(record, dict):
+                summary["skipped_invalid"] += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "status": "SKIPPED_INVALID",
+                        "original": None,
+                        "missing_fields": [],
+                        "missing_required_year": False,
+                        "search_mode": None,
+                        "requires_manual_selection": False,
+                        "suggestions": [],
+                        "warnings": [],
+                    }
                 )
-                for s in suggestions
-            }
-            if len(distinct_work_keys) > 1 or all(
-                s["match_tier"] == "FUZZY_DUPLICATE_CANDIDATE" for s in suggestions
-            ):
-                item_status = "AMBIGUOUS"
-                summary["ambiguous"] += 1
-                requires_manual = True
+                logger.info(
+                    "enrichment_item index=%s status=SKIPPED_INVALID total_ms=%.1f provider_search_ms=0.0 matching_ms=0.0 cache_hit=false",
+                    idx,
+                    (time.monotonic() - item_start) * 1000,
+                )
+                continue
+
+            missing_fields = _get_missing_enrichment_fields(record)
+            missing_required_year = "publication_year" in missing_fields
+            if missing_required_year:
+                summary["missing_required_year"] += 1
+
+            if not missing_fields:
+                summary["no_missing_fields"] += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "status": "NO_MISSING_FIELDS",
+                        "original": record,
+                        "missing_fields": [],
+                        "missing_required_year": False,
+                        "search_mode": None,
+                        "requires_manual_selection": False,
+                        "suggestions": [],
+                        "warnings": [],
+                    }
+                )
+                logger.info(
+                    "enrichment_item index=%s status=NO_MISSING_FIELDS total_ms=%.1f provider_search_ms=0.0 matching_ms=0.0 cache_hit=false",
+                    idx,
+                    (time.monotonic() - item_start) * 1000,
+                )
+                continue
+
+            lookup_doi = normalize_doi(record.get("doi"))
+            lookup_query = None if lookup_doi else _build_enrichment_query(record)
+            if not lookup_doi and not lookup_query:
+                summary["skipped_invalid"] += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "status": "SKIPPED_INVALID",
+                        "original": record,
+                        "missing_fields": missing_fields,
+                        "missing_required_year": missing_required_year,
+                        "search_mode": None,
+                        "requires_manual_selection": False,
+                        "suggestions": [],
+                        "warnings": [],
+                    }
+                )
+                logger.info(
+                    "enrichment_item index=%s status=SKIPPED_INVALID total_ms=%.1f provider_search_ms=0.0 matching_ms=0.0 cache_hit=false",
+                    idx,
+                    (time.monotonic() - item_start) * 1000,
+                )
+                continue
+
+            provider_start = time.monotonic()
+            cache_key = (lookup_doi, lookup_query)
+            is_cache_hit = cache_key in provider_cache
+            if is_cache_hit:
+                cache_hits += 1
             else:
+                cache_misses += 1
+                provider_cache[cache_key] = search_enrichment_candidates(
+                    doi=lookup_doi,
+                    query=lookup_query,
+                )
+            provider_search_ms = (time.monotonic() - provider_start) * 1000
+
+            provider_res = provider_cache[cache_key]
+            warnings = list(provider_res.get("warnings") or [])
+            raw_candidates = list(provider_res.get("candidates") or [])
+
+            matching_start = time.monotonic()
+            suggestions: list[dict[str, Any]] = []
+            for cand in raw_candidates:
+                pair_eval = evaluate_record_pair(record, cand)
+                tier = pair_eval.get("tier")
+                if tier not in _PLAUSIBLE_ENRICHMENT_TIERS:
+                    continue
+                fillable = _extract_fillable_fields(missing_fields, cand)
+                if not fillable:
+                    continue
+                suggestions.append(
+                    {
+                        "provider": cand.get("metadata_source"),
+                        "match_tier": tier,
+                        "requires_review": bool(pair_eval.get("requires_review")),
+                        "summary": pair_eval.get("summary") or "",
+                        "candidate": {
+                            "title": cand.get("title"),
+                            "doi": cand.get("doi"),
+                            "publication_year": cand.get("publication_year"),
+                            "venue_name": cand.get("venue_name"),
+                            "publisher": cand.get("publisher"),
+                            "paper_url": cand.get("paper_url"),
+                            "source_url": cand.get("source_url"),
+                            "metadata_source": cand.get("metadata_source"),
+                        },
+                        "fillable_fields": fillable,
+                        "fields_to_fill": sorted(fillable.keys()),
+                    }
+                )
+
+            suggestions.sort(key=_candidate_sort_key)
+
+            failed_providers = {w.get("provider") for w in warnings if isinstance(w, dict)}
+            both_failed = (
+                MetadataSource.CROSSREF in failed_providers
+                and MetadataSource.OPENALEX in failed_providers
+            )
+            partial_failed = bool(failed_providers) and not both_failed
+
+            if not suggestions:
+                if both_failed:
+                    item_status = "PROVIDER_ERROR"
+                    summary["provider_error"] += 1
+                elif partial_failed:
+                    item_status = "PARTIAL_ERROR"
+                    summary["partial_error"] += 1
+                else:
+                    item_status = "NO_MATCH"
+                    summary["no_match"] += 1
+                requires_manual = False
+            elif len(suggestions) == 1:
                 item_status = "SUGGESTIONS_FOUND"
                 summary["suggestions_found"] += 1
                 requires_manual = bool(suggestions[0]["requires_review"])
+            else:
+                # Multiple plausible candidates: never auto-select an uncertain candidate
+                distinct_work_keys = {
+                    (
+                        normalize_doi(s["candidate"].get("doi")) or "",
+                        normalize_title(s["candidate"].get("title")) or "",
+                        s["candidate"].get("publication_year"),
+                    )
+                    for s in suggestions
+                }
+                if len(distinct_work_keys) > 1 or all(
+                    s["match_tier"] == "FUZZY_DUPLICATE_CANDIDATE" for s in suggestions
+                ):
+                    item_status = "AMBIGUOUS"
+                    summary["ambiguous"] += 1
+                    requires_manual = True
+                else:
+                    item_status = "SUGGESTIONS_FOUND"
+                    summary["suggestions_found"] += 1
+                    requires_manual = bool(suggestions[0]["requires_review"])
 
-        results.append(
-            {
-                "index": idx,
-                "status": item_status,
-                "original": record,
-                "missing_fields": missing_fields,
-                "missing_required_year": missing_required_year,
-                "search_mode": provider_res.get("search_mode"),
-                "requires_manual_selection": requires_manual,
-                "suggestions": suggestions,
-                "warnings": warnings,
-            }
-        )
+            matching_ms = (time.monotonic() - matching_start) * 1000
+            total_ms = (time.monotonic() - item_start) * 1000
+            logger.info(
+                "enrichment_item index=%s status=%s total_ms=%.1f provider_search_ms=%.1f matching_ms=%.1f cache_hit=%s",
+                idx,
+                item_status,
+                total_ms,
+                provider_search_ms,
+                matching_ms,
+                str(is_cache_hit).lower(),
+            )
+
+            results.append(
+                {
+                    "index": idx,
+                    "status": item_status,
+                    "original": record,
+                    "missing_fields": missing_fields,
+                    "missing_required_year": missing_required_year,
+                    "search_mode": provider_res.get("search_mode"),
+                    "requires_manual_selection": requires_manual,
+                    "suggestions": suggestions,
+                    "warnings": warnings,
+                }
+            )
+
+    batch_duration_ms = (time.monotonic() - batch_start) * 1000
+    batch_log_fn = logger.warning if provider_stats["failures"] > 0 else logger.info
+    batch_log_fn(
+        "enrichment_batch duration_ms=%.1f requested_records=%d provider_requests=%d "
+        "provider_success=%d provider_empty=%d provider_failures=%d http_429=%d "
+        "timeouts=%d cache_hits=%d cache_misses=%d",
+        batch_duration_ms,
+        summary["total_requested"],
+        provider_stats["requests"],
+        provider_stats["success"],
+        provider_stats["empty"],
+        provider_stats["failures"],
+        provider_stats["http_429"],
+        provider_stats["timeouts"],
+        cache_hits,
+        cache_misses,
+    )
 
     return {
         "summary": summary,

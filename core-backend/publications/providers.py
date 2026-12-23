@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import datetime
+import logging
 import re
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -18,6 +22,72 @@ from .services import normalize_doi, normalize_title
 
 PROVIDER_TIMEOUT_SECONDS = 8.0
 MAX_QUERY_RESULTS = 5
+
+logger = logging.getLogger(__name__)
+
+_active_provider_stats: contextvars.ContextVar[dict[str, int] | None] = (
+    contextvars.ContextVar("active_provider_stats", default=None)
+)
+
+
+@contextlib.contextmanager
+def collect_provider_stats():
+    """Collect per-request provider metrics within the current context."""
+    stats = {
+        "requests": 0,
+        "success": 0,
+        "empty": 0,
+        "failures": 0,
+        "http_429": 0,
+        "timeouts": 0,
+    }
+    token = _active_provider_stats.set(stats)
+    try:
+        yield stats
+    finally:
+        _active_provider_stats.reset(token)
+
+
+def _record_provider_event(
+    *,
+    provider: str,
+    search_mode: str,
+    duration_ms: float,
+    status_code: int | None,
+    exception_type: str | None,
+    outcome: str,
+    retry_after: str | None = None,
+    retry_count: int = 0,
+) -> None:
+    stats = _active_provider_stats.get()
+    if stats is not None:
+        stats["requests"] += 1
+        if outcome == "success":
+            stats["success"] += 1
+        elif outcome == "empty":
+            stats["empty"] += 1
+        else:
+            stats["failures"] += 1
+        if status_code == 429:
+            stats["http_429"] += 1
+        if exception_type and "Timeout" in exception_type:
+            stats["timeouts"] += 1
+
+    parts = [
+        "enrichment_provider_request",
+        f"provider={provider}",
+        f"search_mode={search_mode}",
+        f"outcome={outcome}",
+        f"duration_ms={duration_ms:.1f}",
+        f"status_code={status_code if status_code is not None else 'none'}",
+        f"exception_type={exception_type or 'none'}",
+        f"retry_count={retry_count}",
+    ]
+    if status_code == 429:
+        parts.append(f"retry_after={retry_after or 'none'}")
+
+    log_fn = logger.warning if outcome == "failed" else logger.info
+    log_fn(" ".join(parts))
 
 _JATS_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -141,31 +211,100 @@ class CrossrefClient:
         else:
             return [], None
 
+        search_mode = "doi" if doi else "query"
+        start = time.monotonic()
         try:
             with httpx.Client(timeout=self.timeout, headers=self._headers()) as client:
                 response = client.get(url, params=params)
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as exc:
+            _record_provider_event(
+                provider=MetadataSource.CROSSREF,
+                search_mode=search_mode,
+                duration_ms=(time.monotonic() - start) * 1000,
+                status_code=None,
+                exception_type=type(exc).__name__,
+                outcome="failed",
+            )
             return [], "Crossref request timed out."
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            _record_provider_event(
+                provider=MetadataSource.CROSSREF,
+                search_mode=search_mode,
+                duration_ms=(time.monotonic() - start) * 1000,
+                status_code=None,
+                exception_type=type(exc).__name__,
+                outcome="failed",
+            )
             return [], "Crossref request failed due to a network error."
 
+        duration_ms = (time.monotonic() - start) * 1000
         if response.status_code == 404:
+            _record_provider_event(
+                provider=MetadataSource.CROSSREF,
+                search_mode=search_mode,
+                duration_ms=duration_ms,
+                status_code=404,
+                exception_type=None,
+                outcome="empty",
+            )
             return [], None
         if response.status_code == 429:
+            retry_after = (response.headers.get("Retry-After") or "").strip() or None
+            _record_provider_event(
+                provider=MetadataSource.CROSSREF,
+                search_mode=search_mode,
+                duration_ms=duration_ms,
+                status_code=429,
+                exception_type=None,
+                outcome="failed",
+                retry_after=retry_after,
+            )
             return [], "Crossref rate limit exceeded (HTTP 429)."
         if response.status_code >= 400:
+            _record_provider_event(
+                provider=MetadataSource.CROSSREF,
+                search_mode=search_mode,
+                duration_ms=duration_ms,
+                status_code=response.status_code,
+                exception_type=None,
+                outcome="failed",
+            )
             return [], f"Crossref returned HTTP {response.status_code}."
 
         try:
             payload = response.json()
-        except ValueError:
+        except ValueError as exc:
+            _record_provider_event(
+                provider=MetadataSource.CROSSREF,
+                search_mode=search_mode,
+                duration_ms=duration_ms,
+                status_code=response.status_code,
+                exception_type=type(exc).__name__,
+                outcome="failed",
+            )
             return [], "Crossref returned malformed JSON."
 
         if not isinstance(payload, dict):
+            _record_provider_event(
+                provider=MetadataSource.CROSSREF,
+                search_mode=search_mode,
+                duration_ms=duration_ms,
+                status_code=response.status_code,
+                exception_type=None,
+                outcome="failed",
+            )
             return [], "Crossref returned an unexpected response structure."
 
         message = payload.get("message")
         if not isinstance(message, dict):
+            _record_provider_event(
+                provider=MetadataSource.CROSSREF,
+                search_mode=search_mode,
+                duration_ms=duration_ms,
+                status_code=response.status_code,
+                exception_type=None,
+                outcome="failed",
+            )
             return [], "Crossref returned an unexpected response structure."
 
         if doi:
@@ -173,11 +312,27 @@ class CrossrefClient:
         else:
             items = message.get("items")
             if not isinstance(items, list):
+                _record_provider_event(
+                    provider=MetadataSource.CROSSREF,
+                    search_mode=search_mode,
+                    duration_ms=duration_ms,
+                    status_code=response.status_code,
+                    exception_type=None,
+                    outcome="failed",
+                )
                 return [], "Crossref returned an unexpected response structure."
             raw_items = [item for item in items if isinstance(item, dict)]
 
-        candidates = [self._normalize_item(item) for item in raw_items]
-        return [c for c in candidates if c.get("title")], None
+        candidates = [c for c in (self._normalize_item(item) for item in raw_items) if c.get("title")]
+        _record_provider_event(
+            provider=MetadataSource.CROSSREF,
+            search_mode=search_mode,
+            duration_ms=duration_ms,
+            status_code=response.status_code,
+            exception_type=None,
+            outcome="success" if candidates else "empty",
+        )
+        return candidates, None
 
     def _normalize_item(self, item: dict[str, Any]) -> dict[str, Any]:
         titles = item.get("title")
@@ -298,27 +453,88 @@ class OpenAlexClient:
         else:
             return [], None
 
+        search_mode = "doi" if doi else "query"
+        start = time.monotonic()
         try:
             with httpx.Client(timeout=self.timeout, headers=self._headers()) as client:
                 response = client.get(url, params=params)
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as exc:
+            _record_provider_event(
+                provider=MetadataSource.OPENALEX,
+                search_mode=search_mode,
+                duration_ms=(time.monotonic() - start) * 1000,
+                status_code=None,
+                exception_type=type(exc).__name__,
+                outcome="failed",
+            )
             return [], "OpenAlex request timed out."
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            _record_provider_event(
+                provider=MetadataSource.OPENALEX,
+                search_mode=search_mode,
+                duration_ms=(time.monotonic() - start) * 1000,
+                status_code=None,
+                exception_type=type(exc).__name__,
+                outcome="failed",
+            )
             return [], "OpenAlex request failed due to a network error."
 
+        duration_ms = (time.monotonic() - start) * 1000
         if response.status_code == 404:
+            _record_provider_event(
+                provider=MetadataSource.OPENALEX,
+                search_mode=search_mode,
+                duration_ms=duration_ms,
+                status_code=404,
+                exception_type=None,
+                outcome="empty",
+            )
             return [], None
         if response.status_code == 429:
+            retry_after = (response.headers.get("Retry-After") or "").strip() or None
+            _record_provider_event(
+                provider=MetadataSource.OPENALEX,
+                search_mode=search_mode,
+                duration_ms=duration_ms,
+                status_code=429,
+                exception_type=None,
+                outcome="failed",
+                retry_after=retry_after,
+            )
             return [], "OpenAlex rate limit exceeded (HTTP 429)."
         if response.status_code >= 400:
+            _record_provider_event(
+                provider=MetadataSource.OPENALEX,
+                search_mode=search_mode,
+                duration_ms=duration_ms,
+                status_code=response.status_code,
+                exception_type=None,
+                outcome="failed",
+            )
             return [], f"OpenAlex returned HTTP {response.status_code}."
 
         try:
             payload = response.json()
-        except ValueError:
+        except ValueError as exc:
+            _record_provider_event(
+                provider=MetadataSource.OPENALEX,
+                search_mode=search_mode,
+                duration_ms=duration_ms,
+                status_code=response.status_code,
+                exception_type=type(exc).__name__,
+                outcome="failed",
+            )
             return [], "OpenAlex returned malformed JSON."
 
         if not isinstance(payload, dict):
+            _record_provider_event(
+                provider=MetadataSource.OPENALEX,
+                search_mode=search_mode,
+                duration_ms=duration_ms,
+                status_code=response.status_code,
+                exception_type=None,
+                outcome="failed",
+            )
             return [], "OpenAlex returned an unexpected response structure."
 
         if doi:
@@ -326,11 +542,27 @@ class OpenAlexClient:
         else:
             results = payload.get("results")
             if not isinstance(results, list):
+                _record_provider_event(
+                    provider=MetadataSource.OPENALEX,
+                    search_mode=search_mode,
+                    duration_ms=duration_ms,
+                    status_code=response.status_code,
+                    exception_type=None,
+                    outcome="failed",
+                )
                 return [], "OpenAlex returned an unexpected response structure."
             raw_items = [item for item in results if isinstance(item, dict)]
 
-        candidates = [self._normalize_item(item) for item in raw_items]
-        return [c for c in candidates if c.get("title")], None
+        candidates = [c for c in (self._normalize_item(item) for item in raw_items) if c.get("title")]
+        _record_provider_event(
+            provider=MetadataSource.OPENALEX,
+            search_mode=search_mode,
+            duration_ms=duration_ms,
+            status_code=response.status_code,
+            exception_type=None,
+            outcome="success" if candidates else "empty",
+        )
+        return candidates, None
 
     def _normalize_item(self, item: dict[str, Any]) -> dict[str, Any]:
         title = _clean_str(item.get("title")) or _clean_str(item.get("display_name"))

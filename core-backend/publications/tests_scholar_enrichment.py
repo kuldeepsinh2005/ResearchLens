@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import httpx
 from django.test import TestCase
 from rest_framework.test import APIClient
 
@@ -260,3 +261,110 @@ class ScholarMetadataEnrichmentTests(TestCase):
         self.assertEqual(pub.metadata_source, MetadataSource.GOOGLE_SCHOLAR)
         self.assertEqual(pub.publication_year, 2025)
         self.assertEqual(pub.publisher, "Springer")
+
+    @patch("publications.providers.OpenAlexClient.search")
+    @patch("publications.providers.CrossrefClient.search")
+    def test_partial_provider_failure_returns_partial_error_not_no_match(self, mock_cr, mock_oa):
+        rec = [{"title": "Partial Provider Failure Paper", "authors": ["Alice Patel"]}]
+
+        # Crossref fails, OpenAlex returns empty -> PARTIAL_ERROR
+        mock_cr.return_value = ([], "Crossref request timed out.")
+        mock_oa.return_value = ([], None)
+        r1 = self.client.post("/api/v1/discovery/enrich/", {"records": rec}, format="json")
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r1.data["items"][0]["status"], "PARTIAL_ERROR")
+        self.assertEqual(r1.data["summary"]["partial_error"], 1)
+        self.assertEqual(r1.data["summary"]["no_match"], 0)
+        self.assertEqual(r1.data["summary"]["provider_error"], 0)
+
+        # OpenAlex fails, Crossref returns empty -> PARTIAL_ERROR
+        mock_cr.return_value = ([], None)
+        mock_oa.return_value = ([], "OpenAlex rate limit exceeded (HTTP 429).")
+        r2 = self.client.post("/api/v1/discovery/enrich/", {"records": rec}, format="json")
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.data["items"][0]["status"], "PARTIAL_ERROR")
+        self.assertEqual(r2.data["summary"]["partial_error"], 1)
+        self.assertEqual(r2.data["summary"]["no_match"], 0)
+
+    @patch("publications.providers.httpx.Client")
+    def test_provider_and_batch_timing_logs_cover_success_empty_timeout_and_429(self, mock_client_cls):
+        def _make_response(status_code, json_data=None, headers=None):
+            resp = MagicMock()
+            resp.status_code = status_code
+            resp.headers = headers or {}
+            resp.json.return_value = json_data if json_data is not None else {}
+            return resp
+
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.__exit__.return_value = False
+        mock_client_cls.return_value = mock_client
+
+        # 1. Success (Crossref) + Empty (OpenAlex)
+        mock_client.get.side_effect = [
+            _make_response(
+                200,
+                {
+                    "message": {
+                        "items": [
+                            {
+                                "title": ["Timing Log Success Paper"],
+                                "DOI": "10.1000/timing-1",
+                                "issued": {"date-parts": [[2025]]},
+                                "publisher": "IEEE",
+                                "author": [{"given": "Alice", "family": "Patel"}],
+                            }
+                        ]
+                    }
+                },
+            ),
+            _make_response(200, {"results": []}),
+        ]
+        with self.assertLogs("publications.providers", level="INFO") as prov_logs, self.assertLogs(
+            "publications.discovery", level="INFO"
+        ) as disc_logs:
+            res = self.client.post(
+                "/api/v1/discovery/enrich/",
+                {"records": [{"title": "Timing Log Success Paper", "authors": ["Alice Patel"]}]},
+                format="json",
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["items"][0]["status"], "SUGGESTIONS_FOUND")
+        prov_joined = "\n".join(prov_logs.output)
+        disc_joined = "\n".join(disc_logs.output)
+        self.assertIn("provider=CROSSREF search_mode=query outcome=success duration_ms=", prov_joined)
+        self.assertIn("status_code=200 exception_type=none retry_count=0", prov_joined)
+        self.assertIn("provider=OPENALEX search_mode=query outcome=empty duration_ms=", prov_joined)
+        # Ensure titles/authors are never logged
+        self.assertNotIn("Timing Log Success Paper", prov_joined)
+        self.assertNotIn("Timing Log Success Paper", disc_joined)
+        self.assertNotIn("Alice Patel", disc_joined)
+        self.assertIn("enrichment_item index=0 status=SUGGESTIONS_FOUND total_ms=", disc_joined)
+        self.assertIn("enrichment_batch duration_ms=", disc_joined)
+        self.assertIn("provider_requests=2 provider_success=1 provider_empty=1 provider_failures=0 http_429=0 timeouts=0", disc_joined)
+
+        # 2. Timeout (Crossref) + HTTP 429 with Retry-After (OpenAlex)
+        mock_client.get.side_effect = [
+            httpx.ReadTimeout("timed out"),
+            _make_response(429, headers={"Retry-After": "12"}),
+        ]
+        with self.assertLogs("publications.providers", level="INFO") as prov_logs, self.assertLogs(
+            "publications.discovery", level="INFO"
+        ) as disc_logs:
+            res2 = self.client.post(
+                "/api/v1/discovery/enrich/",
+                {"records": [{"title": "Secret Sensitive Title", "authors": ["Alice Patel"]}]},
+                format="json",
+            )
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.data["items"][0]["status"], "PROVIDER_ERROR")
+        prov_joined2 = "\n".join(prov_logs.output)
+        disc_joined2 = "\n".join(disc_logs.output)
+        self.assertIn("provider=CROSSREF search_mode=query outcome=failed", prov_joined2)
+        self.assertIn("exception_type=ReadTimeout retry_count=0", prov_joined2)
+        self.assertIn("provider=OPENALEX search_mode=query outcome=failed", prov_joined2)
+        self.assertIn("status_code=429 exception_type=none retry_count=0 retry_after=12", prov_joined2)
+        self.assertIn("provider_requests=2 provider_success=0 provider_empty=0 provider_failures=2 http_429=1 timeouts=1", disc_joined2)
+        self.assertTrue(any("WARNING:" in line for line in disc_logs.output if "enrichment_batch" in line))
+        self.assertNotIn("Secret Sensitive Title", prov_joined2)
+        self.assertNotIn("Secret Sensitive Title", disc_joined2)

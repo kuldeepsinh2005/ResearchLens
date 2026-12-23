@@ -428,7 +428,8 @@ export default function DiscoveryImportTab({ onImported }) {
       setEnrichStatusMsg(
         `Enrichment checked ${s.total_requested ?? missingIndices.length} record(s): ` +
           `${s.suggestions_found ?? 0} with suggestions, ${s.ambiguous ?? 0} ambiguous, ` +
-          `${s.no_match ?? 0} no match, ${s.provider_error ?? 0} provider error(s).`
+          `${s.no_match ?? 0} no match, ${s.partial_error ?? 0} partial error(s), ` +
+          `${s.provider_error ?? 0} provider error(s).`
       );
     } catch (err) {
       setEnrichError(err.message || "Metadata enrichment failed.");
@@ -1364,9 +1365,19 @@ export default function DiscoveryImportTab({ onImported }) {
                       ))}
 
                       {enrichSuggestions.length === 0 && (
-                        <div className="text-slate-600">
+                        <div
+                          className={
+                            enrichInfo.status === "PROVIDER_ERROR"
+                              ? "text-rose-800 font-medium"
+                              : enrichInfo.status === "PARTIAL_ERROR"
+                              ? "text-amber-900 font-medium"
+                              : "text-slate-600"
+                          }
+                        >
                           {enrichInfo.status === "PROVIDER_ERROR"
                             ? "Both Crossref and OpenAlex failed for this record. Original metadata is unchanged."
+                            : enrichInfo.status === "PARTIAL_ERROR"
+                            ? "Incomplete check: one provider failed while the other returned no matching metadata. Original metadata is unchanged."
                             : "No matching provider metadata found to fill missing fields."}
                         </div>
                       )}
