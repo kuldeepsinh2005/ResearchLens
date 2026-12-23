@@ -239,7 +239,7 @@ def get_faculty_associations_queryset(faculty_profile, *, status: str | None = N
         .prefetch_related(
             Prefetch("publication__authors", queryset=PublicationAuthor.objects.order_by("author_position"))
         )
-        .order_by("-publication__publication_year", "-created_at")
+        .order_by("-publication__publication_year", "-publication__created_at", "-publication_id")
     )
 
 
@@ -864,7 +864,12 @@ def get_faculty_dismissed_queryset(faculty_profile):
         )
         .exclude(Exists(already_associated))
         .select_related("publication")
-        .order_by("-publication__publication_year", "-updated_at", "author_position")
+        .order_by(
+            "-publication__publication_year",
+            "-publication__created_at",
+            "-publication_id",
+            "author_position",
+        )
     )
 
 

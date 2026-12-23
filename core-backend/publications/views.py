@@ -430,6 +430,7 @@ class FacultyDismissedPublicationsListView(generics.ListAPIView):
 
     permission_classes = [IsFaculty]
     serializer_class = FacultyDismissedPublicationSerializer
+    pagination_class = _AdminTenPerPagePagination
 
     def _get_faculty_profile(self):
         try:

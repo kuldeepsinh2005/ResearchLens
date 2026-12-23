@@ -5,7 +5,19 @@ import AlertBanner from "../AlertBanner.jsx";
 import PaginationControls from "../PaginationControls.jsx";
 import CorrectAuthorPositionPanel from "./CorrectAuthorPositionPanel.jsx";
 
+const FACULTY_PUB_PAGE_SIZE = 10;
 const EMPTY_PAGE = { count: 0, results: [], next: null, previous: null };
+
+function isInvalidPageError(err) {
+  if (!err || err.status !== 404) return false;
+  const detail =
+    typeof err.data?.detail === "string"
+      ? err.data.detail
+      : typeof err.message === "string"
+      ? err.message
+      : "";
+  return /^invalid page\.?$/i.test(detail.trim());
+}
 
 function normalizePageResponse(res) {
   return {
@@ -54,6 +66,7 @@ export default function MyPublicationsTab() {
   const [confirmReaddKey, setConfirmReaddKey] = useState(null);
 
   const requestIdRef = useRef(0);
+  const skipNextLoadPageRef = useRef(null);
   const isMountedRef = useRef(true);
 
   useEffect(() => {
@@ -70,20 +83,51 @@ export default function MyPublicationsTab() {
     const reqId = ++requestIdRef.current;
     setLoading(true);
     setError("");
-    try {
+    const fetchPage = (targetPage) =>
+      statusFilter === "DISMISSED"
+        ? publicationsApi.getMyDismissed({ page: targetPage })
+        : facultyApi.getMyPublications(
+            statusFilter ? { page: targetPage, status: statusFilter } : { page: targetPage }
+          );
+    const applyPageData = (normalized) => {
       if (statusFilter === "DISMISSED") {
-        const res = await publicationsApi.getMyDismissed({ page });
-        if (!isMountedRef.current || requestIdRef.current !== reqId) return;
-        setDismissedData(normalizePageResponse(res));
+        setDismissedData(normalized);
       } else {
-        const params = { page };
-        if (statusFilter) params.status = statusFilter;
-        const res = await facultyApi.getMyPublications(params);
-        if (!isMountedRef.current || requestIdRef.current !== reqId) return;
-        setAssocData(normalizePageResponse(res));
+        setAssocData(normalized);
       }
+    };
+
+    try {
+      const res = await fetchPage(page);
+      if (!isMountedRef.current || requestIdRef.current !== reqId) return;
+      applyPageData(normalizePageResponse(res));
     } catch (err) {
       if (!isMountedRef.current || requestIdRef.current !== reqId) return;
+      if (page > 1 && isInvalidPageError(err)) {
+        // Clear stale rows before single bounded recovery against page 1
+        applyPageData(EMPTY_PAGE);
+        try {
+          const firstPageRes = await fetchPage(1);
+          if (!isMountedRef.current || requestIdRef.current !== reqId) return;
+          const normalizedFirst = normalizePageResponse(firstPageRes);
+          const lastValidPage =
+            normalizedFirst.count > 0
+              ? Math.max(1, Math.ceil(normalizedFirst.count / FACULTY_PUB_PAGE_SIZE))
+              : 1;
+          if (lastValidPage === 1) {
+            skipNextLoadPageRef.current = 1;
+            applyPageData(normalizedFirst);
+            setPage(1);
+          } else {
+            setPage(lastValidPage);
+          }
+          return;
+        } catch (recoveryErr) {
+          if (!isMountedRef.current || requestIdRef.current !== reqId) return;
+          setError(recoveryErr.message || "Failed to load your publication associations.");
+          return;
+        }
+      }
       setError(err.message || "Failed to load your publication associations.");
     } finally {
       if (isMountedRef.current && requestIdRef.current === reqId) {
@@ -93,8 +137,12 @@ export default function MyPublicationsTab() {
   }, [page, statusFilter]);
 
   useEffect(() => {
+    if (skipNextLoadPageRef.current !== null && skipNextLoadPageRef.current === page) {
+      skipNextLoadPageRef.current = null;
+      return;
+    }
     loadAssociations();
-  }, [loadAssociations]);
+  }, [loadAssociations, page]);
 
   const handleReaddDismissed = async (item) => {
     const itemKey = `${item.publication_id}-${item.author_position}`;
@@ -483,6 +531,7 @@ export default function MyPublicationsTab() {
       <PaginationControls
         count={activeData.count}
         page={page}
+        pageSize={FACULTY_PUB_PAGE_SIZE}
         hasNext={Boolean(activeData.next)}
         hasPrevious={Boolean(activeData.previous)}
         onPageChange={setPage}

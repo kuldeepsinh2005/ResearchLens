@@ -289,6 +289,7 @@ class FacultyOwnPublicationsListView(generics.ListAPIView):
 
     permission_classes = [IsFaculty]
     serializer_class = FacultyAssociationSerializer
+    pagination_class = _AdminFacultyPagination
 
     def get_queryset(self):
         try:
