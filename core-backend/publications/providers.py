@@ -1042,15 +1042,26 @@ def search_enrichment_candidates(
                             _active_provider_results.reset(res_token2)
                         last_res = collected_results[-1]
                         last_res["retry_attempt"] = retry_attempt
-                        last_res["retry_after_action"] = "waited"
-                        last_res["retry_deferred"] = False
-                        logger.info(
-                            "enrichment_retry_after provider=%s retry_attempt=%d "
-                            "retry_after_action=waited wait_seconds=%.2f retry_deferred=false",
-                            prov,
-                            retry_attempt,
-                            wait_secs,
-                        )
+                        if last_res["outcome"] == "RATE_LIMITED":
+                            last_res["retry_deferred"] = True
+                            last_res["retry_after_action"] = "deferred"
+                            logger.warning(
+                                "enrichment_retry_after provider=%s retry_attempt=%d "
+                                "retry_after_action=deferred wait_seconds=%.2f retry_deferred=true",
+                                prov,
+                                retry_attempt,
+                                wait_secs,
+                            )
+                        else:
+                            last_res["retry_after_action"] = "waited"
+                            last_res["retry_deferred"] = False
+                            logger.info(
+                                "enrichment_retry_after provider=%s retry_attempt=%d "
+                                "retry_after_action=waited wait_seconds=%.2f retry_deferred=false",
+                                prov,
+                                retry_attempt,
+                                wait_secs,
+                            )
                     else:
                         last_res["retry_deferred"] = True
                         last_res["retry_after_action"] = "deferred"

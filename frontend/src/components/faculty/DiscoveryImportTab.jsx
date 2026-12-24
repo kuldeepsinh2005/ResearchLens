@@ -583,6 +583,11 @@ export default function DiscoveryImportTab({ onImported }) {
       previewData?.items?.find((it) => it.index === itemIndex)?.record;
     if (!baseRecord) return;
 
+    const retryToken = currentInfo?.provider_results?.find(
+      (pr) => pr?.provider === provider
+    )?.retry_token;
+    if (!retryToken) return;
+
     const nextAttempt = prevAttempts + 1;
     setEnrichRetryLoading((prev) => ({ ...prev, [retryKey]: true }));
     setEnrichRetryErrors((prev) => {
@@ -597,6 +602,7 @@ export default function DiscoveryImportTab({ onImported }) {
         providers: [provider],
         index: itemIndex,
         attempt: nextAttempt,
+        retry_token: retryToken,
       });
       setEnrichRetryAttempts((prev) => ({ ...prev, [retryKey]: nextAttempt }));
 
@@ -731,13 +737,13 @@ export default function DiscoveryImportTab({ onImported }) {
     return sortedFilteredCoverageItems.slice(start, start + DISCOVERY_PAGE_SIZE);
   }, [safeCoveragePage, sortedFilteredCoverageItems]);
 
+  // Preserve original BibTeX/JSON input order (item.index) so numbering matches position
+  // and accepting enriched metadata never moves records across positions or pages.
   const sortedPreviewItems = useMemo(
     () =>
-      sortDiscoveryEntries(previewData?.items || [], (item) => ({
-        title: item?.record?.title,
-        year: item?.record?.publication_year,
-        classification: item?.classification,
-      })),
+      [...(previewData?.items || [])].sort(
+        (a, b) => (a?.index ?? 0) - (b?.index ?? 0)
+      ),
     [previewData]
   );
 
@@ -1556,7 +1562,7 @@ export default function DiscoveryImportTab({ onImported }) {
                                     <div className="text-rose-700">{retryErr}</div>
                                   )}
                                 </div>
-                                {pr.retryable && (
+                                {((pr.retryable && pr.retry_token) || (limitReached && isFailed)) && (
                                   <button
                                     type="button"
                                     disabled={isRetrying || limitReached}

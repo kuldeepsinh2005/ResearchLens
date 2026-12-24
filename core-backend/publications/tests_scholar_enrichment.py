@@ -477,10 +477,24 @@ class ScholarMetadataEnrichmentTests(TestCase):
 
     @patch("publications.providers.httpx.Client")
     def test_retry_crossref_only_and_openalex_only_do_not_call_other_provider(self, mock_client_cls):
+        from publications.discovery import _attach_retry_tokens
+
         mock_client = MagicMock()
         mock_client.__enter__.return_value = mock_client
         mock_client.__exit__.return_value = False
         mock_client_cls.return_value = mock_client
+
+        rec = {"title": "Retry Single Provider Paper", "authors": ["Alice Patel"]}
+        cr_token = _attach_retry_tokens(
+            [{"provider": "CROSSREF", "outcome": "TIMEOUT", "retryable": True}],
+            record=rec,
+            next_attempt=1,
+        )[0]["retry_token"]
+        oa_token = _attach_retry_tokens(
+            [{"provider": "OPENALEX", "outcome": "RATE_LIMITED", "retryable": True}],
+            record=rec,
+            next_attempt=1,
+        )[0]["retry_token"]
 
         cr_resp = MagicMock(status_code=200, headers={})
         cr_resp.json.return_value = {
@@ -501,10 +515,11 @@ class ScholarMetadataEnrichmentTests(TestCase):
         res_cr = self.client.post(
             "/api/v1/discovery/enrich/retry/",
             {
-                "record": {"title": "Retry Single Provider Paper", "authors": ["Alice Patel"]},
+                "record": rec,
                 "providers": ["CROSSREF"],
                 "index": 2,
                 "attempt": 1,
+                "retry_token": cr_token,
             },
             format="json",
         )
@@ -517,6 +532,7 @@ class ScholarMetadataEnrichmentTests(TestCase):
         self.assertEqual(res_cr.data["provider_results"][0]["provider"], "CROSSREF")
         self.assertEqual(res_cr.data["provider_results"][0]["outcome"], "SUCCESS")
         self.assertFalse(res_cr.data["provider_results"][0]["retryable"])
+        self.assertIsNone(res_cr.data["provider_results"][0]["retry_token"])
         self.assertEqual(len(res_cr.data["suggestions"]), 1)
 
         # OpenAlex-only empty response -> EMPTY, retryable=False, Crossref not called
@@ -528,10 +544,11 @@ class ScholarMetadataEnrichmentTests(TestCase):
         res_oa = self.client.post(
             "/api/v1/discovery/enrich/retry/",
             {
-                "record": {"title": "Retry Single Provider Paper", "authors": ["Alice Patel"]},
+                "record": rec,
                 "providers": ["OPENALEX"],
                 "index": 2,
                 "attempt": 1,
+                "retry_token": oa_token,
             },
             format="json",
         )
@@ -541,27 +558,47 @@ class ScholarMetadataEnrichmentTests(TestCase):
         self.assertEqual(res_oa.data["provider_results"][0]["provider"], "OPENALEX")
         self.assertEqual(res_oa.data["provider_results"][0]["outcome"], "EMPTY")
         self.assertFalse(res_oa.data["provider_results"][0]["retryable"])
+        self.assertIsNone(res_oa.data["provider_results"][0]["retry_token"])
 
     @patch("publications.providers.time.sleep")
     @patch("publications.providers.httpx.Client")
     def test_retry_after_short_waits_and_excessive_does_not_sleep(self, mock_client_cls, mock_sleep):
+        from publications.discovery import _attach_retry_tokens
+
         mock_client = MagicMock()
         mock_client.__enter__.return_value = mock_client
         mock_client.__exit__.return_value = False
         mock_client_cls.return_value = mock_client
 
-        # Short Retry-After (1s) waits once and succeeds
+        # 1. First 429, short Retry-After (1s), second request returns SUCCESS
+        rec_short = {"title": "Short Retry After Paper", "authors": ["Alice Patel"]}
+        tok_short = _attach_retry_tokens(
+            [{"provider": "OPENALEX", "outcome": "RATE_LIMITED", "retryable": True}],
+            record=rec_short,
+            next_attempt=1,
+        )[0]["retry_token"]
         rate_resp_short = MagicMock(status_code=429, headers={"Retry-After": "1"})
         ok_resp = MagicMock(status_code=200, headers={})
-        ok_resp.json.return_value = {"results": []}
+        ok_resp.json.return_value = {
+            "results": [
+                {
+                    "id": "https://openalex.org/W999",
+                    "title": "Short Retry After Paper",
+                    "doi": "https://doi.org/10.1000/oa-short",
+                    "publication_year": 2025,
+                    "authorships": [{"author": {"display_name": "Alice Patel"}}],
+                }
+            ]
+        }
         mock_client.get.side_effect = [rate_resp_short, ok_resp]
 
         res_short = self.client.post(
             "/api/v1/discovery/enrich/retry/",
             {
-                "record": {"title": "Short Retry After Paper", "authors": ["Alice Patel"]},
+                "record": rec_short,
                 "providers": ["OPENALEX"],
                 "attempt": 1,
+                "retry_token": tok_short,
             },
             format="json",
         )
@@ -569,21 +606,65 @@ class ScholarMetadataEnrichmentTests(TestCase):
         mock_sleep.assert_called_once_with(1.0)
         self.assertEqual(mock_client.get.call_count, 2)
         pr = res_short.data["provider_results"][0]
-        self.assertEqual(pr["outcome"], "EMPTY")
+        self.assertEqual(pr["outcome"], "SUCCESS")
+        self.assertFalse(pr["retryable"])
         self.assertEqual(pr["retry_after_action"], "waited")
         self.assertFalse(pr["retry_deferred"])
+        self.assertEqual(len(res_short.data["suggestions"]), 1)
 
-        # Excessive Retry-After (120s) must NOT sleep and returns RATE_LIMITED + retry_deferred=True
+        # 2. First 429, short Retry-After (1s), second request ALSO returns 429
         mock_sleep.reset_mock()
         mock_client.get.reset_mock()
+        rec_double = {"title": "Double 429 Paper", "authors": ["Alice Patel"]}
+        tok_double = _attach_retry_tokens(
+            [{"provider": "OPENALEX", "outcome": "RATE_LIMITED", "retryable": True}],
+            record=rec_double,
+            next_attempt=1,
+        )[0]["retry_token"]
+        mock_client.get.side_effect = [
+            MagicMock(status_code=429, headers={"Retry-After": "1"}),
+            MagicMock(status_code=429, headers={"Retry-After": "30"}),
+        ]
+
+        res_double = self.client.post(
+            "/api/v1/discovery/enrich/retry/",
+            {
+                "record": rec_double,
+                "providers": ["OPENALEX"],
+                "attempt": 1,
+                "retry_token": tok_double,
+            },
+            format="json",
+        )
+        self.assertEqual(res_double.status_code, 200)
+        mock_sleep.assert_called_once_with(1.0)
+        self.assertEqual(mock_client.get.call_count, 2)
+        pr_double = res_double.data["provider_results"][0]
+        self.assertEqual(pr_double["outcome"], "RATE_LIMITED")
+        self.assertTrue(pr_double["retryable"])
+        self.assertTrue(pr_double["retry_deferred"])
+        self.assertEqual(pr_double["retry_after_action"], "deferred")
+        self.assertEqual(pr_double["retry_after_seconds"], 30.0)
+        self.assertIsNotNone(pr_double["retry_token"])
+
+        # 3. Excessive Retry-After (120s) must NOT sleep and stays deferred
+        mock_sleep.reset_mock()
+        mock_client.get.reset_mock()
+        rec_long = {"title": "Long Retry After Paper", "authors": ["Alice Patel"]}
+        tok_long = _attach_retry_tokens(
+            [{"provider": "OPENALEX", "outcome": "RATE_LIMITED", "retryable": True}],
+            record=rec_long,
+            next_attempt=1,
+        )[0]["retry_token"]
         mock_client.get.side_effect = [MagicMock(status_code=429, headers={"Retry-After": "120"})]
 
         res_long = self.client.post(
             "/api/v1/discovery/enrich/retry/",
             {
-                "record": {"title": "Long Retry After Paper", "authors": ["Alice Patel"]},
+                "record": rec_long,
                 "providers": ["OPENALEX"],
                 "attempt": 1,
+                "retry_token": tok_long,
             },
             format="json",
         )
@@ -598,36 +679,151 @@ class ScholarMetadataEnrichmentTests(TestCase):
 
     @patch("publications.providers.httpx.Client")
     def test_retry_timeout_is_retryable_and_permanent_400_is_not(self, mock_client_cls):
+        from publications.discovery import _attach_retry_tokens
+
         mock_client = MagicMock()
         mock_client.__enter__.return_value = mock_client
         mock_client.__exit__.return_value = False
         mock_client_cls.return_value = mock_client
 
+        rec = {"title": "Outcome Flags Paper", "authors": ["Alice Patel"]}
+        cr_tok = _attach_retry_tokens(
+            [{"provider": "CROSSREF", "outcome": "TIMEOUT", "retryable": True}],
+            record=rec,
+            next_attempt=1,
+        )[0]["retry_token"]
+        oa_tok = _attach_retry_tokens(
+            [{"provider": "OPENALEX", "outcome": "TRANSIENT_ERROR", "retryable": True}],
+            record=rec,
+            next_attempt=2,
+        )[0]["retry_token"]
+
         mock_client.get.side_effect = [
             httpx.ReadTimeout("timed out"),
             MagicMock(status_code=400, headers={}),
         ]
-        res = self.client.post(
+        res_cr = self.client.post(
+            "/api/v1/discovery/enrich/retry/",
+            {"record": rec, "providers": ["CROSSREF"], "attempt": 1, "retry_token": cr_tok},
+            format="json",
+        )
+        self.assertEqual(res_cr.status_code, 200)
+        pr_cr = res_cr.data["provider_results"][0]
+        self.assertEqual(pr_cr["outcome"], "TIMEOUT")
+        self.assertTrue(pr_cr["retryable"])
+        self.assertIsNotNone(pr_cr["retry_token"])
+
+        res_oa = self.client.post(
+            "/api/v1/discovery/enrich/retry/",
+            {"record": rec, "providers": ["OPENALEX"], "attempt": 2, "retry_token": oa_tok},
+            format="json",
+        )
+        self.assertEqual(res_oa.status_code, 200)
+        pr_oa = res_oa.data["provider_results"][0]
+        self.assertEqual(pr_oa["outcome"], "PERMANENT_ERROR")
+        self.assertFalse(pr_oa["retryable"])
+        self.assertIsNone(pr_oa["retry_token"])
+
+    @patch("publications.providers.httpx.Client")
+    def test_retry_attempt_limit_exhausts_token_and_rejects_tampering(self, mock_client_cls):
+        from publications.discovery import _attach_retry_tokens
+
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.__exit__.return_value = False
+        mock_client.get.return_value = MagicMock(status_code=503, headers={})
+        mock_client_cls.return_value = mock_client
+
+        rec = {"title": "Attempt Limit Paper", "authors": ["Alice Patel"]}
+        tok_1 = _attach_retry_tokens(
+            [{"provider": "OPENALEX", "outcome": "TRANSIENT_ERROR", "retryable": True}],
+            record=rec,
+            next_attempt=1,
+        )[0]["retry_token"]
+
+        # Attempt 1 -> returns token for attempt 2
+        r1 = self.client.post(
+            "/api/v1/discovery/enrich/retry/",
+            {"record": rec, "providers": ["OPENALEX"], "retry_token": tok_1},
+            format="json",
+        )
+        self.assertEqual(r1.status_code, 200)
+        tok_2 = r1.data["provider_results"][0]["retry_token"]
+        self.assertIsNotNone(tok_2)
+
+        # Client trying to downgrade attempt=1 with tok_2 is rejected
+        r_downgrade = self.client.post(
+            "/api/v1/discovery/enrich/retry/",
+            {"record": rec, "providers": ["OPENALEX"], "attempt": 1, "retry_token": tok_2},
+            format="json",
+        )
+        self.assertEqual(r_downgrade.status_code, 400)
+
+        # Attempt 2 -> exhausts limit: retryable=False and retry_token=None
+        r2 = self.client.post(
+            "/api/v1/discovery/enrich/retry/",
+            {"record": rec, "providers": ["OPENALEX"], "attempt": 2, "retry_token": tok_2},
+            format="json",
+        )
+        self.assertEqual(r2.status_code, 200)
+        self.assertFalse(r2.data["provider_results"][0]["retryable"])
+        self.assertIsNone(r2.data["provider_results"][0]["retry_token"])
+
+        # Token bound to different record or provider is rejected
+        r_other_rec = self.client.post(
+            "/api/v1/discovery/enrich/retry/",
+            {"record": {"title": "Different Paper"}, "providers": ["OPENALEX"], "retry_token": tok_1},
+            format="json",
+        )
+        self.assertEqual(r_other_rec.status_code, 400)
+        r_other_prov = self.client.post(
+            "/api/v1/discovery/enrich/retry/",
+            {"record": rec, "providers": ["CROSSREF"], "retry_token": tok_1},
+            format="json",
+        )
+        self.assertEqual(r_other_prov.status_code, 400)
+
+        # Non-retryable outcomes (SUCCESS, EMPTY) do not receive tokens
+        non_retryable = _attach_retry_tokens(
+            [
+                {"provider": "CROSSREF", "outcome": "SUCCESS", "retryable": False},
+                {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+            ],
+            record=rec,
+            next_attempt=1,
+        )
+        self.assertIsNone(non_retryable[0]["retry_token"])
+        self.assertIsNone(non_retryable[1]["retry_token"])
+
+    def test_retry_validation_and_permissions(self):
+        # Missing retry_token rejected
+        r_no_tok = self.client.post(
+            "/api/v1/discovery/enrich/retry/",
+            {"record": {"title": "Test Paper"}, "providers": ["OPENALEX"]},
+            format="json",
+        )
+        self.assertEqual(r_no_tok.status_code, 400)
+
+        # Multi-provider retry rejected
+        r_multi = self.client.post(
             "/api/v1/discovery/enrich/retry/",
             {
-                "record": {"title": "Outcome Flags Paper", "authors": ["Alice Patel"]},
+                "record": {"title": "Test Paper"},
                 "providers": ["CROSSREF", "OPENALEX"],
-                "attempt": 1,
+                "retry_token": "dummy",
             },
             format="json",
         )
-        self.assertEqual(res.status_code, 200)
-        by_prov = {r["provider"]: r for r in res.data["provider_results"]}
-        self.assertEqual(by_prov["CROSSREF"]["outcome"], "TIMEOUT")
-        self.assertTrue(by_prov["CROSSREF"]["retryable"])
-        self.assertEqual(by_prov["OPENALEX"]["outcome"], "PERMANENT_ERROR")
-        self.assertFalse(by_prov["OPENALEX"]["retryable"])
+        self.assertEqual(r_multi.status_code, 400)
 
-    def test_retry_validation_and_permissions(self):
         # Unsupported provider rejected
         r_bad_prov = self.client.post(
             "/api/v1/discovery/enrich/retry/",
-            {"record": {"title": "Test Paper"}, "providers": ["GOOGLE_SCHOLAR"]},
+            {
+                "record": {"title": "Test Paper"},
+                "providers": ["GOOGLE_SCHOLAR"],
+                "retry_token": "dummy",
+            },
             format="json",
         )
         self.assertEqual(r_bad_prov.status_code, 400)
@@ -638,6 +834,7 @@ class ScholarMetadataEnrichmentTests(TestCase):
             {
                 "record": {"title": "Test Paper"},
                 "providers": ["OPENALEX"],
+                "retry_token": "dummy",
                 "url": "https://evil.example.com",
             },
             format="json",
@@ -647,7 +844,12 @@ class ScholarMetadataEnrichmentTests(TestCase):
         # Attempt > 2 rejected
         r_attempt = self.client.post(
             "/api/v1/discovery/enrich/retry/",
-            {"record": {"title": "Test Paper"}, "providers": ["OPENALEX"], "attempt": 3},
+            {
+                "record": {"title": "Test Paper"},
+                "providers": ["OPENALEX"],
+                "attempt": 3,
+                "retry_token": "dummy",
+            },
             format="json",
         )
         self.assertEqual(r_attempt.status_code, 400)
@@ -656,7 +858,7 @@ class ScholarMetadataEnrichmentTests(TestCase):
         anon = APIClient()
         r_anon = anon.post(
             "/api/v1/discovery/enrich/retry/",
-            {"record": {"title": "Test Paper"}, "providers": ["OPENALEX"]},
+            {"record": {"title": "Test Paper"}, "providers": ["OPENALEX"], "retry_token": "dummy"},
             format="json",
         )
         self.assertEqual(r_anon.status_code, 401)
@@ -669,7 +871,41 @@ class ScholarMetadataEnrichmentTests(TestCase):
         admin_client.force_authenticate(user=admin)
         r_admin = admin_client.post(
             "/api/v1/discovery/enrich/retry/",
-            {"record": {"title": "Test Paper"}, "providers": ["OPENALEX"]},
+            {"record": {"title": "Test Paper"}, "providers": ["OPENALEX"], "retry_token": "dummy"},
             format="json",
         )
         self.assertEqual(r_admin.status_code, 403)
+
+    def test_scholar_preview_preserves_original_order_and_indices_for_19_records(self):
+        # Mixed years including missing year; preview must preserve exact input indices 0..18
+        records = [
+            {
+                "title": f"Ordered Paper {i + 1}",
+                "authors": ["Alice Patel"],
+                "publication_year": None if i == 4 else 2010 + ((19 - i) % 15),
+            }
+            for i in range(19)
+        ]
+        res = self.client.post(
+            "/api/v1/discovery/preview/",
+            {"records": records},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        indices = [item["index"] for item in res.data["items"]]
+        self.assertEqual(indices, list(range(19)))
+        titles = [item["record"]["title"] for item in res.data["items"]]
+        self.assertEqual(titles, [f"Ordered Paper {i + 1}" for i in range(19)])
+
+        # Simulate accepting metadata that fills the missing year on index 4 (item #5)
+        updated_records = [dict(r) for r in records]
+        updated_records[4]["publication_year"] = 2026
+        re_res = self.client.post(
+            "/api/v1/discovery/preview/",
+            {"records": updated_records},
+            format="json",
+        )
+        self.assertEqual(re_res.status_code, 200)
+        self.assertEqual([item["index"] for item in re_res.data["items"]], list(range(19)))
+        self.assertEqual(re_res.data["items"][4]["record"]["title"], "Ordered Paper 5")
+        self.assertEqual(re_res.data["items"][4]["record"]["publication_year"], 2026)

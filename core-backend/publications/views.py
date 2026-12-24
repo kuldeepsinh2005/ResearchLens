@@ -629,6 +629,7 @@ class DiscoveryEnrichRetryView(APIView):
                 providers=serializer.validated_data["providers"],
                 index=serializer.validated_data["index"],
                 attempt=serializer.validated_data["attempt"],
+                retry_token=serializer.validated_data["retry_token"],
             ),
             status=status.HTTP_200_OK,
         )

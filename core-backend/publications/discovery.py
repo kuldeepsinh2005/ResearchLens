@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import html
+import json
 import logging
 import re
 import time
@@ -13,6 +15,7 @@ from urllib.parse import urlparse
 
 import bibtexparser
 from bibtexparser.bparser import BibTexParser
+from django.core import signing
 from django.db import IntegrityError, transaction
 from rest_framework.exceptions import NotFound, ValidationError
 
@@ -2576,14 +2579,146 @@ def _derive_provider_results_fallback(
     return derived
 
 
+_MAX_RETRY_ATTEMPTS = 2
+_RETRY_TOKEN_SALT = "publications.enrichment_retry.v1"
+_RETRY_TOKEN_MAX_AGE_SECONDS = 3600
+_RETRYABLE_PROVIDER_OUTCOMES = frozenset(
+    {"RATE_LIMITED", "TIMEOUT", "TRANSIENT_ERROR"}
+)
+
+
+def _record_retry_fingerprint(record: dict[str, Any]) -> str:
+    """Compute a deterministic fingerprint binding retry eligibility to record identity."""
+    authors = record.get("authors") or []
+    norm_authors: list[str] = []
+    for entry in authors:
+        if isinstance(entry, dict):
+            name = (entry.get("author_name") or entry.get("name") or "").strip().lower()
+        elif isinstance(entry, str):
+            name = entry.strip().lower()
+        else:
+            name = ""
+        if name:
+            norm_authors.append(_WHITESPACE_RE.sub(" ", name))
+    payload = {
+        "doi": normalize_doi(record.get("doi")) or "",
+        "title": normalize_title(record.get("title") or "") or "",
+        "authors": norm_authors,
+        "venue_name": _WHITESPACE_RE.sub(
+            " ", (record.get("venue_name") or "").strip().lower()
+        ),
+        "publication_year": _parse_positive_year(record.get("publication_year")),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _attach_retry_tokens(
+    provider_results: list[dict[str, Any]],
+    *,
+    record: dict[str, Any],
+    next_attempt: int,
+) -> list[dict[str, Any]]:
+    """Attach stateless signed retry tokens only to retryable outcomes within attempt limit."""
+    fp = _record_retry_fingerprint(record)
+    enriched: list[dict[str, Any]] = []
+    for pr in provider_results:
+        item = dict(pr)
+        outcome = item.get("outcome")
+        is_eligible = (
+            bool(item.get("retryable"))
+            and outcome in _RETRYABLE_PROVIDER_OUTCOMES
+            and 1 <= next_attempt <= _MAX_RETRY_ATTEMPTS
+        )
+        if is_eligible:
+            item["retry_token"] = signing.dumps(
+                {
+                    "fp": fp,
+                    "provider": item.get("provider"),
+                    "outcome": outcome,
+                    "next_attempt": next_attempt,
+                },
+                salt=_RETRY_TOKEN_SALT,
+            )
+            item["retryable"] = True
+        else:
+            item["retry_token"] = None
+            if next_attempt > _MAX_RETRY_ATTEMPTS:
+                item["retryable"] = False
+        enriched.append(item)
+    return enriched
+
+
+def _verify_retry_token(
+    retry_token: str,
+    *,
+    record: dict[str, Any],
+    provider: str,
+) -> int:
+    """Validate signed retry token and return authoritative next attempt number."""
+    try:
+        payload = signing.loads(
+            retry_token,
+            salt=_RETRY_TOKEN_SALT,
+            max_age=_RETRY_TOKEN_MAX_AGE_SECONDS,
+        )
+    except signing.SignatureExpired as exc:
+        raise ValidationError(
+            {"retry_token": "Retry token has expired. Please re-run enrichment."}
+        ) from exc
+    except signing.BadSignature as exc:
+        raise ValidationError({"retry_token": "Invalid retry token."}) from exc
+
+    if not isinstance(payload, dict):
+        raise ValidationError({"retry_token": "Invalid retry token payload."})
+    if payload.get("provider") != provider:
+        raise ValidationError(
+            {"retry_token": "Retry token does not match the requested provider."}
+        )
+    if payload.get("outcome") not in _RETRYABLE_PROVIDER_OUTCOMES:
+        raise ValidationError(
+            {"retry_token": "Previous provider outcome is not eligible for retry."}
+        )
+    next_attempt = payload.get("next_attempt")
+    if (
+        isinstance(next_attempt, bool)
+        or not isinstance(next_attempt, int)
+        or not (1 <= next_attempt <= _MAX_RETRY_ATTEMPTS)
+    ):
+        raise ValidationError(
+            {"retry_token": "Retry attempt limit reached or invalid."}
+        )
+    if payload.get("fp") != _record_retry_fingerprint(record):
+        raise ValidationError(
+            {"retry_token": "Retry token does not match the provided record."}
+        )
+    return next_attempt
+
+
 def retry_scholar_record_providers(
     *,
     record: dict[str, Any],
     providers: list[str],
     index: int = 0,
-    attempt: int = 1,
+    attempt: int | None = None,
+    retry_token: str,
 ) -> dict[str, Any]:
-    """Read-only retry of selected metadata providers for a single Scholar record."""
+    """Read-only retry of a single eligible failed provider for one Scholar record."""
+    if len(providers) != 1:
+        raise ValidationError(
+            {"providers": "Retry exactly one provider per request."}
+        )
+    provider = providers[0]
+    verified_attempt = _verify_retry_token(
+        retry_token,
+        record=record,
+        provider=provider,
+    )
+    if attempt is not None and attempt != verified_attempt:
+        raise ValidationError(
+            {"attempt": "Requested attempt does not match retry token."}
+        )
+
     missing_fields = _get_missing_enrichment_fields(record)
     missing_required_year = "publication_year" in missing_fields
     lookup_doi = normalize_doi(record.get("doi"))
@@ -2607,7 +2742,7 @@ def retry_scholar_record_providers(
             doi=lookup_doi,
             query=lookup_query,
             providers=providers,
-            retry_attempt=attempt,
+            retry_attempt=verified_attempt,
         )
     warnings = list(provider_res.get("warnings") or [])
     raw_candidates = list(provider_res.get("candidates") or [])
@@ -2618,13 +2753,18 @@ def retry_scholar_record_providers(
             warnings=warnings,
             raw_candidates=raw_candidates,
         )
+    provider_results = _attach_retry_tokens(
+        provider_results,
+        record=record,
+        next_attempt=verified_attempt + 1,
+    )
     suggestions = _build_suggestions_for_record(record, missing_fields, raw_candidates)
     total_ms = (time.monotonic() - start) * 1000
     logger.info(
         "enrichment_retry index=%s providers=%s attempt=%d suggestions=%d total_ms=%.1f",
         index,
         ",".join(providers),
-        attempt,
+        verified_attempt,
         len(suggestions),
         total_ms,
     )
@@ -2775,6 +2915,11 @@ def enrich_scholar_records(
                     warnings=warnings,
                     raw_candidates=raw_candidates,
                 )
+            provider_results = _attach_retry_tokens(
+                provider_results,
+                record=record,
+                next_attempt=1,
+            )
 
             matching_start = time.monotonic()
             suggestions = _build_suggestions_for_record(

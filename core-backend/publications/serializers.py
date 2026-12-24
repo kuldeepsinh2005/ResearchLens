@@ -740,7 +740,7 @@ class DiscoveryEnrichSerializer(DiscoveryPreviewSerializer):
 class DiscoveryEnrichRetrySerializer(serializers.Serializer):
     """Validate explicit per-paper, per-provider read-only metadata enrichment retry."""
 
-    ALLOWED_KEYS = frozenset({"record", "providers", "index", "attempt"})
+    ALLOWED_KEYS = frozenset({"record", "providers", "index", "attempt", "retry_token"})
     ALLOWED_PROVIDERS = frozenset({"CROSSREF", "OPENALEX"})
 
     record = serializers.DictField(required=True, allow_empty=False)
@@ -749,8 +749,9 @@ class DiscoveryEnrichRetrySerializer(serializers.Serializer):
         required=True,
         allow_empty=False,
     )
+    retry_token = serializers.CharField(required=True, allow_blank=False)
     index = serializers.IntegerField(min_value=0, required=False, default=0)
-    attempt = serializers.IntegerField(min_value=1, max_value=2, required=False, default=1)
+    attempt = serializers.IntegerField(min_value=1, max_value=2, required=False, default=None)
 
     def validate(self, attrs):
         if isinstance(self.initial_data, dict):
@@ -788,6 +789,10 @@ class DiscoveryEnrichRetrySerializer(serializers.Serializer):
                 )
             if prov not in deduped:
                 deduped.append(prov)
+        if len(deduped) != 1:
+            raise serializers.ValidationError(
+                "Retry exactly one provider per request."
+            )
         return deduped
 
 
