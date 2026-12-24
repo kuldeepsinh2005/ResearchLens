@@ -737,6 +737,60 @@ class DiscoveryEnrichSerializer(DiscoveryPreviewSerializer):
         return deduped
 
 
+class DiscoveryEnrichRetrySerializer(serializers.Serializer):
+    """Validate explicit per-paper, per-provider read-only metadata enrichment retry."""
+
+    ALLOWED_KEYS = frozenset({"record", "providers", "index", "attempt"})
+    ALLOWED_PROVIDERS = frozenset({"CROSSREF", "OPENALEX"})
+
+    record = serializers.DictField(required=True, allow_empty=False)
+    providers = serializers.ListField(
+        child=serializers.CharField(allow_blank=False),
+        required=True,
+        allow_empty=False,
+    )
+    index = serializers.IntegerField(min_value=0, required=False, default=0)
+    attempt = serializers.IntegerField(min_value=1, max_value=2, required=False, default=1)
+
+    def validate(self, attrs):
+        if isinstance(self.initial_data, dict):
+            unknown = sorted(set(self.initial_data.keys()) - self.ALLOWED_KEYS)
+            if unknown:
+                raise serializers.ValidationError(
+                    {key: "Unexpected field." for key in unknown}
+                )
+            for int_field in ("index", "attempt"):
+                if int_field in self.initial_data and isinstance(
+                    self.initial_data[int_field], bool
+                ):
+                    raise serializers.ValidationError(
+                        {int_field: "Must be an integer, not a boolean."}
+                    )
+
+        record = attrs["record"]
+        title = record.get("title")
+        doi = record.get("doi")
+        has_title = isinstance(title, str) and bool(title.strip())
+        has_doi = isinstance(doi, str) and bool(doi.strip())
+        if not has_title and not has_doi:
+            raise serializers.ValidationError(
+                {"record": "Record must include a non-empty 'title' or 'doi'."}
+            )
+        return attrs
+
+    def validate_providers(self, value):
+        deduped: list[str] = []
+        for raw in value:
+            prov = raw.strip().upper()
+            if prov not in self.ALLOWED_PROVIDERS:
+                raise serializers.ValidationError(
+                    f"Unsupported provider '{raw}'. Allowed providers: CROSSREF, OPENALEX."
+                )
+            if prov not in deduped:
+                deduped.append(prov)
+        return deduped
+
+
 class DiscoveryImportSerializer(DiscoveryPreviewSerializer):
     """Validate discovery import payload with candidate and author-position confirmations."""
 

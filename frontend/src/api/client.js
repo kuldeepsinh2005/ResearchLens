@@ -300,6 +300,8 @@ export const discoveryApi = {
     apiRequest("/discovery/preview/", { method: "POST", body: payload, auth: true }),
   enrich: (payload) =>
     apiRequest("/discovery/enrich/", { method: "POST", body: payload, auth: true }),
+  enrichRetry: (payload) =>
+    apiRequest("/discovery/enrich/retry/", { method: "POST", body: payload, auth: true }),
   coverage: (payload) =>
     apiRequest("/discovery/coverage/", { method: "POST", body: payload, auth: true }),
   importRecords: (payload) =>

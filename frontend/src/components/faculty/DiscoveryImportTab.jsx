@@ -3,6 +3,44 @@ import { discoveryApi } from "../../api/client.js";
 import AlertBanner from "../AlertBanner.jsx";
 
 const DISCOVERY_PAGE_SIZE = 10;
+const MAX_PROVIDER_RETRY_ATTEMPTS = 2;
+
+function getSuggestionKey(itemIndex, sug) {
+  const prov = sug?.provider || "";
+  const doi = String(sug?.candidate?.doi || "").trim().toLowerCase();
+  const title = String(sug?.candidate?.title || "").trim().toLowerCase();
+  const year = sug?.candidate?.publication_year ?? "";
+  return `${itemIndex}:${prov}:${doi}:${title}:${year}`;
+}
+
+function computeMergedEnrichStatus(suggestions, providerResults) {
+  if (suggestions.length === 0) {
+    const failedCount = (providerResults || []).filter(
+      (pr) => pr && pr.outcome && pr.outcome !== "SUCCESS" && pr.outcome !== "EMPTY"
+    ).length;
+    if (failedCount >= 2) return "PROVIDER_ERROR";
+    if (failedCount === 1) return "PARTIAL_ERROR";
+    return "NO_MATCH";
+  }
+  if (suggestions.length === 1) return "SUGGESTIONS_FOUND";
+  const distinctKeys = new Set(
+    suggestions.map(
+      (s) =>
+        `${String(s?.candidate?.doi || "").trim().toLowerCase()}|${String(
+          s?.candidate?.title || ""
+        )
+          .trim()
+          .toLowerCase()}|${s?.candidate?.publication_year ?? ""}`
+    )
+  );
+  if (
+    distinctKeys.size > 1 ||
+    suggestions.every((s) => s?.match_tier === "FUZZY_DUPLICATE_CANDIDATE")
+  ) {
+    return "AMBIGUOUS";
+  }
+  return "SUGGESTIONS_FOUND";
+}
 
 const ENRICHABLE_FIELD_LABELS = {
   doi: "DOI",
@@ -179,6 +217,11 @@ export default function DiscoveryImportTab({ onImported }) {
   const [enrichStatusMsg, setEnrichStatusMsg] = useState("");
   const [enrichLoading, setEnrichLoading] = useState(false);
   const [enrichError, setEnrichError] = useState("");
+  const [enrichRetryLoading, setEnrichRetryLoading] = useState({});
+  const [enrichRetryAttempts, setEnrichRetryAttempts] = useState({});
+  const [enrichRetryErrors, setEnrichRetryErrors] = useState({});
+  const [enrichRejectedKeys, setEnrichRejectedKeys] = useState({});
+  const [enrichAcceptedIndices, setEnrichAcceptedIndices] = useState({});
 
   // Phase 2B unified coverage comparison (Scholar export vs OpenAlex vs ResearchLens)
   const [coverageData, setCoverageData] = useState(null);
@@ -295,6 +338,11 @@ export default function DiscoveryImportTab({ onImported }) {
     setEnrichSelectedChoice({});
     setEnrichStatusMsg("");
     setEnrichError("");
+    setEnrichRetryLoading({});
+    setEnrichRetryAttempts({});
+    setEnrichRetryErrors({});
+    setEnrichRejectedKeys({});
+    setEnrichAcceptedIndices({});
     setPreviewPage(1);
     setCoveragePage(1);
   };
@@ -356,6 +404,11 @@ export default function DiscoveryImportTab({ onImported }) {
       setEnrichSelectedChoice({});
       setEnrichStatusMsg("");
       setEnrichError("");
+      setEnrichRetryLoading({});
+      setEnrichRetryAttempts({});
+      setEnrichRetryErrors({});
+      setEnrichRejectedKeys({});
+      setEnrichAcceptedIndices({});
       setPreviewPage(1);
     } catch (err) {
       setError(err.message || "Preview failed.");
@@ -483,6 +536,7 @@ export default function DiscoveryImportTab({ onImported }) {
         delete next[itemIndex];
         return next;
       });
+      setEnrichAcceptedIndices((prev) => ({ ...prev, [itemIndex]: true }));
       setEnrichStatusMsg(
         `Applied accepted metadata to Item #${itemIndex + 1} (provenance preserved as GOOGLE_SCHOLAR) and re-checked duplicates.`
       );
@@ -494,6 +548,16 @@ export default function DiscoveryImportTab({ onImported }) {
   };
 
   const handleRejectEnrichment = (itemIndex) => {
+    const info = enrichByIdx[itemIndex];
+    if (info?.suggestions?.length) {
+      setEnrichRejectedKeys((prev) => {
+        const next = { ...prev };
+        for (const sug of info.suggestions) {
+          next[getSuggestionKey(itemIndex, sug)] = true;
+        }
+        return next;
+      });
+    }
     setEnrichByIdx((prev) => {
       const next = { ...prev };
       delete next[itemIndex];
@@ -504,6 +568,85 @@ export default function DiscoveryImportTab({ onImported }) {
       delete next[itemIndex];
       return next;
     });
+  };
+
+  const handleRetryProvider = async (itemIndex, provider) => {
+    const retryKey = `${itemIndex}:${provider}`;
+    if (enrichRetryLoading[retryKey]) return;
+    const prevAttempts = enrichRetryAttempts[retryKey] || 0;
+    if (prevAttempts >= MAX_PROVIDER_RETRY_ATTEMPTS) return;
+
+    const currentInfo = enrichByIdx[itemIndex];
+    const baseRecord =
+      (enrichedRecords && enrichedRecords[itemIndex]) ||
+      currentInfo?.original ||
+      previewData?.items?.find((it) => it.index === itemIndex)?.record;
+    if (!baseRecord) return;
+
+    const nextAttempt = prevAttempts + 1;
+    setEnrichRetryLoading((prev) => ({ ...prev, [retryKey]: true }));
+    setEnrichRetryErrors((prev) => {
+      const next = { ...prev };
+      delete next[retryKey];
+      return next;
+    });
+
+    try {
+      const res = await discoveryApi.enrichRetry({
+        record: baseRecord,
+        providers: [provider],
+        index: itemIndex,
+        attempt: nextAttempt,
+      });
+      setEnrichRetryAttempts((prev) => ({ ...prev, [retryKey]: nextAttempt }));
+
+      // Do not overwrite already-accepted faculty choices for this item
+      if (enrichAcceptedIndices[itemIndex]) return;
+
+      setEnrichByIdx((prev) => {
+        const existing = prev[itemIndex];
+        if (!existing) return prev;
+
+        // Keep other providers' results, warnings, and suggestions untouched
+        const otherResults = (existing.provider_results || []).filter(
+          (pr) => pr?.provider !== provider
+        );
+        const mergedResults = [...otherResults, ...(res?.provider_results || [])];
+
+        const otherWarnings = (existing.warnings || []).filter(
+          (w) => w?.provider !== provider
+        );
+        const mergedWarnings = [...otherWarnings, ...(res?.warnings || [])];
+
+        const otherSuggestions = (existing.suggestions || []).filter(
+          (s) => s?.provider !== provider
+        );
+        // Keep rejected suggestions rejected
+        const newSuggestions = (res?.suggestions || []).filter(
+          (s) => !enrichRejectedKeys[getSuggestionKey(itemIndex, s)]
+        );
+        const mergedSuggestions = [...otherSuggestions, ...newSuggestions];
+
+        return {
+          ...prev,
+          [itemIndex]: {
+            ...existing,
+            provider_results: mergedResults,
+            warnings: mergedWarnings,
+            suggestions: mergedSuggestions,
+            status: computeMergedEnrichStatus(mergedSuggestions, mergedResults),
+          },
+        };
+      });
+    } catch (err) {
+      setEnrichRetryAttempts((prev) => ({ ...prev, [retryKey]: nextAttempt }));
+      setEnrichRetryErrors((prev) => ({
+        ...prev,
+        [retryKey]: err.message || `Retry failed for ${provider}.`,
+      }));
+    } finally {
+      setEnrichRetryLoading((prev) => ({ ...prev, [retryKey]: false }));
+    }
   };
 
   const handleImport = async () => {
@@ -1358,11 +1501,86 @@ export default function DiscoveryImportTab({ onImported }) {
                         </button>
                       </div>
 
-                      {(enrichInfo.warnings || []).map((w, wi) => (
-                        <div key={wi} className="text-amber-800">
-                          <strong>{w.provider}:</strong> {w.message}
+                      {(enrichInfo.provider_results || []).length > 0 ? (
+                        <div className="space-y-1.5">
+                          {(enrichInfo.provider_results || []).map((pr) => {
+                            const retryKey = `${item.index}:${pr.provider}`;
+                            const isRetrying = Boolean(enrichRetryLoading[retryKey]);
+                            const attemptsUsed = enrichRetryAttempts[retryKey] || 0;
+                            const limitReached = attemptsUsed >= MAX_PROVIDER_RETRY_ATTEMPTS;
+                            const retryErr = enrichRetryErrors[retryKey];
+                            const isFailed =
+                              pr.outcome && pr.outcome !== "SUCCESS" && pr.outcome !== "EMPTY";
+                            return (
+                              <div
+                                key={pr.provider}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 bg-white px-2.5 py-1.5"
+                              >
+                                <div className="space-y-0.5 text-[11px]">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-semibold text-slate-800">
+                                      {pr.provider}
+                                    </span>
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded font-medium ${
+                                        pr.outcome === "SUCCESS"
+                                          ? "bg-emerald-50 text-emerald-800"
+                                          : pr.outcome === "EMPTY"
+                                          ? "bg-slate-100 text-slate-600"
+                                          : pr.outcome === "RATE_LIMITED"
+                                          ? "bg-amber-100 text-amber-900"
+                                          : "bg-rose-50 text-rose-800"
+                                      }`}
+                                    >
+                                      {pr.outcome}
+                                    </span>
+                                    {attemptsUsed > 0 && (
+                                      <span className="text-slate-500">
+                                        Retries: {attemptsUsed}/{MAX_PROVIDER_RETRY_ATTEMPTS}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {isFailed && pr.message && (
+                                    <div className="text-amber-900">{pr.message}</div>
+                                  )}
+                                  {pr.outcome === "RATE_LIMITED" && (
+                                    <div className="text-amber-800">
+                                      Provider is rate-limiting requests (HTTP 429). Please wait before retrying
+                                      {pr.retry_after_seconds
+                                        ? ` (~${Math.ceil(pr.retry_after_seconds)}s suggested)`
+                                        : ""}
+                                      .
+                                    </div>
+                                  )}
+                                  {retryErr && (
+                                    <div className="text-rose-700">{retryErr}</div>
+                                  )}
+                                </div>
+                                {pr.retryable && (
+                                  <button
+                                    type="button"
+                                    disabled={isRetrying || limitReached}
+                                    onClick={() => handleRetryProvider(item.index, pr.provider)}
+                                    className="px-2.5 py-1 rounded border border-indigo-300 bg-indigo-50 text-indigo-800 font-medium hover:bg-indigo-100 disabled:opacity-50 disabled:cursor-not-allowed text-[11px]"
+                                  >
+                                    {isRetrying
+                                      ? "Retrying..."
+                                      : limitReached
+                                      ? `Limit reached (${MAX_PROVIDER_RETRY_ATTEMPTS}/${MAX_PROVIDER_RETRY_ATTEMPTS})`
+                                      : `Retry ${pr.provider}`}
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
-                      ))}
+                      ) : (
+                        (enrichInfo.warnings || []).map((w, wi) => (
+                          <div key={wi} className="text-amber-800">
+                            <strong>{w.provider}:</strong> {w.message}
+                          </div>
+                        ))
+                      )}
 
                       {enrichSuggestions.length === 0 && (
                         <div

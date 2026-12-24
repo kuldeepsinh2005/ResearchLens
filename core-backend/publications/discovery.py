@@ -25,6 +25,7 @@ from .models import ApprovalStatus, MetadataSource, Publication, PublicationAuth
 from .providers import (
     CrossrefClient,
     OpenAlexClient,
+    SUPPORTED_ENRICHMENT_PROVIDERS,
     collect_provider_stats,
     enrichment_http_client,
     search_enrichment_candidates,
@@ -2470,6 +2471,175 @@ def _candidate_sort_key(suggestion: dict[str, Any]) -> tuple[int, int, str]:
     return (tier_rank, fillable_count, suggestion.get("provider") or "")
 
 
+def _build_suggestions_for_record(
+    record: dict[str, Any],
+    missing_fields: list[str],
+    raw_candidates: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    suggestions: list[dict[str, Any]] = []
+    for cand in raw_candidates:
+        pair_eval = evaluate_record_pair(record, cand)
+        tier = pair_eval.get("tier")
+        if tier not in _PLAUSIBLE_ENRICHMENT_TIERS:
+            continue
+        fillable = _extract_fillable_fields(missing_fields, cand)
+        if not fillable:
+            continue
+        suggestions.append(
+            {
+                "provider": cand.get("metadata_source"),
+                "match_tier": tier,
+                "requires_review": bool(pair_eval.get("requires_review")),
+                "summary": pair_eval.get("summary") or "",
+                "candidate": {
+                    "title": cand.get("title"),
+                    "doi": cand.get("doi"),
+                    "publication_year": cand.get("publication_year"),
+                    "venue_name": cand.get("venue_name"),
+                    "publisher": cand.get("publisher"),
+                    "paper_url": cand.get("paper_url"),
+                    "source_url": cand.get("source_url"),
+                    "metadata_source": cand.get("metadata_source"),
+                },
+                "fillable_fields": fillable,
+                "fields_to_fill": sorted(fillable.keys()),
+            }
+        )
+    suggestions.sort(key=_candidate_sort_key)
+    return suggestions
+
+
+def _derive_provider_results_fallback(
+    *,
+    providers: list[str] | tuple[str, ...],
+    warnings: list[dict[str, Any]],
+    raw_candidates: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Derive structured provider_results when provider_res comes from a legacy mock."""
+    warnings_by_provider = {
+        w.get("provider"): w.get("message") for w in warnings if isinstance(w, dict)
+    }
+    has_cand_by_provider = {
+        c.get("metadata_source") for c in raw_candidates if isinstance(c, dict)
+    }
+    derived: list[dict[str, Any]] = []
+    for prov in providers:
+        if prov in warnings_by_provider:
+            msg = str(warnings_by_provider[prov] or "")
+            msg_lower = msg.lower()
+            if "429" in msg_lower or "rate limit" in msg_lower:
+                outcome, retryable = "RATE_LIMITED", True
+            elif "timed out" in msg_lower or "timeout" in msg_lower:
+                outcome, retryable = "TIMEOUT", True
+            elif "http 4" in msg_lower:
+                outcome, retryable = "PERMANENT_ERROR", False
+            else:
+                outcome, retryable = "TRANSIENT_ERROR", True
+            derived.append(
+                {
+                    "provider": prov,
+                    "outcome": outcome,
+                    "retryable": retryable,
+                    "message": msg or None,
+                    "status_code": 429 if outcome == "RATE_LIMITED" else None,
+                    "retry_after_seconds": None,
+                    "retry_deferred": outcome == "RATE_LIMITED",
+                    "duration_ms": None,
+                }
+            )
+        elif prov in has_cand_by_provider:
+            derived.append(
+                {
+                    "provider": prov,
+                    "outcome": "SUCCESS",
+                    "retryable": False,
+                    "message": None,
+                    "status_code": 200,
+                    "retry_after_seconds": None,
+                    "retry_deferred": False,
+                    "duration_ms": None,
+                }
+            )
+        else:
+            derived.append(
+                {
+                    "provider": prov,
+                    "outcome": "EMPTY",
+                    "retryable": False,
+                    "message": None,
+                    "status_code": 200,
+                    "retry_after_seconds": None,
+                    "retry_deferred": False,
+                    "duration_ms": None,
+                }
+            )
+    return derived
+
+
+def retry_scholar_record_providers(
+    *,
+    record: dict[str, Any],
+    providers: list[str],
+    index: int = 0,
+    attempt: int = 1,
+) -> dict[str, Any]:
+    """Read-only retry of selected metadata providers for a single Scholar record."""
+    missing_fields = _get_missing_enrichment_fields(record)
+    missing_required_year = "publication_year" in missing_fields
+    lookup_doi = normalize_doi(record.get("doi"))
+    lookup_query = None if lookup_doi else _build_enrichment_query(record)
+
+    if not missing_fields or (not lookup_doi and not lookup_query):
+        return {
+            "index": index,
+            "search_mode": None,
+            "missing_fields": missing_fields,
+            "missing_required_year": missing_required_year,
+            "providers_retried": providers,
+            "provider_results": [],
+            "suggestions": [],
+            "warnings": [],
+        }
+
+    start = time.monotonic()
+    with collect_provider_stats(), enrichment_http_client():
+        provider_res = search_enrichment_candidates(
+            doi=lookup_doi,
+            query=lookup_query,
+            providers=providers,
+            retry_attempt=attempt,
+        )
+    warnings = list(provider_res.get("warnings") or [])
+    raw_candidates = list(provider_res.get("candidates") or [])
+    provider_results = provider_res.get("provider_results")
+    if not isinstance(provider_results, list):
+        provider_results = _derive_provider_results_fallback(
+            providers=providers,
+            warnings=warnings,
+            raw_candidates=raw_candidates,
+        )
+    suggestions = _build_suggestions_for_record(record, missing_fields, raw_candidates)
+    total_ms = (time.monotonic() - start) * 1000
+    logger.info(
+        "enrichment_retry index=%s providers=%s attempt=%d suggestions=%d total_ms=%.1f",
+        index,
+        ",".join(providers),
+        attempt,
+        len(suggestions),
+        total_ms,
+    )
+    return {
+        "index": index,
+        "search_mode": provider_res.get("search_mode"),
+        "missing_fields": missing_fields,
+        "missing_required_year": missing_required_year,
+        "providers_retried": providers,
+        "provider_results": provider_results,
+        "suggestions": suggestions,
+        "warnings": warnings,
+    }
+
+
 def enrich_scholar_records(
     parsed_items: list[dict[str, Any]],
     *,
@@ -2598,39 +2768,18 @@ def enrich_scholar_records(
             provider_res = provider_cache[cache_key]
             warnings = list(provider_res.get("warnings") or [])
             raw_candidates = list(provider_res.get("candidates") or [])
-
-            matching_start = time.monotonic()
-            suggestions: list[dict[str, Any]] = []
-            for cand in raw_candidates:
-                pair_eval = evaluate_record_pair(record, cand)
-                tier = pair_eval.get("tier")
-                if tier not in _PLAUSIBLE_ENRICHMENT_TIERS:
-                    continue
-                fillable = _extract_fillable_fields(missing_fields, cand)
-                if not fillable:
-                    continue
-                suggestions.append(
-                    {
-                        "provider": cand.get("metadata_source"),
-                        "match_tier": tier,
-                        "requires_review": bool(pair_eval.get("requires_review")),
-                        "summary": pair_eval.get("summary") or "",
-                        "candidate": {
-                            "title": cand.get("title"),
-                            "doi": cand.get("doi"),
-                            "publication_year": cand.get("publication_year"),
-                            "venue_name": cand.get("venue_name"),
-                            "publisher": cand.get("publisher"),
-                            "paper_url": cand.get("paper_url"),
-                            "source_url": cand.get("source_url"),
-                            "metadata_source": cand.get("metadata_source"),
-                        },
-                        "fillable_fields": fillable,
-                        "fields_to_fill": sorted(fillable.keys()),
-                    }
+            provider_results = provider_res.get("provider_results")
+            if not isinstance(provider_results, list):
+                provider_results = _derive_provider_results_fallback(
+                    providers=SUPPORTED_ENRICHMENT_PROVIDERS,
+                    warnings=warnings,
+                    raw_candidates=raw_candidates,
                 )
 
-            suggestions.sort(key=_candidate_sort_key)
+            matching_start = time.monotonic()
+            suggestions = _build_suggestions_for_record(
+                record, missing_fields, raw_candidates
+            )
 
             failed_providers = {w.get("provider") for w in warnings if isinstance(w, dict)}
             both_failed = (
@@ -2698,6 +2847,7 @@ def enrich_scholar_records(
                     "requires_manual_selection": requires_manual,
                     "suggestions": suggestions,
                     "warnings": warnings,
+                    "provider_results": provider_results,
                 }
             )
 

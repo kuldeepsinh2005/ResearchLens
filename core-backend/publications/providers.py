@@ -23,11 +23,17 @@ from .services import normalize_doi, normalize_title
 
 PROVIDER_TIMEOUT_SECONDS = 8.0
 MAX_QUERY_RESULTS = 5
+MAX_RETRY_AFTER_WAIT_SECONDS = 3.0
+SUPPORTED_ENRICHMENT_PROVIDERS = (MetadataSource.CROSSREF, MetadataSource.OPENALEX)
 
 logger = logging.getLogger(__name__)
 
 _active_provider_stats: contextvars.ContextVar[dict[str, int] | None] = (
     contextvars.ContextVar("active_provider_stats", default=None)
+)
+
+_active_provider_results: contextvars.ContextVar[list[dict[str, Any]] | None] = (
+    contextvars.ContextVar("active_provider_results", default=None)
 )
 
 _active_http_clients: contextvars.ContextVar[dict[str, httpx.Client] | None] = (
@@ -72,6 +78,42 @@ def collect_provider_stats():
         _active_provider_stats.reset(token)
 
 
+def _parse_retry_after_seconds(raw_value: str | None) -> float | None:
+    """Parse a numeric Retry-After header (seconds) safely; return None if absent or non-numeric."""
+    if not raw_value:
+        return None
+    stripped = raw_value.strip()
+    if not stripped:
+        return None
+    try:
+        seconds = float(stripped)
+    except ValueError:
+        return None
+    if seconds < 0 or seconds != seconds:  # reject negative / NaN
+        return None
+    return seconds
+
+
+def _classify_provider_outcome(
+    *,
+    outcome: str,
+    status_code: int | None,
+    exception_type: str | None,
+) -> tuple[str, bool]:
+    """Map internal request outcome to structured stage 2.2 outcome and retryable flag."""
+    if outcome == "success":
+        return "SUCCESS", False
+    if outcome == "empty":
+        return "EMPTY", False
+    if status_code == 429:
+        return "RATE_LIMITED", True
+    if exception_type and "Timeout" in exception_type:
+        return "TIMEOUT", True
+    if status_code is not None and 400 <= status_code < 500:
+        return "PERMANENT_ERROR", False
+    return "TRANSIENT_ERROR", True
+
+
 def _record_provider_event(
     *,
     provider: str,
@@ -82,7 +124,20 @@ def _record_provider_event(
     outcome: str,
     retry_after: str | None = None,
     retry_count: int = 0,
+    retry_attempt: int = 0,
+    retry_deferred: bool = False,
+    retry_after_action: str = "none",
+    message: str | None = None,
 ) -> None:
+    structured_outcome, retryable = _classify_provider_outcome(
+        outcome=outcome,
+        status_code=status_code,
+        exception_type=exception_type,
+    )
+    retry_after_seconds = (
+        _parse_retry_after_seconds(retry_after) if status_code == 429 else None
+    )
+
     stats = _active_provider_stats.get()
     if stats is not None:
         stats["requests"] += 1
@@ -97,18 +152,36 @@ def _record_provider_event(
         if exception_type and "Timeout" in exception_type:
             stats["timeouts"] += 1
 
+    collector = _active_provider_results.get()
+    if collector is not None:
+        collector.append(
+            {
+                "provider": provider,
+                "outcome": structured_outcome,
+                "retryable": retryable,
+                "message": message,
+                "status_code": status_code,
+                "retry_after_seconds": retry_after_seconds,
+                "retry_deferred": retry_deferred,
+                "duration_ms": round(duration_ms, 1),
+            }
+        )
+
     parts = [
         "enrichment_provider_request",
         f"provider={provider}",
         f"search_mode={search_mode}",
-        f"outcome={outcome}",
+        f"outcome={structured_outcome.lower()}",
         f"duration_ms={duration_ms:.1f}",
         f"status_code={status_code if status_code is not None else 'none'}",
         f"exception_type={exception_type or 'none'}",
         f"retry_count={retry_count}",
+        f"retry_attempt={retry_attempt}",
+        f"retry_deferred={str(retry_deferred).lower()}",
     ]
     if status_code == 429:
         parts.append(f"retry_after={retry_after or 'none'}")
+        parts.append(f"retry_after_action={retry_after_action}")
 
     log_fn = logger.warning if outcome == "failed" else logger.info
     log_fn(" ".join(parts))
@@ -898,8 +971,10 @@ def search_enrichment_candidates(
     *,
     doi: str | None = None,
     query: str | None = None,
+    providers: list[str] | tuple[str, ...] | None = None,
+    retry_attempt: int = 0,
 ) -> dict[str, Any]:
-    """Query Crossref and OpenAlex without writing to the database.
+    """Query selected providers (Crossref and/or OpenAlex) without writing to the database.
 
     When both `doi` and `query` are provided and `doi` normalizes to a
     non-empty value, DOI lookup is preferred for deterministic matching.
@@ -910,31 +985,108 @@ def search_enrichment_candidates(
     lookup_doi = normalized_doi_val
     lookup_query = None if lookup_doi else cleaned_query
 
+    if providers is None:
+        selected_providers = list(SUPPORTED_ENRICHMENT_PROVIDERS)
+    else:
+        selected_providers = []
+        for prov in providers:
+            if prov in SUPPORTED_ENRICHMENT_PROVIDERS and prov not in selected_providers:
+                selected_providers.append(prov)
+
+    collected_results: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
+    warnings: list[dict[str, str]] = []
+
+    def _run_provider(prov: str, client_obj: Any | None) -> tuple[list[dict[str, Any]], str | None]:
+        if prov == MetadataSource.CROSSREF:
+            return CrossrefClient(http_client=client_obj).search(
+                doi=lookup_doi, query=lookup_query
+            )
+        return OpenAlexClient(http_client=client_obj).search(
+            doi=lookup_doi, query=lookup_query
+        )
+
+    def _execute_all(client_map: dict[str, httpx.Client]) -> None:
+        for prov in selected_providers:
+            res_token = _active_provider_results.set(collected_results)
+            try:
+                prov_candidates, prov_warning = _run_provider(
+                    prov, client_map.get(prov)
+                )
+            finally:
+                _active_provider_results.reset(res_token)
+
+            # Respect a short numeric Retry-After on explicit retry attempts;
+            # never block on excessive/unbounded Retry-After values.
+            last_res = (
+                collected_results[-1]
+                if collected_results and collected_results[-1]["provider"] == prov
+                else None
+            )
+            if last_res is not None:
+                last_res["retry_attempt"] = retry_attempt
+                if last_res["outcome"] == "RATE_LIMITED":
+                    wait_secs = last_res.get("retry_after_seconds")
+                    if (
+                        retry_attempt > 0
+                        and wait_secs is not None
+                        and 0 < wait_secs <= MAX_RETRY_AFTER_WAIT_SECONDS
+                    ):
+                        time.sleep(wait_secs)
+                        res_token2 = _active_provider_results.set(collected_results)
+                        try:
+                            prov_candidates, prov_warning = _run_provider(
+                                prov, client_map.get(prov)
+                            )
+                        finally:
+                            _active_provider_results.reset(res_token2)
+                        last_res = collected_results[-1]
+                        last_res["retry_attempt"] = retry_attempt
+                        last_res["retry_after_action"] = "waited"
+                        last_res["retry_deferred"] = False
+                        logger.info(
+                            "enrichment_retry_after provider=%s retry_attempt=%d "
+                            "retry_after_action=waited wait_seconds=%.2f retry_deferred=false",
+                            prov,
+                            retry_attempt,
+                            wait_secs,
+                        )
+                    else:
+                        last_res["retry_deferred"] = True
+                        last_res["retry_after_action"] = "deferred"
+                        logger.warning(
+                            "enrichment_retry_after provider=%s retry_attempt=%d "
+                            "retry_after_action=deferred retry_deferred=true",
+                            prov,
+                            retry_attempt,
+                        )
+
+            # Ensure structured result reflects exact warning message returned by client
+            if last_res is not None and prov_warning and not last_res.get("message"):
+                last_res["message"] = prov_warning
+
+            candidates.extend(prov_candidates)
+            if prov_warning:
+                warnings.append({"provider": prov, "message": prov_warning})
+
     active_clients = _active_http_clients.get()
     if active_clients is not None:
-        crossref_candidates, crossref_warning = CrossrefClient(
-            http_client=active_clients.get(MetadataSource.CROSSREF)
-        ).search(doi=lookup_doi, query=lookup_query)
-        openalex_candidates, openalex_warning = OpenAlexClient(
-            http_client=active_clients.get(MetadataSource.OPENALEX)
-        ).search(doi=lookup_doi, query=lookup_query)
+        _execute_all(active_clients)
     else:
         with enrichment_http_client() as clients:
-            crossref_candidates, crossref_warning = CrossrefClient(
-                http_client=clients.get(MetadataSource.CROSSREF)
-            ).search(doi=lookup_doi, query=lookup_query)
-            openalex_candidates, openalex_warning = OpenAlexClient(
-                http_client=clients.get(MetadataSource.OPENALEX)
-            ).search(doi=lookup_doi, query=lookup_query)
+            _execute_all(clients)
 
-    warnings: list[dict[str, str]] = []
-    if crossref_warning:
-        warnings.append({"provider": MetadataSource.CROSSREF, "message": crossref_warning})
-    if openalex_warning:
-        warnings.append({"provider": MetadataSource.OPENALEX, "message": openalex_warning})
+    # Deduplicate provider_results keeping latest result per provider
+    latest_by_provider: dict[str, dict[str, Any]] = {}
+    for entry in collected_results:
+        latest_by_provider[entry["provider"]] = entry
+    provider_results = [
+        latest_by_provider[p] for p in selected_providers if p in latest_by_provider
+    ]
 
     return {
         "search_mode": "doi" if lookup_doi else "query",
-        "candidates": crossref_candidates + openalex_candidates,
+        "candidates": candidates,
         "warnings": warnings,
+        "provider_results": provider_results,
     }

@@ -32,6 +32,7 @@ from .discovery import (
     parse_structured_records,
     preview_discovery_records,
     preview_faculty_works_discovery,
+    retry_scholar_record_providers,
 )
 from .models import ApprovalStatus, Publication, PublicationDuplicateDecision
 from .providers import search_enrichment_candidates
@@ -47,6 +48,7 @@ from .serializers import (
     AdminDuplicateDecisionListSerializer,
     AdminPublicationSerializer,
     CorrectAuthorPositionSerializer,
+    DiscoveryEnrichRetrySerializer,
     DiscoveryEnrichSerializer,
     DiscoveryImportSerializer,
     DiscoveryPreviewSerializer,
@@ -604,6 +606,30 @@ class DiscoveryEnrichView(APIView):
         indices = serializer.validated_data.get("indices")
         return Response(
             enrich_scholar_records(parsed_items, indices=indices),
+            status=status.HTTP_200_OK,
+        )
+
+
+class DiscoveryEnrichRetryView(APIView):
+    """Read-only per-paper, per-provider retry for failed Scholar enrichment providers."""
+
+    permission_classes = [IsFaculty]
+
+    def post(self, request):
+        try:
+            _ = request.user.faculty_profile
+        except FacultyProfile.DoesNotExist as exc:
+            raise NotFound("Faculty profile not found for this user.") from exc
+
+        serializer = DiscoveryEnrichRetrySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return Response(
+            retry_scholar_record_providers(
+                record=serializer.validated_data["record"],
+                providers=serializer.validated_data["providers"],
+                index=serializer.validated_data["index"],
+                attempt=serializer.validated_data["attempt"],
+            ),
             status=status.HTTP_200_OK,
         )
 
