@@ -19,10 +19,10 @@ from rest_framework.exceptions import ValidationError as DrfValidationError
 from faculty.identifiers import normalize_openalex_id, normalize_orcid
 
 from .models import MetadataSource, VenueType
-from .services import normalize_doi, normalize_title
+from .services import _unescape_text_entities, normalize_doi, normalize_title
 
 PROVIDER_TIMEOUT_SECONDS = 8.0
-MAX_QUERY_RESULTS = 5
+MAX_QUERY_RESULTS = 10
 MAX_RETRY_AFTER_WAIT_SECONDS = 3.0
 SUPPORTED_ENRICHMENT_PROVIDERS = (MetadataSource.CROSSREF, MetadataSource.OPENALEX)
 
@@ -213,13 +213,48 @@ def _clean_str(value: Any) -> str | None:
     return cleaned or None
 
 
-def _normalize_search_query(value: Any) -> str | None:
-    """Decode HTML entities and collapse whitespace for bibliographic search queries."""
+def _clean_bibliographic_str(value: Any) -> str | None:
+    """Decode HTML entities (including double-encoded) and LaTeX \\& for bibliographic fields."""
     if not isinstance(value, str):
         return None
-    decoded = html.unescape(value)
+    decoded = _unescape_text_entities(value)
     cleaned = _WHITESPACE_RE.sub(" ", decoded).strip()
     return cleaned or None
+
+
+def _normalize_search_query(value: Any) -> str | None:
+    """Decode HTML entities, LaTeX \\&, and collapse whitespace for bibliographic search queries."""
+    return _clean_bibliographic_str(value)
+
+
+def _dedupe_provider_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate repeated candidates from the same provider while preserving order.
+
+    Includes `metadata_source` in the key so Crossref and OpenAlex evidence stay distinct.
+    """
+    deduped: list[dict[str, Any]] = []
+    seen_keys: set[tuple[Any, ...]] = set()
+    for cand in candidates:
+        provider_key = cand.get("metadata_source") or ""
+        norm_doi_val = normalize_doi(cand.get("doi"))
+        if norm_doi_val:
+            key: tuple[Any, ...] = (provider_key, "doi", norm_doi_val)
+        else:
+            first_author = ""
+            authors = cand.get("authors") or []
+            if authors and isinstance(authors[0], dict):
+                first_author = (authors[0].get("author_name") or authors[0].get("name") or "").strip().lower()
+            key = (
+                provider_key,
+                "bib",
+                normalize_title(cand.get("title")),
+                cand.get("publication_year"),
+                first_author,
+            )
+        if key not in seen_keys:
+            seen_keys.add(key)
+            deduped.append(cand)
+    return deduped
 
 
 def _parse_iso_date(value: Any) -> str | None:
@@ -455,14 +490,14 @@ class CrossrefClient:
 
     def _normalize_item(self, item: dict[str, Any]) -> dict[str, Any]:
         titles = item.get("title")
-        title = _clean_str(titles[0]) if isinstance(titles, list) and titles else None
+        title = _clean_bibliographic_str(titles[0]) if isinstance(titles, list) and titles else None
         raw_doi = _clean_str(item.get("DOI"))
         normalized_doi_val = normalize_doi(raw_doi)
         year, pub_date = _extract_crossref_date(item)
 
         containers = item.get("container-title")
         venue_name = (
-            _clean_str(containers[0])
+            _clean_bibliographic_str(containers[0])
             if isinstance(containers, list) and containers
             else None
         )
@@ -530,7 +565,7 @@ class CrossrefClient:
             "publication_date": pub_date,
             "venue_name": venue_name,
             "venue_type": venue_type,
-            "publisher": _clean_str(item.get("publisher")),
+            "publisher": _clean_bibliographic_str(item.get("publisher")),
             "keywords": keywords,
             "paper_url": paper_url,
             "source_url": source_url,
@@ -697,7 +732,7 @@ class OpenAlexClient:
         return candidates, None
 
     def _normalize_item(self, item: dict[str, Any]) -> dict[str, Any]:
-        title = _clean_str(item.get("title")) or _clean_str(item.get("display_name"))
+        title = _clean_bibliographic_str(item.get("title")) or _clean_bibliographic_str(item.get("display_name"))
         raw_doi = _clean_str(item.get("doi"))
         normalized_doi_val = normalize_doi(raw_doi)
 
@@ -713,8 +748,8 @@ class OpenAlexClient:
         )
         source_dict = source if isinstance(source, dict) else {}
 
-        venue_name = _clean_str(source_dict.get("display_name"))
-        publisher = _clean_str(source_dict.get("host_organization_name"))
+        venue_name = _clean_bibliographic_str(source_dict.get("display_name"))
+        publisher = _clean_bibliographic_str(source_dict.get("host_organization_name"))
 
         raw_type = _clean_str(item.get("type"))
         venue_type = (
@@ -971,6 +1006,7 @@ def search_enrichment_candidates(
     *,
     doi: str | None = None,
     query: str | None = None,
+    provider_queries: dict[str, str | None] | None = None,
     providers: list[str] | tuple[str, ...] | None = None,
     retry_attempt: int = 0,
 ) -> dict[str, Any]:
@@ -978,6 +1014,7 @@ def search_enrichment_candidates(
 
     When both `doi` and `query` are provided and `doi` normalizes to a
     non-empty value, DOI lookup is preferred for deterministic matching.
+    `provider_queries` optionally supplies provider-specific query strings.
     """
     normalized_doi_val = normalize_doi(doi)
     cleaned_query = _normalize_search_query(query)
@@ -997,13 +1034,21 @@ def search_enrichment_candidates(
     candidates: list[dict[str, Any]] = []
     warnings: list[dict[str, str]] = []
 
+    def _query_for(prov: str) -> str | None:
+        if lookup_doi:
+            return None
+        if provider_queries and prov in provider_queries:
+            return _normalize_search_query(provider_queries.get(prov))
+        return lookup_query
+
     def _run_provider(prov: str, client_obj: Any | None) -> tuple[list[dict[str, Any]], str | None]:
+        prov_query = _query_for(prov)
         if prov == MetadataSource.CROSSREF:
             return CrossrefClient(http_client=client_obj).search(
-                doi=lookup_doi, query=lookup_query
+                doi=lookup_doi, query=prov_query
             )
         return OpenAlexClient(http_client=client_obj).search(
-            doi=lookup_doi, query=lookup_query
+            doi=lookup_doi, query=prov_query
         )
 
     def _execute_all(client_map: dict[str, httpx.Client]) -> None:
@@ -1097,7 +1142,7 @@ def search_enrichment_candidates(
 
     return {
         "search_mode": "doi" if lookup_doi else "query",
-        "candidates": candidates,
+        "candidates": _dedupe_provider_candidates(candidates),
         "warnings": warnings,
         "provider_results": provider_results,
     }

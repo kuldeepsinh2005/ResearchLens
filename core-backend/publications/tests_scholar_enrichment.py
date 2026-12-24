@@ -381,7 +381,9 @@ class ScholarMetadataEnrichmentTests(TestCase):
         empty_cr.json.return_value = {"message": {"items": []}}
         empty_oa = MagicMock(status_code=200, headers={})
         empty_oa.json.return_value = {"results": []}
-        mock_client.get.side_effect = [empty_cr, empty_oa, empty_cr, empty_oa]
+        mock_client.get.side_effect = (
+            lambda url, *a, **kw: empty_cr if "crossref" in url else empty_oa
+        )
 
         res = self.client.post(
             "/api/v1/discovery/enrich/",
@@ -394,11 +396,11 @@ class ScholarMetadataEnrichmentTests(TestCase):
             format="json",
         )
         self.assertEqual(res.status_code, 200)
-        # Exactly one httpx.Client per provider (2 total) created and closed across all 4 requests
+        # Exactly one httpx.Client per provider (2 total) created and closed across all requests
         self.assertEqual(mock_client_cls.call_count, 2)
         self.assertEqual(mock_client.__enter__.call_count, 2)
         self.assertEqual(mock_client.__exit__.call_count, 2)
-        self.assertEqual(mock_client.get.call_count, 4)
+        self.assertGreaterEqual(mock_client.get.call_count, 4)
         # Per-provider headers are passed when constructing each provider client
         for call in mock_client_cls.call_args_list:
             self.assertIn("headers", call.kwargs)
@@ -427,20 +429,23 @@ class ScholarMetadataEnrichmentTests(TestCase):
         self.assertEqual(mock_client.__exit__.call_count, 2)
 
     def test_build_enrichment_query_decodes_html_entities_and_bounds_verbosity(self):
-        from publications.discovery import _build_enrichment_query
+        from publications.discovery import (
+            _build_enrichment_query,
+            _build_fallback_title_query,
+            _build_provider_queries,
+        )
 
         long_venue = (
             "Proceedings of the International Conference on Advanced Computing, "
             "Communication, Security, and Intelligent Systems, Vol. 12, Part 3."
         )
-        query = _build_enrichment_query(
-            {
-                "title": "  ML &amp; NLP&#39;s {Role} in   Healthcare.\n",
-                "authors": ["Alice Patel", "Bob Mehta", "Carol Shah"],
-                "venue_name": f"  {long_venue}  ",
-                "publication_year": 2025,
-            }
-        )
+        rec = {
+            "title": "  ML &amp; NLP&#39;s {Role} in   Healthcare.\n",
+            "authors": ["Alice Patel", "Bob Mehta", "Carol Shah"],
+            "venue_name": f"  {long_venue}  ",
+            "publication_year": 2025,
+        }
+        query = _build_enrichment_query(rec)
         self.assertIsNotNone(query)
         self.assertNotIn("&amp;", query)
         self.assertNotIn("&#39;", query)
@@ -449,11 +454,20 @@ class ScholarMetadataEnrichmentTests(TestCase):
         self.assertNotIn("\n", query)
         self.assertIn("ML & NLP's Role in Healthcare", query)
         self.assertIn("Alice Patel Bob Mehta", query)
-        # Third author omitted to keep bibliographic query concise
+        # Third author and verbose venue omitted from primary query
         self.assertNotIn("Carol Shah", query)
+        self.assertNotIn("Proceedings of the International Conference", query)
         self.assertIn("2025", query)
-        self.assertIn("Proceedings of the International Conference", query)
-        self.assertLess(len(query), len(long_venue) + 80)
+
+        # Provider-specific queries: OpenAlex is concise title + year (no authors/venue)
+        prov_queries = _build_provider_queries(rec)
+        self.assertEqual(prov_queries["CROSSREF"], query)
+        self.assertEqual(prov_queries["OPENALEX"], "ML & NLP's Role in Healthcare 2025")
+
+        # Fallback query is pure title only
+        self.assertEqual(
+            _build_fallback_title_query(rec), "ML & NLP's Role in Healthcare"
+        )
 
     @patch("publications.providers.httpx.Client")
     def test_crossref_query_normalization_decodes_html_entities(self, mock_client_cls):
@@ -909,3 +923,181 @@ class ScholarMetadataEnrichmentTests(TestCase):
         self.assertEqual([item["index"] for item in re_res.data["items"]], list(range(19)))
         self.assertEqual(re_res.data["items"][4]["record"]["title"], "Ordered Paper 5")
         self.assertEqual(re_res.data["items"][4]["record"]["publication_year"], 2026)
+
+    def test_title_normalization_handles_html_entities_and_latex_ampersand(self):
+        from publications.services import normalize_title
+        from publications.providers import _clean_bibliographic_str
+
+        variants = [
+            "A & B",
+            "A &amp; B",
+            "A &amp;amp; B",
+            r"A \& B",
+        ]
+        normalized = [normalize_title(v) for v in variants]
+        self.assertEqual(normalized, ["a b", "a b", "a b", "a b"])
+        for val in normalized:
+            self.assertNotIn("amp", val.split())
+
+        # Provider string normalization decodes single/double-encoded entities
+        self.assertEqual(_clean_bibliographic_str("AI &amp;amp; ML"), "AI & ML")
+        self.assertEqual(_clean_bibliographic_str(r"AI \& SOCIETY"), "AI & SOCIETY")
+
+    @patch("publications.providers.httpx.Client")
+    def test_candidate_beyond_rank_five_retrieved_with_new_limit(self, mock_client_cls):
+        from publications.providers import MAX_QUERY_RESULTS
+
+        self.assertGreaterEqual(MAX_QUERY_RESULTS, 10)
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.__exit__.return_value = False
+        mock_client_cls.return_value = mock_client
+
+        # Place matching candidate at rank #7 (index 6) in OpenAlex results
+        oa_results = [
+            {
+                "id": f"https://openalex.org/W{i}",
+                "title": f"Unrelated Filler Paper Number {i}",
+                "publication_year": 2020,
+                "authorships": [{"author": {"display_name": "Other Author"}}],
+            }
+            for i in range(6)
+        ] + [
+            {
+                "id": "https://openalex.org/Wtarget",
+                "title": "Deep Rank Gujarati Morphology Paper",
+                "doi": "https://doi.org/10.1000/deep-rank-7",
+                "publication_year": 2021,
+                "authorships": [{"author": {"display_name": "Alice Patel"}}],
+            }
+        ]
+        cr_empty = MagicMock(status_code=200, headers={})
+        cr_empty.json.return_value = {"message": {"items": []}}
+        oa_resp = MagicMock(status_code=200, headers={})
+        oa_resp.json.return_value = {"results": oa_results}
+        mock_client.get.side_effect = [cr_empty, oa_resp]
+
+        res = self.client.post(
+            "/api/v1/discovery/enrich/",
+            {
+                "records": [
+                    {
+                        "title": "Deep Rank Gujarati Morphology Paper",
+                        "authors": ["Alice Patel"],
+                        "publication_year": 2021,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        item = res.data["items"][0]
+        self.assertEqual(item["status"], "SUGGESTIONS_FOUND")
+        self.assertEqual(item["suggestions"][0]["fillable_fields"]["doi"], "10.1000/deep-rank-7")
+
+    @patch("publications.providers.httpx.Client")
+    def test_fallback_query_recovers_candidate_without_repeating_on_failure(self, mock_client_cls):
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.__exit__.return_value = False
+        mock_client_cls.return_value = mock_client
+
+        cr_empty = MagicMock(status_code=200, headers={})
+        cr_empty.json.return_value = {"message": {"items": []}}
+        oa_429 = MagicMock(status_code=429, headers={"Retry-After": "60"})
+        cr_fb_hit = MagicMock(status_code=200, headers={})
+        cr_fb_hit.json.return_value = {
+            "message": {
+                "items": [
+                    {
+                        "title": ["Fallback Recovery &amp;amp; Test Paper"],
+                        "DOI": "10.1000/fb-hit",
+                        "issued": {"date-parts": [[2025]]},
+                        "container-title": ["arXiv"],
+                        "publisher": "arXiv",
+                        "author": [{"given": "Alice", "family": "Patel"}],
+                    }
+                ]
+            }
+        }
+        # Primary: Crossref empty, OpenAlex 429; Fallback: Crossref ONLY (never re-hit 429 OpenAlex)
+        mock_client.get.side_effect = [cr_empty, oa_429, cr_fb_hit]
+
+        res = self.client.post(
+            "/api/v1/discovery/enrich/",
+            {
+                "records": [
+                    {
+                        "title": r"Fallback Recovery \& Test Paper",
+                        "authors": ["Alice Patel"],
+                        "venue_name": "ICON Proceedings",
+                        "publication_year": 2024,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(mock_client.get.call_count, 3)
+        self.assertIn("api.crossref.org", mock_client.get.call_args_list[2].args[0])
+        item = res.data["items"][0]
+        self.assertTrue(item["fallback_used"])
+        self.assertEqual(item["status"], "SUGGESTIONS_FOUND")
+        sug = item["suggestions"][0]
+        self.assertEqual(sug["search_stage"], "fallback")
+        # Year discrepancy (2024 vs 2025) and venue conflict (ICON vs arXiv) flagged without overwriting
+        self.assertTrue(sug["has_year_discrepancy"])
+        self.assertEqual(sug["scholar_year"], 2024)
+        self.assertEqual(sug["candidate_year"], 2025)
+        self.assertTrue(sug["has_venue_conflict"])
+        self.assertNotIn("publication_year", sug["fillable_fields"])
+        self.assertEqual(sug["fillable_fields"]["doi"], "10.1000/fb-hit")
+
+    @patch("publications.providers.httpx.Client")
+    def test_match_no_fillable_fields_distinct_from_no_match_and_diagnostics(self, mock_client_cls):
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.__exit__.return_value = False
+        mock_client_cls.return_value = mock_client
+
+        # Matching candidate has no DOI/URLs/publisher to fill
+        cr_resp = MagicMock(status_code=200, headers={})
+        cr_resp.json.return_value = {
+            "message": {
+                "items": [
+                    {
+                        "title": ["Complete Match Without New Fields"],
+                        "issued": {"date-parts": [[2024]]},
+                        "container-title": ["Same Venue"],
+                        "author": [{"given": "Alice", "family": "Patel"}],
+                    }
+                ]
+            }
+        }
+        oa_empty = MagicMock(status_code=200, headers={})
+        oa_empty.json.return_value = {"results": []}
+        mock_client.get.side_effect = [cr_resp, oa_empty]
+
+        res = self.client.post(
+            "/api/v1/discovery/enrich/",
+            {
+                "records": [
+                    {
+                        "title": "Complete Match Without New Fields",
+                        "authors": ["Alice Patel"],
+                        "venue_name": "Same Venue",
+                        "publication_year": 2024,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        item = res.data["items"][0]
+        self.assertEqual(item["status"], "MATCH_NO_FILLABLE_FIELDS")
+        self.assertEqual(res.data["summary"]["match_no_fillable_fields"], 1)
+        self.assertEqual(res.data["summary"]["no_match"], 0)
+        self.assertFalse(item["fallback_used"])
+        self.assertTrue(len(item["diagnostics"]) >= 1)
+        cr_diag = next(d for d in item["diagnostics"] if d["provider"] == "CROSSREF")
+        self.assertEqual(cr_diag["rejection_reasons"].get("NO_FILLABLE_FIELDS"), 1)

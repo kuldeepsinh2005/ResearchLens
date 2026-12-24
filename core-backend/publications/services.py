@@ -1,5 +1,6 @@
 """Publication normalization, visibility selectors, and association transition services."""
 
+import html
 import re
 import unicodedata
 import uuid
@@ -30,11 +31,23 @@ def normalize_doi(doi: str | None) -> str | None:
     return cleaned or None
 
 
+def _unescape_text_entities(value: str) -> str:
+    """Decode single/double-encoded HTML entities and LaTeX escaped ampersands safely."""
+    current = value
+    for _ in range(3):
+        decoded = html.unescape(current)
+        if decoded == current:
+            break
+        current = decoded
+    return current.replace(r"\&", "&")
+
+
 def normalize_title(title: str | None) -> str:
-    """Unicode-normalize, lowercase, strip punctuation, and collapse whitespace."""
+    """Decode entities, unicode-normalize, lowercase, strip punctuation, and collapse whitespace."""
     if not title:
         return ""
-    decomposed = unicodedata.normalize("NFKD", title)
+    unescaped = _unescape_text_entities(title)
+    decomposed = unicodedata.normalize("NFKD", unescaped)
     stripped_marks = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
     lowercased = stripped_marks.lower()
     no_punct = re.sub(r"[^\w\s]", " ", lowercased)

@@ -35,7 +35,12 @@ from .providers import (
 )
 
 logger = logging.getLogger(__name__)
-from .services import _get_constraint_name, normalize_doi, normalize_title
+from .services import (
+    _get_constraint_name,
+    _unescape_text_entities,
+    normalize_doi,
+    normalize_title,
+)
 
 MAX_AUTHOR_NAME_LENGTH = 200
 MAX_PUBLISHER_LENGTH = 200
@@ -2389,11 +2394,11 @@ _MAX_ENRICHMENT_QUERY_VENUE_CHARS = 80
 
 
 def _clean_query_fragment(value: Any) -> str:
-    """Decode HTML entities, strip redundant BibTeX braces/escapes, and collapse whitespace."""
+    """Decode HTML entities (incl. double-encoded), strip BibTeX braces/escapes, and normalize spaces."""
     if not isinstance(value, str):
         return ""
-    text = html.unescape(value)
-    text = text.replace(r"\&", "&").replace("{", "").replace("}", "")
+    text = _unescape_text_entities(value)
+    text = text.replace("{", "").replace("}", "")
     text = _WHITESPACE_RE.sub(" ", text).strip()
     return text.rstrip(".,;:").strip()
 
@@ -2405,16 +2410,7 @@ def _truncate_at_word_boundary(text: str, max_chars: int) -> str:
     return clipped or text[:max_chars].strip()
 
 
-def _build_enrichment_query(record: dict[str, Any]) -> str | None:
-    """Build a concise bibliographic search query without requiring publication year.
-
-    Preserves the title, up to two author names, optional cleaned venue (bounded to avoid
-    overly verbose conference proceedings titles), and optional publication year.
-    """
-    parts: list[str] = []
-    title = _clean_query_fragment(record.get("title"))
-    if title:
-        parts.append(title)
+def _extract_query_authors(record: dict[str, Any], limit: int) -> list[str]:
     authors = record.get("authors") or []
     author_names: list[str] = []
     for entry in authors:
@@ -2426,18 +2422,64 @@ def _build_enrichment_query(record: dict[str, Any]) -> str | None:
             name = ""
         if name:
             author_names.append(name)
-        if len(author_names) >= _MAX_ENRICHMENT_QUERY_AUTHORS:
+        if len(author_names) >= limit:
             break
+    return author_names
+
+
+def _build_enrichment_query(record: dict[str, Any]) -> str | None:
+    """Build a concise title-focused primary bibliographic query without verbose venue text.
+
+    Preserves the title, up to two author names, and optional publication year.
+    Long conference/proceedings venue strings are omitted from the primary query so
+    title relevance is not diluted in Crossref or OpenAlex full-text search.
+    """
+    parts: list[str] = []
+    title = _clean_query_fragment(record.get("title"))
+    if title:
+        parts.append(title)
+    author_names = _extract_query_authors(record, _MAX_ENRICHMENT_QUERY_AUTHORS)
     if author_names:
         parts.append(" ".join(author_names))
-    venue = _clean_query_fragment(record.get("venue_name"))
-    if venue:
-        parts.append(_truncate_at_word_boundary(venue, _MAX_ENRICHMENT_QUERY_VENUE_CHARS))
     year = _parse_positive_year(record.get("publication_year"))
     if year is not None:
         parts.append(str(year))
     cleaned = _WHITESPACE_RE.sub(" ", " ".join(parts)).strip()
     return cleaned or None
+
+
+def _build_provider_queries(record: dict[str, Any]) -> dict[str, str | None]:
+    """Build provider-specific primary queries prioritizing title relevance.
+
+    - Crossref (`query.bibliographic`): title + up to 2 authors + optional year.
+    - OpenAlex (`search`): concise title + optional year (or 1st author if no year),
+      avoiding verbose author/venue strings that dilute full-text ranking.
+    """
+    title = _clean_query_fragment(record.get("title"))
+    year = _parse_positive_year(record.get("publication_year"))
+    crossref_query = _build_enrichment_query(record)
+
+    oa_parts: list[str] = []
+    if title:
+        oa_parts.append(title)
+    if year is not None:
+        oa_parts.append(str(year))
+    else:
+        first_author = _extract_query_authors(record, 1)
+        if first_author:
+            oa_parts.append(first_author[0])
+    openalex_query = _WHITESPACE_RE.sub(" ", " ".join(oa_parts)).strip() or None
+
+    return {
+        MetadataSource.CROSSREF: crossref_query,
+        MetadataSource.OPENALEX: openalex_query,
+    }
+
+
+def _build_fallback_title_query(record: dict[str, Any]) -> str | None:
+    """Build a pure title-only fallback query without author, venue, or year constraints."""
+    title = _clean_query_fragment(record.get("title"))
+    return title or None
 
 
 def _extract_fillable_fields(
@@ -2474,26 +2516,89 @@ def _candidate_sort_key(suggestion: dict[str, Any]) -> tuple[int, int, str]:
     return (tier_rank, fillable_count, suggestion.get("provider") or "")
 
 
-def _build_suggestions_for_record(
+def _evaluate_candidates_with_diagnostics(
     record: dict[str, Any],
     missing_fields: list[str],
     raw_candidates: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
+    *,
+    search_stage: str = "primary",
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
+    """Evaluate provider candidates with existing duplicate-engine rules and safe diagnostics.
+
+    Returns (suggestions, matched_no_fillable_count, diagnostics_by_provider).
+    Never logs or returns titles, author names, raw queries, headers, or tokens.
+    """
+    scholar_year = _parse_positive_year(record.get("publication_year"))
     suggestions: list[dict[str, Any]] = []
+    matched_no_fillable = 0
+    diag_map: dict[str, dict[str, Any]] = {}
+
     for cand in raw_candidates:
+        prov = cand.get("metadata_source") or "UNKNOWN"
+        diag = diag_map.setdefault(
+            prov,
+            {
+                "provider": prov,
+                "search_mode": search_stage,
+                "returned": 0,
+                "evaluated": 0,
+                "accepted": 0,
+                "rejected": 0,
+                "with_fillable_fields": 0,
+                "rejection_reasons": {},
+            },
+        )
+        diag["returned"] += 1
+        diag["evaluated"] += 1
+
         pair_eval = evaluate_record_pair(record, cand)
         tier = pair_eval.get("tier")
+        evidence = pair_eval.get("evidence") or {}
         if tier not in _PLAUSIBLE_ENRICHMENT_TIERS:
+            diag["rejected"] += 1
+            reason = (
+                "DOI_CONFLICT"
+                if evidence.get("doi_match") == "CONFLICT"
+                else "TIER_NEW"
+            )
+            diag["rejection_reasons"][reason] = (
+                diag["rejection_reasons"].get(reason, 0) + 1
+            )
             continue
+
         fillable = _extract_fillable_fields(missing_fields, cand)
         if not fillable:
+            diag["rejected"] += 1
+            matched_no_fillable += 1
+            diag["rejection_reasons"]["NO_FILLABLE_FIELDS"] = (
+                diag["rejection_reasons"].get("NO_FILLABLE_FIELDS", 0) + 1
+            )
             continue
+
+        diag["accepted"] += 1
+        diag["with_fillable_fields"] += 1
+        cand_year = _parse_positive_year(cand.get("publication_year"))
+        has_year_discrepancy = (
+            scholar_year is not None
+            and cand_year is not None
+            and scholar_year != cand_year
+        )
+        venue_match = evidence.get("venue_match")
+        has_venue_conflict = venue_match == "CONFLICT"
+
         suggestions.append(
             {
-                "provider": cand.get("metadata_source"),
+                "provider": prov,
                 "match_tier": tier,
                 "requires_review": bool(pair_eval.get("requires_review")),
                 "summary": pair_eval.get("summary") or "",
+                "search_stage": search_stage,
+                "scholar_year": scholar_year,
+                "candidate_year": cand_year,
+                "year_diff": evidence.get("year_diff"),
+                "has_year_discrepancy": has_year_discrepancy,
+                "venue_match": venue_match,
+                "has_venue_conflict": has_venue_conflict,
                 "candidate": {
                     "title": cand.get("title"),
                     "doi": cand.get("doi"),
@@ -2502,13 +2607,25 @@ def _build_suggestions_for_record(
                     "publisher": cand.get("publisher"),
                     "paper_url": cand.get("paper_url"),
                     "source_url": cand.get("source_url"),
-                    "metadata_source": cand.get("metadata_source"),
+                    "metadata_source": prov,
                 },
                 "fillable_fields": fillable,
                 "fields_to_fill": sorted(fillable.keys()),
             }
         )
+
     suggestions.sort(key=_candidate_sort_key)
+    return suggestions, matched_no_fillable, list(diag_map.values())
+
+
+def _build_suggestions_for_record(
+    record: dict[str, Any],
+    missing_fields: list[str],
+    raw_candidates: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    suggestions, _matched_no_fillable, _diagnostics = (
+        _evaluate_candidates_with_diagnostics(record, missing_fields, raw_candidates)
+    )
     return suggestions
 
 
@@ -2800,6 +2917,7 @@ def enrich_scholar_records(
         "suggestions_found": 0,
         "ambiguous": 0,
         "no_match": 0,
+        "match_no_fillable_fields": 0,
         "partial_error": 0,
         "no_missing_fields": 0,
         "provider_error": 0,
@@ -2899,10 +3017,20 @@ def enrich_scholar_records(
                 cache_hits += 1
             else:
                 cache_misses += 1
-                provider_cache[cache_key] = search_enrichment_candidates(
-                    doi=lookup_doi,
-                    query=lookup_query,
+                provider_queries = (
+                    None if lookup_doi else _build_provider_queries(record)
                 )
+                if provider_queries:
+                    provider_cache[cache_key] = search_enrichment_candidates(
+                        doi=lookup_doi,
+                        query=lookup_query,
+                        provider_queries=provider_queries,
+                    )
+                else:
+                    provider_cache[cache_key] = search_enrichment_candidates(
+                        doi=lookup_doi,
+                        query=lookup_query,
+                    )
             provider_search_ms = (time.monotonic() - provider_start) * 1000
 
             provider_res = provider_cache[cache_key]
@@ -2915,16 +3043,93 @@ def enrich_scholar_records(
                     warnings=warnings,
                     raw_candidates=raw_candidates,
                 )
+
+            matching_start = time.monotonic()
+            primary_stage = "doi" if lookup_doi else "primary"
+            suggestions, matched_no_fillable, diagnostics = (
+                _evaluate_candidates_with_diagnostics(
+                    record, missing_fields, raw_candidates, search_stage=primary_stage
+                )
+            )
+            fallback_used = False
+
+            # Bounded title-only fallback: only when primary had no usable suggestion
+            # and at least one provider succeeded/returned empty (never on failed/rate-limited providers).
+            if not lookup_doi and not suggestions and matched_no_fillable == 0:
+                fallback_query = _build_fallback_title_query(record)
+                primary_queries = _build_provider_queries(record)
+                eligible_fallback_providers = [
+                    pr["provider"]
+                    for pr in provider_results
+                    if pr.get("outcome") in {"SUCCESS", "EMPTY"}
+                    and fallback_query
+                    and fallback_query.lower()
+                    != (primary_queries.get(pr.get("provider")) or "").lower()
+                ]
+                if fallback_query and eligible_fallback_providers:
+                    fallback_used = True
+                    fb_start = time.monotonic()
+                    fb_res = search_enrichment_candidates(
+                        doi=None,
+                        query=fallback_query,
+                        providers=eligible_fallback_providers,
+                    )
+                    provider_search_ms += (time.monotonic() - fb_start) * 1000
+                    fb_candidates = list(fb_res.get("candidates") or [])
+                    fb_suggestions, fb_no_fillable, fb_diagnostics = (
+                        _evaluate_candidates_with_diagnostics(
+                            record,
+                            missing_fields,
+                            fb_candidates,
+                            search_stage="fallback",
+                        )
+                    )
+                    if fb_suggestions:
+                        suggestions = fb_suggestions
+                    matched_no_fillable += fb_no_fillable
+                    diagnostics.extend(fb_diagnostics)
+                    # Merge fallback warnings/provider_results without overwriting non-fallback providers
+                    fb_by_prov = {
+                        pr["provider"]: pr
+                        for pr in (fb_res.get("provider_results") or [])
+                        if isinstance(pr, dict) and pr.get("provider")
+                    }
+                    merged_pr = []
+                    for pr in provider_results:
+                        prov_name = pr.get("provider")
+                        if prov_name in fb_by_prov:
+                            merged_pr.append(fb_by_prov[prov_name])
+                        else:
+                            merged_pr.append(pr)
+                    provider_results = merged_pr
+                    fb_warn_provs = {
+                        w.get("provider")
+                        for w in (fb_res.get("warnings") or [])
+                        if isinstance(w, dict)
+                    }
+                    warnings = [
+                        w for w in warnings if w.get("provider") not in fb_warn_provs
+                    ] + list(fb_res.get("warnings") or [])
+
             provider_results = _attach_retry_tokens(
                 provider_results,
                 record=record,
                 next_attempt=1,
             )
 
-            matching_start = time.monotonic()
-            suggestions = _build_suggestions_for_record(
-                record, missing_fields, raw_candidates
-            )
+            for d in diagnostics:
+                logger.info(
+                    "enrichment_diagnostics index=%s provider=%s search_mode=%s "
+                    "returned=%d evaluated=%d accepted=%d rejected=%d with_fillable=%d",
+                    idx,
+                    d["provider"],
+                    d["search_mode"],
+                    d["returned"],
+                    d["evaluated"],
+                    d["accepted"],
+                    d["rejected"],
+                    d["with_fillable_fields"],
+                )
 
             failed_providers = {w.get("provider") for w in warnings if isinstance(w, dict)}
             both_failed = (
@@ -2940,6 +3145,9 @@ def enrich_scholar_records(
                 elif partial_failed:
                     item_status = "PARTIAL_ERROR"
                     summary["partial_error"] += 1
+                elif matched_no_fillable > 0:
+                    item_status = "MATCH_NO_FILLABLE_FIELDS"
+                    summary["match_no_fillable_fields"] += 1
                 else:
                     item_status = "NO_MATCH"
                     summary["no_match"] += 1
@@ -2993,6 +3201,8 @@ def enrich_scholar_records(
                     "suggestions": suggestions,
                     "warnings": warnings,
                     "provider_results": provider_results,
+                    "fallback_used": fallback_used,
+                    "diagnostics": diagnostics,
                 }
             )
 

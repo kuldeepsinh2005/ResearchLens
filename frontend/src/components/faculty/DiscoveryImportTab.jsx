@@ -481,6 +481,7 @@ export default function DiscoveryImportTab({ onImported }) {
       setEnrichStatusMsg(
         `Enrichment checked ${s.total_requested ?? missingIndices.length} record(s): ` +
           `${s.suggestions_found ?? 0} with suggestions, ${s.ambiguous ?? 0} ambiguous, ` +
+          `${s.match_no_fillable_fields ?? 0} matched with no new fields, ` +
           `${s.no_match ?? 0} no match, ${s.partial_error ?? 0} partial error(s), ` +
           `${s.provider_error ?? 0} provider error(s).`
       );
@@ -1595,6 +1596,8 @@ export default function DiscoveryImportTab({ onImported }) {
                               ? "text-rose-800 font-medium"
                               : enrichInfo.status === "PARTIAL_ERROR"
                               ? "text-amber-900 font-medium"
+                              : enrichInfo.status === "MATCH_NO_FILLABLE_FIELDS"
+                              ? "text-indigo-900 font-medium"
                               : "text-slate-600"
                           }
                         >
@@ -1602,6 +1605,8 @@ export default function DiscoveryImportTab({ onImported }) {
                             ? "Both Crossref and OpenAlex failed for this record. Original metadata is unchanged."
                             : enrichInfo.status === "PARTIAL_ERROR"
                             ? "Incomplete check: one provider failed while the other returned no matching metadata. Original metadata is unchanged."
+                            : enrichInfo.status === "MATCH_NO_FILLABLE_FIELDS"
+                            ? "A matching publication was found, but it did not contain any additional missing metadata to fill."
                             : "No matching provider metadata found to fill missing fields."}
                         </div>
                       )}
@@ -1638,6 +1643,21 @@ export default function DiscoveryImportTab({ onImported }) {
                                     {sug.provider}
                                   </span>
                                   <span className="text-slate-500">{sug.match_tier}</span>
+                                  {sug.search_stage === "fallback" && (
+                                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">
+                                      Title fallback
+                                    </span>
+                                  )}
+                                  {sug.has_year_discrepancy && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-medium text-[10px]">
+                                      Year differs: Scholar {sug.scholar_year} vs Provider {sug.candidate_year}
+                                    </span>
+                                  )}
+                                  {sug.has_venue_conflict && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-medium text-[10px]">
+                                      Venue differs — verify version
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="text-slate-900 font-medium">
                                   {sug.candidate?.title}
