@@ -3037,79 +3037,119 @@ def enrich_scholar_records(
             warnings = list(provider_res.get("warnings") or [])
             raw_candidates = list(provider_res.get("candidates") or [])
             provider_results = provider_res.get("provider_results")
-            if not isinstance(provider_results, list):
+            if not isinstance(provider_results, list) or not provider_results:
                 provider_results = _derive_provider_results_fallback(
                     providers=SUPPORTED_ENRICHMENT_PROVIDERS,
                     warnings=warnings,
                     raw_candidates=raw_candidates,
                 )
 
-            matching_start = time.monotonic()
+            matching_ms = 0.0
             primary_stage = "doi" if lookup_doi else "primary"
+            eval_start = time.monotonic()
             suggestions, matched_no_fillable, diagnostics = (
                 _evaluate_candidates_with_diagnostics(
                     record, missing_fields, raw_candidates, search_stage=primary_stage
                 )
             )
+            matching_ms += (time.monotonic() - eval_start) * 1000
             fallback_used = False
 
-            # Bounded title-only fallback: only when primary had no usable suggestion
-            # and at least one provider succeeded/returned empty (never on failed/rate-limited providers).
-            if not lookup_doi and not suggestions and matched_no_fillable == 0:
+            # Per-provider bounded title-only fallback:
+            # Evaluate eligibility independently for Crossref and OpenAlex so a match
+            # (or no-fillable match) from one provider never blocks the other's fallback.
+            if not lookup_doi:
                 fallback_query = _build_fallback_title_query(record)
                 primary_queries = _build_provider_queries(record)
+                providers_with_suggestion = {s.get("provider") for s in suggestions}
+                providers_with_no_fillable = {
+                    d.get("provider")
+                    for d in diagnostics
+                    if (d.get("rejection_reasons") or {}).get("NO_FILLABLE_FIELDS", 0) > 0
+                }
                 eligible_fallback_providers = [
                     pr["provider"]
                     for pr in provider_results
                     if pr.get("outcome") in {"SUCCESS", "EMPTY"}
+                    and pr.get("provider") not in providers_with_suggestion
+                    and pr.get("provider") not in providers_with_no_fillable
                     and fallback_query
                     and fallback_query.lower()
                     != (primary_queries.get(pr.get("provider")) or "").lower()
                 ]
                 if fallback_query and eligible_fallback_providers:
                     fallback_used = True
-                    fb_start = time.monotonic()
-                    fb_res = search_enrichment_candidates(
-                        doi=None,
-                        query=fallback_query,
-                        providers=eligible_fallback_providers,
-                    )
-                    provider_search_ms += (time.monotonic() - fb_start) * 1000
-                    fb_candidates = list(fb_res.get("candidates") or [])
-                    fb_suggestions, fb_no_fillable, fb_diagnostics = (
-                        _evaluate_candidates_with_diagnostics(
-                            record,
-                            missing_fields,
-                            fb_candidates,
-                            search_stage="fallback",
-                        )
-                    )
-                    if fb_suggestions:
-                        suggestions = fb_suggestions
-                    matched_no_fillable += fb_no_fillable
-                    diagnostics.extend(fb_diagnostics)
-                    # Merge fallback warnings/provider_results without overwriting non-fallback providers
-                    fb_by_prov = {
-                        pr["provider"]: pr
-                        for pr in (fb_res.get("provider_results") or [])
-                        if isinstance(pr, dict) and pr.get("provider")
-                    }
-                    merged_pr = []
-                    for pr in provider_results:
-                        prov_name = pr.get("provider")
-                        if prov_name in fb_by_prov:
-                            merged_pr.append(fb_by_prov[prov_name])
+                    for fb_prov in eligible_fallback_providers:
+                        fb_cache_key = ("fallback", fb_prov, fallback_query)
+                        if fb_cache_key in provider_cache:
+                            cache_hits += 1
+                            fb_res = provider_cache[fb_cache_key]
                         else:
-                            merged_pr.append(pr)
-                    provider_results = merged_pr
-                    fb_warn_provs = {
-                        w.get("provider")
-                        for w in (fb_res.get("warnings") or [])
-                        if isinstance(w, dict)
-                    }
-                    warnings = [
-                        w for w in warnings if w.get("provider") not in fb_warn_provs
-                    ] + list(fb_res.get("warnings") or [])
+                            cache_misses += 1
+                            fb_start = time.monotonic()
+                            fb_res = search_enrichment_candidates(
+                                doi=None,
+                                query=fallback_query,
+                                providers=[fb_prov],
+                            )
+                            provider_search_ms += (time.monotonic() - fb_start) * 1000
+                            fb_outcomes = [
+                                r.get("outcome")
+                                for r in (fb_res.get("provider_results") or [])
+                                if isinstance(r, dict)
+                            ]
+                            # Cache only healthy SUCCESS/EMPTY fallback responses; never cache failures/429s
+                            if fb_outcomes and all(
+                                out in {"SUCCESS", "EMPTY"} for out in fb_outcomes
+                            ):
+                                provider_cache[fb_cache_key] = fb_res
+
+                        fb_candidates = list(fb_res.get("candidates") or [])
+                        fb_eval_start = time.monotonic()
+                        fb_suggestions, fb_no_fillable, fb_diagnostics = (
+                            _evaluate_candidates_with_diagnostics(
+                                record,
+                                missing_fields,
+                                fb_candidates,
+                                search_stage="fallback",
+                            )
+                        )
+                        matching_ms += (time.monotonic() - fb_eval_start) * 1000
+
+                        if fb_suggestions:
+                            suggestions.extend(fb_suggestions)
+                        matched_no_fillable += fb_no_fillable
+                        diagnostics.extend(fb_diagnostics)
+
+                        # Preserve healthy primary outcomes: never overwrite primary SUCCESS/EMPTY
+                        # with a fallback failure (RATE_LIMITED, TIMEOUT, TRANSIENT_ERROR, PERMANENT_ERROR).
+                        fb_pr_list = [
+                            pr
+                            for pr in (fb_res.get("provider_results") or [])
+                            if isinstance(pr, dict) and pr.get("provider") == fb_prov
+                        ]
+                        if fb_pr_list:
+                            fb_pr = fb_pr_list[0]
+                            if fb_pr.get("outcome") in {"SUCCESS", "EMPTY"}:
+                                provider_results = [
+                                    fb_pr if pr.get("provider") == fb_prov else pr
+                                    for pr in provider_results
+                                ]
+                            else:
+                                # Keep primary result intact; record fallback failure in warnings only
+                                warnings.append(
+                                    {
+                                        "provider": fb_prov,
+                                        "message": fb_pr.get("message")
+                                        or f"{fb_prov} fallback failed ({fb_pr.get('outcome')}).",
+                                    }
+                                )
+                        for fb_w in (fb_res.get("warnings") or []):
+                            if isinstance(fb_w, dict) and fb_w not in warnings:
+                                warnings.append(fb_w)
+
+                    if suggestions:
+                        suggestions.sort(key=_candidate_sort_key)
 
             provider_results = _attach_retry_tokens(
                 provider_results,
@@ -3131,7 +3171,14 @@ def enrich_scholar_records(
                     d["with_fillable_fields"],
                 )
 
-            failed_providers = {w.get("provider") for w in warnings if isinstance(w, dict)}
+            # Determine item-level provider failure status from authoritative provider_results
+            # so an optional fallback failure does not turn a healthy primary into PARTIAL_ERROR.
+            failed_providers = {
+                pr.get("provider")
+                for pr in provider_results
+                if isinstance(pr, dict)
+                and pr.get("outcome") not in {"SUCCESS", "EMPTY", None}
+            }
             both_failed = (
                 MetadataSource.CROSSREF in failed_providers
                 and MetadataSource.OPENALEX in failed_providers
@@ -3177,7 +3224,6 @@ def enrich_scholar_records(
                     summary["suggestions_found"] += 1
                     requires_manual = bool(suggestions[0]["requires_review"])
 
-            matching_ms = (time.monotonic() - matching_start) * 1000
             total_ms = (time.monotonic() - item_start) * 1000
             logger.info(
                 "enrichment_item index=%s status=%s total_ms=%.1f provider_search_ms=%.1f matching_ms=%.1f cache_hit=%s",

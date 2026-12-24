@@ -103,6 +103,9 @@ class ScholarMetadataEnrichmentTests(TestCase):
                 }
             ],
             "warnings": [],
+            "provider_results": [
+                {"provider": MetadataSource.OPENALEX, "outcome": "SUCCESS", "retryable": False}
+            ],
         }
 
         record = {
@@ -300,7 +303,8 @@ class ScholarMetadataEnrichmentTests(TestCase):
         mock_client.__exit__.return_value = False
         mock_client_cls.return_value = mock_client
 
-        # 1. Success (Crossref) + Empty (OpenAlex)
+        # 1. Success (Crossref) + Empty (OpenAlex); allow OpenAlex per-provider fallback
+        oa_empty = _make_response(200, {"results": []})
         mock_client.get.side_effect = [
             _make_response(
                 200,
@@ -318,7 +322,8 @@ class ScholarMetadataEnrichmentTests(TestCase):
                     }
                 },
             ),
-            _make_response(200, {"results": []}),
+            oa_empty,
+            oa_empty,
         ]
         with self.assertLogs("publications.providers", level="INFO") as prov_logs, self.assertLogs(
             "publications.discovery", level="INFO"
@@ -341,7 +346,7 @@ class ScholarMetadataEnrichmentTests(TestCase):
         self.assertNotIn("Alice Patel", disc_joined)
         self.assertIn("enrichment_item index=0 status=SUGGESTIONS_FOUND total_ms=", disc_joined)
         self.assertIn("enrichment_batch duration_ms=", disc_joined)
-        self.assertIn("provider_requests=2 provider_success=1 provider_empty=1 provider_failures=0 http_429=0 timeouts=0", disc_joined)
+        self.assertIn("provider_requests=3 provider_success=1 provider_empty=2 provider_failures=0 http_429=0 timeouts=0", disc_joined)
 
         # 2. Timeout (Crossref) + HTTP 429 with Retry-After (OpenAlex)
         mock_client.get.side_effect = [
@@ -975,7 +980,7 @@ class ScholarMetadataEnrichmentTests(TestCase):
         cr_empty.json.return_value = {"message": {"items": []}}
         oa_resp = MagicMock(status_code=200, headers={})
         oa_resp.json.return_value = {"results": oa_results}
-        mock_client.get.side_effect = [cr_empty, oa_resp]
+        mock_client.get.side_effect = [cr_empty, oa_resp, cr_empty]
 
         res = self.client.post(
             "/api/v1/discovery/enrich/",
@@ -1076,7 +1081,7 @@ class ScholarMetadataEnrichmentTests(TestCase):
         }
         oa_empty = MagicMock(status_code=200, headers={})
         oa_empty.json.return_value = {"results": []}
-        mock_client.get.side_effect = [cr_resp, oa_empty]
+        mock_client.get.side_effect = [cr_resp, oa_empty, oa_empty]
 
         res = self.client.post(
             "/api/v1/discovery/enrich/",
@@ -1097,7 +1102,359 @@ class ScholarMetadataEnrichmentTests(TestCase):
         self.assertEqual(item["status"], "MATCH_NO_FILLABLE_FIELDS")
         self.assertEqual(res.data["summary"]["match_no_fillable_fields"], 1)
         self.assertEqual(res.data["summary"]["no_match"], 0)
-        self.assertFalse(item["fallback_used"])
+        # OpenAlex primary was EMPTY, so OpenAlex fallback independently ran
+        self.assertTrue(item["fallback_used"])
         self.assertTrue(len(item["diagnostics"]) >= 1)
         cr_diag = next(d for d in item["diagnostics"] if d["provider"] == "CROSSREF")
         self.assertEqual(cr_diag["rejection_reasons"].get("NO_FILLABLE_FIELDS"), 1)
+
+    @patch("publications.discovery.search_enrichment_candidates")
+    def test_matching_ms_excludes_primary_and_fallback_search_time(self, mock_search):
+        """Mocked monotonic clock proves matching_ms measures ONLY candidate evaluation."""
+        clock_state = {"t": 0.0}
+
+        def fake_monotonic():
+            return clock_state["t"]
+
+        def fake_search(*, doi=None, query=None, provider_queries=None, providers=None, retry_attempt=0):
+            # Simulate slow network I/O (5.0s primary, 3.0s fallback)
+            clock_state["t"] += 5.0 if providers is None else 3.0
+            if providers is None:
+                return {
+                    "search_mode": "query",
+                    "candidates": [],
+                    "warnings": [],
+                    "provider_results": [
+                        {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False},
+                        {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+                    ],
+                }
+            return {
+                "search_mode": "query",
+                "candidates": [],
+                "warnings": [],
+                "provider_results": [
+                    {"provider": providers[0], "outcome": "EMPTY", "retryable": False}
+                ],
+            }
+
+        def fake_eval(record, missing_fields, raw_candidates, *, search_stage="primary"):
+            # Simulate 0.025s (25ms) CPU evaluation per call
+            clock_state["t"] += 0.025
+            return [], 0, []
+
+        mock_search.side_effect = fake_search
+        with patch("publications.discovery.time.monotonic", side_effect=fake_monotonic), patch(
+            "publications.discovery._evaluate_candidates_with_diagnostics", side_effect=fake_eval
+        ), self.assertLogs("publications.discovery", level="INFO") as logs:
+            res = self.client.post(
+                "/api/v1/discovery/enrich/",
+                {
+                    "records": [
+                        {
+                            "title": "Clock Separation Test Paper",
+                            "authors": ["Alice Patel"],
+                            "publication_year": 2024,
+                        }
+                    ]
+                },
+                format="json",
+            )
+        self.assertEqual(res.status_code, 200)
+        item_log = next(line for line in logs.output if "enrichment_item" in line)
+        # Primary (5s) + Crossref fb (3s) + OpenAlex fb (3s) = 11000.0ms
+        self.assertIn("provider_search_ms=11000.0", item_log)
+        # 3 eval calls * 25ms = 75.0ms (NO network time leaked into matching_ms!)
+        self.assertIn("matching_ms=75.0", item_log)
+        self.assertIn("total_ms=11075.0", item_log)
+
+    @patch("publications.discovery.search_enrichment_candidates")
+    def test_per_provider_fallback_eligibility_cases_a_through_e(self, mock_search):
+        # Case A: Crossref matches with NO_FILLABLE_FIELDS; OpenAlex returns EMPTY -> OpenAlex fallback runs
+        no_fill_cr = {
+            "title": "Case A Paper",
+            "publication_year": 2024,
+            "venue_name": "Same Venue",
+            "metadata_source": MetadataSource.CROSSREF,
+            "authors": [{"author_name": "Alice Patel"}],
+        }
+        oa_fb_hit = {
+            "title": "Case A Paper",
+            "doi": "10.1000/case-a-oa",
+            "publication_year": 2024,
+            "metadata_source": MetadataSource.OPENALEX,
+            "authors": [{"author_name": "Alice Patel"}],
+        }
+        mock_search.side_effect = [
+            {
+                "search_mode": "query",
+                "candidates": [no_fill_cr],
+                "warnings": [],
+                "provider_results": [
+                    {"provider": "CROSSREF", "outcome": "SUCCESS", "retryable": False},
+                    {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+                ],
+            },
+            {
+                "search_mode": "query",
+                "candidates": [oa_fb_hit],
+                "warnings": [],
+                "provider_results": [
+                    {"provider": "OPENALEX", "outcome": "SUCCESS", "retryable": False}
+                ],
+            },
+        ]
+        res_a = self.client.post(
+            "/api/v1/discovery/enrich/",
+            {
+                "records": [
+                    {
+                        "title": "Case A Paper",
+                        "authors": ["Alice Patel"],
+                        "venue_name": "Same Venue",
+                        "publication_year": 2024,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res_a.status_code, 200)
+        self.assertEqual(mock_search.call_count, 2)
+        self.assertEqual(mock_search.call_args_list[1].kwargs["providers"], ["OPENALEX"])
+        self.assertEqual(res_a.data["items"][0]["status"], "SUGGESTIONS_FOUND")
+        self.assertEqual(
+            res_a.data["items"][0]["suggestions"][0]["fillable_fields"]["doi"],
+            "10.1000/case-a-oa",
+        )
+
+        # Case B: OpenAlex matches with NO_FILLABLE_FIELDS; Crossref returns EMPTY -> Crossref fallback runs
+        mock_search.reset_mock()
+        no_fill_oa = {**no_fill_cr, "title": "Case B Paper", "metadata_source": MetadataSource.OPENALEX}
+        cr_fb_hit = {
+            "title": "Case B Paper",
+            "doi": "10.1000/case-b-cr",
+            "publication_year": 2024,
+            "metadata_source": MetadataSource.CROSSREF,
+            "authors": [{"author_name": "Alice Patel"}],
+        }
+        mock_search.side_effect = [
+            {
+                "search_mode": "query",
+                "candidates": [no_fill_oa],
+                "warnings": [],
+                "provider_results": [
+                    {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False},
+                    {"provider": "OPENALEX", "outcome": "SUCCESS", "retryable": False},
+                ],
+            },
+            {
+                "search_mode": "query",
+                "candidates": [cr_fb_hit],
+                "warnings": [],
+                "provider_results": [
+                    {"provider": "CROSSREF", "outcome": "SUCCESS", "retryable": False}
+                ],
+            },
+        ]
+        res_b = self.client.post(
+            "/api/v1/discovery/enrich/",
+            {
+                "records": [
+                    {
+                        "title": "Case B Paper",
+                        "authors": ["Alice Patel"],
+                        "venue_name": "Same Venue",
+                        "publication_year": 2024,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res_b.status_code, 200)
+        self.assertEqual(mock_search.call_count, 2)
+        self.assertEqual(mock_search.call_args_list[1].kwargs["providers"], ["CROSSREF"])
+        self.assertEqual(
+            res_b.data["items"][0]["suggestions"][0]["fillable_fields"]["doi"],
+            "10.1000/case-b-cr",
+        )
+
+        # Case C: Both providers produce suggestions on primary -> NO fallback
+        mock_search.reset_mock()
+        mock_search.side_effect = [
+            {
+                "search_mode": "query",
+                "candidates": [
+                    {**cr_fb_hit, "title": "Case C Paper", "doi": "10.1000/case-c"},
+                    {**oa_fb_hit, "title": "Case C Paper", "doi": "10.1000/case-c"},
+                ],
+                "warnings": [],
+                "provider_results": [
+                    {"provider": "CROSSREF", "outcome": "SUCCESS", "retryable": False},
+                    {"provider": "OPENALEX", "outcome": "SUCCESS", "retryable": False},
+                ],
+            }
+        ]
+        res_c = self.client.post(
+            "/api/v1/discovery/enrich/",
+            {
+                "records": [
+                    {"title": "Case C Paper", "authors": ["Alice Patel"], "publication_year": 2024}
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res_c.status_code, 200)
+        self.assertEqual(mock_search.call_count, 1)
+        self.assertFalse(res_c.data["items"][0]["fallback_used"])
+
+        # Case D: Crossref RATE_LIMITED, OpenAlex EMPTY -> ONLY OpenAlex gets fallback
+        mock_search.reset_mock()
+        mock_search.side_effect = [
+            {
+                "search_mode": "query",
+                "candidates": [],
+                "warnings": [{"provider": "CROSSREF", "message": "429"}],
+                "provider_results": [
+                    {"provider": "CROSSREF", "outcome": "RATE_LIMITED", "retryable": True},
+                    {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+                ],
+            },
+            {
+                "search_mode": "query",
+                "candidates": [],
+                "warnings": [],
+                "provider_results": [
+                    {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False}
+                ],
+            },
+        ]
+        res_d = self.client.post(
+            "/api/v1/discovery/enrich/",
+            {
+                "records": [
+                    {"title": "Case D Paper", "authors": ["Alice Patel"], "publication_year": 2024}
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res_d.status_code, 200)
+        self.assertEqual(mock_search.call_count, 2)
+        self.assertEqual(mock_search.call_args_list[1].kwargs["providers"], ["OPENALEX"])
+
+    @patch("publications.discovery.search_enrichment_candidates")
+    def test_fallback_failure_preserves_healthy_primary_and_no_invalid_retry_token(self, mock_search):
+        # Crossref primary EMPTY + fallback TIMEOUT; OpenAlex primary SUCCESS with suggestion
+        oa_sug = {
+            "title": "Preserve Primary Paper",
+            "doi": "10.1000/preserve-1",
+            "publication_year": 2024,
+            "metadata_source": MetadataSource.OPENALEX,
+            "authors": [{"author_name": "Alice Patel"}],
+        }
+        mock_search.side_effect = [
+            {
+                "search_mode": "query",
+                "candidates": [oa_sug],
+                "warnings": [],
+                "provider_results": [
+                    {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False},
+                    {"provider": "OPENALEX", "outcome": "SUCCESS", "retryable": False},
+                ],
+            },
+            {
+                "search_mode": "query",
+                "candidates": [],
+                "warnings": [{"provider": "CROSSREF", "message": "Crossref request timed out."}],
+                "provider_results": [
+                    {
+                        "provider": "CROSSREF",
+                        "outcome": "TIMEOUT",
+                        "retryable": True,
+                        "message": "Crossref request timed out.",
+                    }
+                ],
+            },
+        ]
+        res = self.client.post(
+            "/api/v1/discovery/enrich/",
+            {
+                "records": [
+                    {
+                        "title": "Preserve Primary Paper",
+                        "authors": ["Alice Patel"],
+                        "publication_year": 2024,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        item = res.data["items"][0]
+        self.assertEqual(item["status"], "SUGGESTIONS_FOUND")
+        self.assertEqual(len(item["suggestions"]), 1)
+        by_prov = {pr["provider"]: pr for pr in item["provider_results"]}
+        # Primary EMPTY preserved; no retry token issued for healthy primary
+        self.assertEqual(by_prov["CROSSREF"]["outcome"], "EMPTY")
+        self.assertFalse(by_prov["CROSSREF"]["retryable"])
+        self.assertIsNone(by_prov["CROSSREF"]["retry_token"])
+        # Fallback warning is still visible
+        self.assertTrue(any(w["provider"] == "CROSSREF" for w in item["warnings"]))
+
+    @patch("publications.discovery.search_enrichment_candidates")
+    def test_fallback_cache_reuses_empty_success_and_does_not_cache_failures(self, mock_search):
+        # Two different authors -> different primary keys, SAME fallback title-only query
+        fb_calls = []
+
+        def fake_search(*, doi=None, query=None, provider_queries=None, providers=None, retry_attempt=0):
+            if providers is None:
+                return {
+                    "search_mode": "query",
+                    "candidates": [],
+                    "warnings": [],
+                    "provider_results": [
+                        {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False},
+                        {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+                    ],
+                }
+            prov = providers[0]
+            fb_calls.append((prov, query))
+            if prov == "CROSSREF":
+                return {
+                    "search_mode": "query",
+                    "candidates": [],
+                    "warnings": [],
+                    "provider_results": [
+                        {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False}
+                    ],
+                }
+            # OpenAlex fallback returns RATE_LIMITED -> must NOT be cached
+            return {
+                "search_mode": "query",
+                "candidates": [],
+                "warnings": [{"provider": "OPENALEX", "message": "429"}],
+                "provider_results": [
+                    {"provider": "OPENALEX", "outcome": "RATE_LIMITED", "retryable": True}
+                ],
+            }
+
+        mock_search.side_effect = fake_search
+        res = self.client.post(
+            "/api/v1/discovery/enrich/",
+            {
+                "records": [
+                    {"title": "Shared Fallback Title", "authors": ["Alice Patel"], "publication_year": 2024},
+                    {"title": "Shared Fallback Title", "authors": ["Bob Mehta"], "publication_year": 2024},
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        # Crossref EMPTY fallback executed ONCE (2nd item hit cache)
+        cr_fb_calls = [c for c in fb_calls if c[0] == "CROSSREF"]
+        self.assertEqual(len(cr_fb_calls), 1)
+        # OpenAlex RATE_LIMITED fallback was NOT cached (executed twice)
+        oa_fb_calls = [c for c in fb_calls if c[0] == "OPENALEX"]
+        self.assertEqual(len(oa_fb_calls), 2)
+        # Both items remain NO_MATCH (healthy primary EMPTY not overwritten by fallback 429)
+        self.assertEqual(res.data["items"][0]["status"], "NO_MATCH")
+        self.assertEqual(res.data["items"][1]["status"], "NO_MATCH")
