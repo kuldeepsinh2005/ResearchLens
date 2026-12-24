@@ -1221,6 +1221,7 @@ class ScholarMetadataEnrichmentTests(TestCase):
         self.assertEqual(res_a.status_code, 200)
         self.assertEqual(mock_search.call_count, 2)
         self.assertEqual(mock_search.call_args_list[1].kwargs["providers"], ["OPENALEX"])
+
         self.assertEqual(res_a.data["items"][0]["status"], "SUGGESTIONS_FOUND")
         self.assertEqual(
             res_a.data["items"][0]["suggestions"][0]["fillable_fields"]["doi"],
@@ -1340,6 +1341,69 @@ class ScholarMetadataEnrichmentTests(TestCase):
         self.assertEqual(res_d.status_code, 200)
         self.assertEqual(mock_search.call_count, 2)
         self.assertEqual(mock_search.call_args_list[1].kwargs["providers"], ["OPENALEX"])
+
+        # Case E: Crossref primary has a usable suggestion, OpenAlex primary returns EMPTY
+        # -> Crossref must NOT run fallback; OpenAlex MUST run fallback; both suggestions retained.
+        mock_search.reset_mock()
+        cr_e_hit = {
+            "title": "Case E Paper",
+            "doi": "10.1000/case-e-shared",
+            "publication_year": 2024,
+            "publisher": "IEEE",
+            "metadata_source": MetadataSource.CROSSREF,
+            "authors": [{"author_name": "Alice Patel"}],
+        }
+        oa_e_fb_hit = {
+            "title": "Case E Paper",
+            "doi": "10.1000/case-e-shared",
+            "publication_year": 2024,
+            "source_url": "https://openalex.org/Wcase-e",
+            "metadata_source": MetadataSource.OPENALEX,
+            "authors": [{"author_name": "Alice Patel"}],
+        }
+        mock_search.side_effect = [
+            {
+                "search_mode": "query",
+                "candidates": [cr_e_hit],
+                "warnings": [],
+                "provider_results": [
+                    {"provider": "CROSSREF", "outcome": "SUCCESS", "retryable": False},
+                    {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+                ],
+            },
+            {
+                "search_mode": "query",
+                "candidates": [oa_e_fb_hit],
+                "warnings": [],
+                "provider_results": [
+                    {"provider": "OPENALEX", "outcome": "SUCCESS", "retryable": False}
+                ],
+            },
+        ]
+        res_e = self.client.post(
+            "/api/v1/discovery/enrich/",
+            {
+                "records": [
+                    {"title": "Case E Paper", "authors": ["Alice Patel"], "publication_year": 2024}
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res_e.status_code, 200)
+        self.assertEqual(mock_search.call_count, 2)
+        self.assertEqual(mock_search.call_args_list[1].kwargs["providers"], ["OPENALEX"])
+        item_e = res_e.data["items"][0]
+        self.assertTrue(item_e["fallback_used"])
+        self.assertEqual(item_e["status"], "SUGGESTIONS_FOUND")
+        sugs_by_prov = {s["provider"]: s for s in item_e["suggestions"]}
+        self.assertEqual(set(sugs_by_prov.keys()), {"CROSSREF", "OPENALEX"})
+        self.assertEqual(sugs_by_prov["CROSSREF"]["fillable_fields"]["publisher"], "IEEE")
+        self.assertEqual(sugs_by_prov["CROSSREF"]["search_stage"], "primary")
+        self.assertEqual(
+            sugs_by_prov["OPENALEX"]["fillable_fields"]["source_url"],
+            "https://openalex.org/Wcase-e",
+        )
+        self.assertEqual(sugs_by_prov["OPENALEX"]["search_stage"], "fallback")
 
     @patch("publications.discovery.search_enrichment_candidates")
     def test_fallback_failure_preserves_healthy_primary_and_no_invalid_retry_token(self, mock_search):

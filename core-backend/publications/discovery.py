@@ -2909,7 +2909,10 @@ def enrich_scholar_records(
     and flags multiple plausible candidates as AMBIGUOUS without auto-selecting.
     """
     target_set = set(indices) if indices is not None else None
-    provider_cache: dict[tuple[str | None, str | None], dict[str, Any]] = {}
+    provider_cache: dict[
+        tuple[str | None, str | None] | tuple[str, str, str],
+        dict[str, Any],
+    ] = {}
 
     results: list[dict[str, Any]] = []
     summary = {
