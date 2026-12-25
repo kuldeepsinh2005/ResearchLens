@@ -1,9 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { discoveryApi } from "../../api/client.js";
 import AlertBanner from "../AlertBanner.jsx";
 
 const DISCOVERY_PAGE_SIZE = 10;
-const MAX_PROVIDER_RETRY_ATTEMPTS = 2;
+const MAX_PROVIDER_RETRY_ATTEMPTS = 5;
 
 function getSuggestionKey(itemIndex, sug) {
   const prov = sug?.provider || "";
@@ -222,6 +222,25 @@ export default function DiscoveryImportTab({ onImported }) {
   const [enrichRetryErrors, setEnrichRetryErrors] = useState({});
   const [enrichRejectedKeys, setEnrichRejectedKeys] = useState({});
   const [enrichAcceptedIndices, setEnrichAcceptedIndices] = useState({});
+  const [cooldownNowMs, setCooldownNowMs] = useState(() => Date.now());
+
+  // Tick every second only while at least one provider has an active future cooldown.
+  const hasActiveCooldown = useMemo(() => {
+    const now = cooldownNowMs;
+    return Object.values(enrichByIdx).some((info) =>
+      (info?.provider_results || []).some((pr) => {
+        if (!pr?.next_retry_at) return false;
+        const targetMs = Date.parse(pr.next_retry_at);
+        return Number.isFinite(targetMs) && targetMs > now;
+      })
+    );
+  }, [enrichByIdx, cooldownNowMs]);
+
+  useEffect(() => {
+    if (!hasActiveCooldown) return undefined;
+    const id = setInterval(() => setCooldownNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [hasActiveCooldown]);
 
   // Phase 2B unified coverage comparison (Scholar export vs OpenAlex vs ResearchLens)
   const [coverageData, setCoverageData] = useState(null);
@@ -574,19 +593,26 @@ export default function DiscoveryImportTab({ onImported }) {
   const handleRetryProvider = async (itemIndex, provider) => {
     const retryKey = `${itemIndex}:${provider}`;
     if (enrichRetryLoading[retryKey]) return;
-    const prevAttempts = enrichRetryAttempts[retryKey] || 0;
-    if (prevAttempts >= MAX_PROVIDER_RETRY_ATTEMPTS) return;
 
     const currentInfo = enrichByIdx[itemIndex];
+    const targetPr = currentInfo?.provider_results?.find(
+      (pr) => pr?.provider === provider
+    );
+    const serverAttempts = targetPr?.retry_count ?? 0;
+    const prevAttempts = Math.max(serverAttempts, enrichRetryAttempts[retryKey] || 0);
+    if (prevAttempts >= MAX_PROVIDER_RETRY_ATTEMPTS) return;
+    if (targetPr?.in_progress) return;
+    if (targetPr?.next_retry_at && Date.parse(targetPr.next_retry_at) > Date.now()) {
+      return;
+    }
+
     const baseRecord =
       (enrichedRecords && enrichedRecords[itemIndex]) ||
       currentInfo?.original ||
       previewData?.items?.find((it) => it.index === itemIndex)?.record;
     if (!baseRecord) return;
 
-    const retryToken = currentInfo?.provider_results?.find(
-      (pr) => pr?.provider === provider
-    )?.retry_token;
+    const retryToken = targetPr?.retry_token;
     if (!retryToken) return;
 
     const nextAttempt = prevAttempts + 1;
@@ -605,7 +631,14 @@ export default function DiscoveryImportTab({ onImported }) {
         attempt: nextAttempt,
         retry_token: retryToken,
       });
-      setEnrichRetryAttempts((prev) => ({ ...prev, [retryKey]: nextAttempt }));
+      setCooldownNowMs(Date.now());
+      const updatedPr = (res?.provider_results || []).find(
+        (pr) => pr?.provider === provider
+      );
+      setEnrichRetryAttempts((prev) => ({
+        ...prev,
+        [retryKey]: updatedPr?.retry_count ?? nextAttempt,
+      }));
 
       // Do not overwrite already-accepted faculty choices for this item
       if (enrichAcceptedIndices[itemIndex]) return;
@@ -646,7 +679,40 @@ export default function DiscoveryImportTab({ onImported }) {
         };
       });
     } catch (err) {
-      setEnrichRetryAttempts((prev) => ({ ...prev, [retryKey]: nextAttempt }));
+      setCooldownNowMs(Date.now());
+      const errData = err?.data;
+      if (errData && typeof errData === "object" && (errData.next_retry_at || errData.retry_count !== undefined)) {
+        if (typeof errData.retry_count === "number") {
+          setEnrichRetryAttempts((prev) => ({
+            ...prev,
+            [retryKey]: errData.retry_count,
+          }));
+        }
+        setEnrichByIdx((prev) => {
+          const existing = prev[itemIndex];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [itemIndex]: {
+              ...existing,
+              provider_results: (existing.provider_results || []).map((pr) =>
+                pr?.provider === provider
+                  ? {
+                      ...pr,
+                      retry_count:
+                        typeof errData.retry_count === "number"
+                          ? errData.retry_count
+                          : pr.retry_count,
+                      next_retry_at: errData.next_retry_at ?? pr.next_retry_at,
+                      cooldown_reason: errData.cooldown_reason ?? pr.cooldown_reason,
+                      in_progress: Boolean(errData.in_progress),
+                    }
+                  : pr
+              ),
+            },
+          };
+        });
+      }
       setEnrichRetryErrors((prev) => ({
         ...prev,
         [retryKey]: err.message || `Retry failed for ${provider}.`,
@@ -1512,9 +1578,20 @@ export default function DiscoveryImportTab({ onImported }) {
                         <div className="space-y-1.5">
                           {(enrichInfo.provider_results || []).map((pr) => {
                             const retryKey = `${item.index}:${pr.provider}`;
-                            const isRetrying = Boolean(enrichRetryLoading[retryKey]);
-                            const attemptsUsed = enrichRetryAttempts[retryKey] || 0;
-                            const limitReached = attemptsUsed >= MAX_PROVIDER_RETRY_ATTEMPTS;
+                            const isRetrying = Boolean(enrichRetryLoading[retryKey]) || Boolean(pr.in_progress);
+                            const maxRetries = pr.max_retries || MAX_PROVIDER_RETRY_ATTEMPTS;
+                            const attemptsUsed = Math.max(
+                              pr.retry_count ?? 0,
+                              enrichRetryAttempts[retryKey] || 0
+                            );
+                            const limitReached = attemptsUsed >= maxRetries;
+                            const cooldownTargetMs = pr.next_retry_at
+                              ? Date.parse(pr.next_retry_at)
+                              : NaN;
+                            const cooldownRemainingSec = Number.isFinite(cooldownTargetMs)
+                              ? Math.max(0, Math.ceil((cooldownTargetMs - cooldownNowMs) / 1000))
+                              : 0;
+                            const isCooldownActive = cooldownRemainingSec > 0;
                             const retryErr = enrichRetryErrors[retryKey];
                             const isFailed =
                               pr.outcome && pr.outcome !== "SUCCESS" && pr.outcome !== "EMPTY";
@@ -1541,16 +1618,27 @@ export default function DiscoveryImportTab({ onImported }) {
                                     >
                                       {pr.outcome}
                                     </span>
-                                    {attemptsUsed > 0 && (
+                                    {(attemptsUsed > 0 || pr.retryable) && (
                                       <span className="text-slate-500">
-                                        Retries: {attemptsUsed}/{MAX_PROVIDER_RETRY_ATTEMPTS}
+                                        Retries: {attemptsUsed}/{maxRetries}
+                                      </span>
+                                    )}
+                                    {isCooldownActive && !limitReached && (
+                                      <span className="text-amber-800 font-medium">
+                                        Cooldown: {cooldownRemainingSec}s
                                       </span>
                                     )}
                                   </div>
                                   {isFailed && pr.message && (
                                     <div className="text-amber-900">{pr.message}</div>
                                   )}
-                                  {pr.outcome === "RATE_LIMITED" && (
+                                  {pr.cooldown_reason === "DAILY_BUDGET_EXHAUSTED" && (
+                                    <div className="text-rose-800">
+                                      Daily API budget exhausted. Retry will be available after the provider reset.
+                                    </div>
+                                  )}
+                                  {pr.outcome === "RATE_LIMITED" &&
+                                    pr.cooldown_reason !== "DAILY_BUDGET_EXHAUSTED" && (
                                     <div className="text-amber-800">
                                       Provider is rate-limiting requests (HTTP 429). Please wait before retrying
                                       {pr.retry_after_seconds
@@ -1566,14 +1654,16 @@ export default function DiscoveryImportTab({ onImported }) {
                                 {((pr.retryable && pr.retry_token) || (limitReached && isFailed)) && (
                                   <button
                                     type="button"
-                                    disabled={isRetrying || limitReached}
+                                    disabled={isRetrying || limitReached || isCooldownActive}
                                     onClick={() => handleRetryProvider(item.index, pr.provider)}
                                     className="px-2.5 py-1 rounded border border-indigo-300 bg-indigo-50 text-indigo-800 font-medium hover:bg-indigo-100 disabled:opacity-50 disabled:cursor-not-allowed text-[11px]"
                                   >
                                     {isRetrying
                                       ? "Retrying..."
                                       : limitReached
-                                      ? `Limit reached (${MAX_PROVIDER_RETRY_ATTEMPTS}/${MAX_PROVIDER_RETRY_ATTEMPTS})`
+                                      ? `Limit reached (${maxRetries}/${maxRetries})`
+                                      : isCooldownActive
+                                      ? `Wait ${cooldownRemainingSec}s`
                                       : `Retry ${pr.provider}`}
                                   </button>
                                 )}

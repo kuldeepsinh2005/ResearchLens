@@ -114,6 +114,115 @@ def _classify_provider_outcome(
     return "TRANSIENT_ERROR", True
 
 
+def _parse_crossref_interval_seconds(raw_value: str | None) -> float | None:
+    """Parse Crossref X-Rate-Limit-Interval header (e.g. '1s', '2s', '500ms')."""
+    if not raw_value:
+        return None
+    val = raw_value.strip().lower()
+    if val.endswith("ms"):
+        try:
+            ms = float(val[:-2])
+            return ms / 1000.0 if ms >= 0 else None
+        except ValueError:
+            return None
+    if val.endswith("s"):
+        try:
+            secs = float(val[:-1])
+            return secs if secs >= 0 else None
+        except ValueError:
+            return None
+    return _parse_retry_after_seconds(val)
+
+
+def _extract_openalex_429_info(response: Any) -> dict[str, Any]:
+    """Inspect OpenAlex HTTP 429 headers and JSON body to distinguish per-second vs daily budget."""
+    headers = getattr(response, "headers", None) or {}
+    retry_after_secs = _parse_retry_after_seconds(headers.get("Retry-After"))
+    reset_secs = _parse_retry_after_seconds(headers.get("X-RateLimit-Reset"))
+    reason = ""
+    try:
+        body = response.json()
+        if isinstance(body, dict):
+            reason = str(body.get("reason") or body.get("error") or "").strip().lower()
+    except (ValueError, TypeError, AttributeError):
+        reason = ""
+
+    is_daily_budget = "daily_budget" in reason or "daily" in reason
+    if is_daily_budget:
+        wait_secs = reset_secs if reset_secs is not None else retry_after_secs
+        cooldown_reason = "DAILY_BUDGET_EXHAUSTED"
+        msg = "OpenAlex daily API budget exhausted (HTTP 429). Retry after daily reset."
+    else:
+        wait_secs = retry_after_secs
+        cooldown_reason = "RATE_LIMITED_PER_SECOND"
+        msg = "OpenAlex rate limit exceeded (HTTP 429). Please wait before retrying."
+
+    return {
+        "cooldown_reason": cooldown_reason,
+        "retry_after_seconds": wait_secs,
+        "rate_limit_reset_seconds": reset_secs,
+        "rate_limit_remaining": headers.get("X-RateLimit-Remaining"),
+        "is_daily_budget": is_daily_budget,
+        "message": msg,
+    }
+
+
+def _extract_crossref_429_info(response: Any) -> dict[str, Any]:
+    """Inspect Crossref HTTP 429 headers (polite/public pool, interval, concurrency, Retry-After)."""
+    headers = getattr(response, "headers", None) or {}
+    retry_after_secs = _parse_retry_after_seconds(headers.get("Retry-After"))
+    interval_secs = _parse_crossref_interval_seconds(headers.get("X-Rate-Limit-Interval"))
+    pool = (headers.get("x-api-pool") or headers.get("X-Api-Pool") or "").strip().lower() or None
+    wait_secs = retry_after_secs if retry_after_secs is not None else interval_secs
+    msg = "Crossref rate limit exceeded (HTTP 429)."
+    if pool:
+        msg = f"Crossref rate limit exceeded in {pool} pool (HTTP 429)."
+    return {
+        "cooldown_reason": "RATE_LIMITED",
+        "retry_after_seconds": wait_secs,
+        "api_pool": pool,
+        "rate_limit_limit": headers.get("X-Rate-Limit-Limit"),
+        "rate_limit_interval": headers.get("X-Rate-Limit-Interval"),
+        "concurrency_limit": headers.get("X-Concurrency-Limit"),
+        "is_daily_budget": False,
+        "message": msg,
+    }
+
+
+def compute_provider_retry_cooldown(
+    *,
+    provider: str,
+    attempt: int,
+    outcome: str,
+    retry_after_seconds: float | None = None,
+    cooldown_reason: str = "",
+) -> tuple[float, str]:
+    """Return (cooldown_seconds, reason) for a provider using bounded exponential backoff.
+
+    - Crossref: base 3s, capped 30s (`3, 6, 12, 24, 30`), or Retry-After if larger.
+    - OpenAlex: base 4s, capped 60s (`4, 8, 16, 32, 60`), or Retry-After / daily reset.
+    """
+    safe_attempt = max(1, int(attempt))
+    if provider == MetadataSource.OPENALEX:
+        base_backoff = min(60.0, 4.0 * (2 ** (safe_attempt - 1)))
+    else:
+        base_backoff = min(30.0, 3.0 * (2 ** (safe_attempt - 1)))
+
+    if outcome == "RATE_LIMITED":
+        if cooldown_reason == "DAILY_BUDGET_EXHAUSTED":
+            wait = retry_after_seconds if retry_after_seconds is not None and retry_after_seconds > 0 else 3600.0
+            return max(base_backoff, wait), "DAILY_BUDGET_EXHAUSTED"
+        wait = retry_after_seconds if retry_after_seconds is not None and retry_after_seconds > 0 else base_backoff
+        reason = cooldown_reason or "RATE_LIMITED_PER_SECOND"
+        return max(base_backoff, wait), reason
+
+    if outcome == "TIMEOUT":
+        return base_backoff, "TIMEOUT_BACKOFF"
+    if outcome == "TRANSIENT_ERROR":
+        return base_backoff, "TRANSIENT_BACKOFF"
+    return base_backoff, "COOLDOWN"
+
+
 def _record_provider_event(
     *,
     provider: str,
@@ -128,6 +237,8 @@ def _record_provider_event(
     retry_deferred: bool = False,
     retry_after_action: str = "none",
     message: str | None = None,
+    cooldown_reason: str = "",
+    retry_after_seconds_override: float | None = None,
 ) -> None:
     structured_outcome, retryable = _classify_provider_outcome(
         outcome=outcome,
@@ -135,7 +246,9 @@ def _record_provider_event(
         exception_type=exception_type,
     )
     retry_after_seconds = (
-        _parse_retry_after_seconds(retry_after) if status_code == 429 else None
+        retry_after_seconds_override
+        if retry_after_seconds_override is not None
+        else (_parse_retry_after_seconds(retry_after) if status_code == 429 else None)
     )
 
     stats = _active_provider_stats.get()
@@ -163,6 +276,7 @@ def _record_provider_event(
                 "status_code": status_code,
                 "retry_after_seconds": retry_after_seconds,
                 "retry_deferred": retry_deferred,
+                "cooldown_reason": cooldown_reason,
                 "duration_ms": round(duration_ms, 1),
             }
         )
@@ -403,6 +517,7 @@ class CrossrefClient:
             )
             return [], None
         if response.status_code == 429:
+            info = _extract_crossref_429_info(response)
             retry_after = (response.headers.get("Retry-After") or "").strip() or None
             _record_provider_event(
                 provider=MetadataSource.CROSSREF,
@@ -412,8 +527,11 @@ class CrossrefClient:
                 exception_type=None,
                 outcome="failed",
                 retry_after=retry_after,
+                message=info["message"],
+                cooldown_reason=info["cooldown_reason"],
+                retry_after_seconds_override=info["retry_after_seconds"],
             )
-            return [], "Crossref rate limit exceeded (HTTP 429)."
+            return [], info["message"]
         if response.status_code >= 400:
             _record_provider_event(
                 provider=MetadataSource.CROSSREF,
@@ -658,6 +776,7 @@ class OpenAlexClient:
             )
             return [], None
         if response.status_code == 429:
+            info = _extract_openalex_429_info(response)
             retry_after = (response.headers.get("Retry-After") or "").strip() or None
             _record_provider_event(
                 provider=MetadataSource.OPENALEX,
@@ -667,8 +786,11 @@ class OpenAlexClient:
                 exception_type=None,
                 outcome="failed",
                 retry_after=retry_after,
+                message=info["message"],
+                cooldown_reason=info["cooldown_reason"],
+                retry_after_seconds_override=info["retry_after_seconds"],
             )
-            return [], "OpenAlex rate limit exceeded (HTTP 429)."
+            return [], info["message"]
         if response.status_code >= 400:
             _record_provider_event(
                 provider=MetadataSource.OPENALEX,
@@ -1074,6 +1196,7 @@ def search_enrichment_candidates(
                     wait_secs = last_res.get("retry_after_seconds")
                     if (
                         retry_attempt > 0
+                        and last_res.get("cooldown_reason") != "DAILY_BUDGET_EXHAUSTED"
                         and wait_secs is not None
                         and 0 < wait_secs <= MAX_RETRY_AFTER_WAIT_SECONDS
                     ):

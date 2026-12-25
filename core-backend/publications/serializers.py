@@ -751,7 +751,7 @@ class DiscoveryEnrichRetrySerializer(serializers.Serializer):
     )
     retry_token = serializers.CharField(required=True, allow_blank=False)
     index = serializers.IntegerField(min_value=0, required=False, default=0)
-    attempt = serializers.IntegerField(min_value=1, max_value=2, required=False, default=None)
+    attempt = serializers.IntegerField(min_value=1, max_value=5, required=False, default=None)
 
     def validate(self, attrs):
         if isinstance(self.initial_data, dict):

@@ -24,6 +24,8 @@ from .duplicate_decisions import (
 )
 from .duplicate_scan import scan_repository_duplicates
 from .discovery import (
+    RetryCooldownError,
+    RetryInProgressError,
     compare_scholar_and_openalex_coverage,
     enrich_scholar_records,
     import_discovered_records,
@@ -623,16 +625,17 @@ class DiscoveryEnrichRetryView(APIView):
 
         serializer = DiscoveryEnrichRetrySerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        return Response(
-            retry_scholar_record_providers(
+        try:
+            payload = retry_scholar_record_providers(
                 record=serializer.validated_data["record"],
                 providers=serializer.validated_data["providers"],
                 index=serializer.validated_data["index"],
                 attempt=serializer.validated_data["attempt"],
                 retry_token=serializer.validated_data["retry_token"],
-            ),
-            status=status.HTTP_200_OK,
-        )
+            )
+        except (RetryInProgressError, RetryCooldownError) as exc:
+            return Response(exc.payload, status=exc.status_code)
+        return Response(payload, status=status.HTTP_200_OK)
 
 
 class DiscoveryCoverageView(APIView):

@@ -481,3 +481,53 @@ class PublicationDuplicateDecision(models.Model):
 
     def __str__(self) -> str:
         return f"DuplicateDecision({self.publication_a_uuid}, {self.publication_b_uuid}: {self.decision})"
+
+
+class EnrichmentRetryProvider(models.TextChoices):
+    CROSSREF = "CROSSREF", "Crossref"
+    OPENALEX = "OPENALEX", "OpenAlex"
+
+
+class EnrichmentRetryState(models.Model):
+    """Minimal persistent retry budget and cooldown state per (paper fingerprint, provider).
+
+    Stores SHA-256 fingerprint only — never raw publication titles or personal data.
+    """
+
+    MAX_RETRY_ATTEMPTS = 5
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    record_fingerprint = models.CharField(max_length=64)
+    provider = models.CharField(max_length=20, choices=EnrichmentRetryProvider.choices)
+    retry_count = models.PositiveSmallIntegerField(default=0)
+    last_outcome = models.CharField(max_length=32, default="", blank=True)
+    is_retryable = models.BooleanField(default=False)
+    in_progress = models.BooleanField(default=False)
+    last_initiated_at = models.DateTimeField(null=True, blank=True)
+    next_retry_at = models.DateTimeField(null=True, blank=True)
+    cooldown_reason = models.CharField(max_length=64, default="", blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "enrichment_retry_states"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["record_fingerprint", "provider"],
+                name="uq_enrich_retry_fp_provider",
+            ),
+            models.CheckConstraint(
+                condition=Q(retry_count__lte=5),
+                name="chk_enrich_retry_count_max_5",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["next_retry_at"], name="enrich_retry_next_at_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return (
+            f"EnrichmentRetryState({self.provider}, "
+            f"retries={self.retry_count}/{self.MAX_RETRY_ATTEMPTS}, "
+            f"outcome={self.last_outcome})"
+        )

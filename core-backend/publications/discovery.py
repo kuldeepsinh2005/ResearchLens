@@ -17,19 +17,28 @@ import bibtexparser
 from bibtexparser.bparser import BibTexParser
 from django.core import signing
 from django.db import IntegrityError, transaction
-from rest_framework.exceptions import NotFound, ValidationError
+from django.utils import timezone
+from rest_framework.exceptions import APIException, NotFound, ValidationError
 
 from faculty.identifiers import verify_researcher_identifier
 from faculty.models import FacultyProfile
 
 from .author_matching import get_active_faculty_profiles, match_authors_to_faculty
 from .duplicate_engine import classify_candidate, evaluate_record_pair
-from .models import ApprovalStatus, MetadataSource, Publication, PublicationAuthor, VenueType
+from .models import (
+    ApprovalStatus,
+    EnrichmentRetryState,
+    MetadataSource,
+    Publication,
+    PublicationAuthor,
+    VenueType,
+)
 from .providers import (
     CrossrefClient,
     OpenAlexClient,
     SUPPORTED_ENRICHMENT_PROVIDERS,
     collect_provider_stats,
+    compute_provider_retry_cooldown,
     enrichment_http_client,
     search_enrichment_candidates,
 )
@@ -2696,12 +2705,146 @@ def _derive_provider_results_fallback(
     return derived
 
 
-_MAX_RETRY_ATTEMPTS = 2
+_MAX_RETRY_ATTEMPTS = EnrichmentRetryState.MAX_RETRY_ATTEMPTS
 _RETRY_TOKEN_SALT = "publications.enrichment_retry.v1"
 _RETRY_TOKEN_MAX_AGE_SECONDS = 3600
+_STALE_IN_PROGRESS_SECONDS = 30.0
 _RETRYABLE_PROVIDER_OUTCOMES = frozenset(
     {"RATE_LIMITED", "TIMEOUT", "TRANSIENT_ERROR"}
 )
+
+
+class RetryInProgressError(APIException):
+    status_code = 409
+    default_code = "retry_in_progress"
+
+    def __init__(self, payload: dict[str, Any]):
+        self.payload = payload
+        super().__init__(detail=payload.get("detail", "Retry already in progress."))
+
+
+class RetryCooldownError(APIException):
+    status_code = 429
+    default_code = "retry_cooldown_active"
+
+    def __init__(self, payload: dict[str, Any]):
+        self.payload = payload
+        super().__init__(detail=payload.get("detail", "Retry cooldown active."))
+
+
+def _serialize_retry_state(
+    state: EnrichmentRetryState | None,
+    *,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    ref_now = now or timezone.now()
+    if state is None:
+        return {
+            "retry_count": 0,
+            "max_retries": _MAX_RETRY_ATTEMPTS,
+            "retries_remaining": _MAX_RETRY_ATTEMPTS,
+            "next_retry_at": None,
+            "cooldown_remaining_seconds": 0.0,
+            "cooldown_reason": "",
+            "in_progress": False,
+        }
+    remaining = 0.0
+    if state.next_retry_at and state.next_retry_at > ref_now:
+        remaining = round((state.next_retry_at - ref_now).total_seconds(), 1)
+    retries_used = min(_MAX_RETRY_ATTEMPTS, int(state.retry_count))
+    return {
+        "retry_count": retries_used,
+        "max_retries": _MAX_RETRY_ATTEMPTS,
+        "retries_remaining": max(0, _MAX_RETRY_ATTEMPTS - retries_used),
+        "next_retry_at": state.next_retry_at.isoformat() if state.next_retry_at else None,
+        "cooldown_remaining_seconds": remaining,
+        "cooldown_reason": state.cooldown_reason or "",
+        "in_progress": bool(state.in_progress),
+    }
+
+
+def _sync_initial_retry_states(
+    provider_results: list[dict[str, Any]],
+    *,
+    record: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Persist initial eligibility/outcome without consuming retry budget or shortening cooldowns."""
+    fp = _record_retry_fingerprint(record)
+    now = timezone.now()
+    synced: list[dict[str, Any]] = []
+
+    for pr in provider_results:
+        item = dict(pr)
+        prov = item.get("provider")
+        if prov not in SUPPORTED_ENRICHMENT_PROVIDERS:
+            synced.append(item)
+            continue
+
+        outcome = item.get("outcome") or ""
+        outcome_retryable = bool(item.get("retryable")) and outcome in _RETRYABLE_PROVIDER_OUTCOMES
+
+        with transaction.atomic():
+            state, created = EnrichmentRetryState.objects.select_for_update().get_or_create(
+                record_fingerprint=fp,
+                provider=prov,
+                defaults={
+                    "retry_count": 0,
+                    "last_outcome": outcome,
+                    "is_retryable": outcome_retryable,
+                    "in_progress": False,
+                    "cooldown_reason": item.get("cooldown_reason") or "",
+                },
+            )
+            if not created:
+                # Never clear an active in_progress lock or shorten an active cooldown
+                if not state.in_progress:
+                    state.last_outcome = outcome
+                    state.is_retryable = outcome_retryable and state.retry_count < _MAX_RETRY_ATTEMPTS
+                    if outcome_retryable:
+                        provider_wait, reason = compute_provider_retry_cooldown(
+                            provider=prov,
+                            attempt=max(1, state.retry_count),
+                            outcome=outcome,
+                            retry_after_seconds=item.get("retry_after_seconds"),
+                            cooldown_reason=item.get("cooldown_reason") or "",
+                        )
+                        if outcome == "RATE_LIMITED" and (
+                            item.get("retry_after_seconds") is not None
+                            or item.get("cooldown_reason") == "DAILY_BUDGET_EXHAUSTED"
+                        ):
+                            candidate_next = now + datetime.timedelta(seconds=provider_wait)
+                            if state.next_retry_at is None or candidate_next > state.next_retry_at:
+                                state.next_retry_at = candidate_next
+                                state.cooldown_reason = reason
+                    else:
+                        state.is_retryable = False
+                        state.cooldown_reason = ""
+                    state.save()
+            elif outcome_retryable and outcome == "RATE_LIMITED" and (
+                item.get("retry_after_seconds") is not None
+                or item.get("cooldown_reason") == "DAILY_BUDGET_EXHAUSTED"
+            ):
+                provider_wait, reason = compute_provider_retry_cooldown(
+                    provider=prov,
+                    attempt=1,
+                    outcome=outcome,
+                    retry_after_seconds=item.get("retry_after_seconds"),
+                    cooldown_reason=item.get("cooldown_reason") or "",
+                )
+                state.next_retry_at = now + datetime.timedelta(seconds=provider_wait)
+                state.cooldown_reason = reason
+                state.save()
+
+            meta = _serialize_retry_state(state, now=now)
+
+        item.update(meta)
+        next_attempt = meta["retry_count"] + 1
+        item["retryable"] = bool(
+            outcome_retryable and meta["retry_count"] < _MAX_RETRY_ATTEMPTS
+        )
+        synced.append(item)
+
+    return synced
 
 
 def _record_retry_fingerprint(record: dict[str, Any]) -> str:
@@ -2820,7 +2963,7 @@ def retry_scholar_record_providers(
     attempt: int | None = None,
     retry_token: str,
 ) -> dict[str, Any]:
-    """Read-only retry of a single eligible failed provider for one Scholar record."""
+    """Read-only retry of a single eligible failed provider with atomic reservation & cooldown."""
     if len(providers) != 1:
         raise ValidationError(
             {"providers": "Retry exactly one provider per request."}
@@ -2853,27 +2996,167 @@ def retry_scholar_record_providers(
             "warnings": [],
         }
 
-    start = time.monotonic()
-    with collect_provider_stats(), enrichment_http_client():
-        provider_res = search_enrichment_candidates(
-            doi=lookup_doi,
-            query=lookup_query,
-            providers=providers,
-            retry_attempt=verified_attempt,
+    # Step 1: Atomically reserve the retry attempt and start mandatory cooldown BEFORE network I/O.
+    fp = _record_retry_fingerprint(record)
+    now = timezone.now()
+    with transaction.atomic():
+        state, created = EnrichmentRetryState.objects.select_for_update().get_or_create(
+            record_fingerprint=fp,
+            provider=provider,
+            defaults={
+                "retry_count": 0,
+                "last_outcome": "TRANSIENT_ERROR",
+                "is_retryable": True,
+                "in_progress": False,
+            },
         )
+        # Safely recover stale in_progress lock from crashed processes
+        if state.in_progress and state.last_initiated_at is not None:
+            age_seconds = (now - state.last_initiated_at).total_seconds()
+            if age_seconds > _STALE_IN_PROGRESS_SECONDS:
+                state.in_progress = False
+                state.save(update_fields=["in_progress", "updated_at"])
+
+        if state.in_progress:
+            meta = _serialize_retry_state(state, now=now)
+            raise RetryInProgressError(
+                {
+                    "detail": f"A retry for {provider} is already in progress. Please wait.",
+                    "code": "RETRY_IN_PROGRESS",
+                    "provider": provider,
+                    **meta,
+                }
+            )
+
+        if state.retry_count >= _MAX_RETRY_ATTEMPTS:
+            meta = _serialize_retry_state(state, now=now)
+            raise ValidationError(
+                {
+                    "detail": f"Maximum retry limit ({_MAX_RETRY_ATTEMPTS}/{_MAX_RETRY_ATTEMPTS}) reached for {provider}.",
+                    "code": "RETRY_LIMIT_REACHED",
+                    "provider": provider,
+                    **meta,
+                }
+            )
+
+        if not created and not state.is_retryable:
+            raise ValidationError(
+                {
+                    "providers": (
+                        f"{provider} last returned {state.last_outcome or 'a non-retryable outcome'} "
+                        "and is not eligible for retry."
+                    )
+                }
+            )
+
+        if state.next_retry_at is not None and now < state.next_retry_at:
+            meta = _serialize_retry_state(state, now=now)
+            raise RetryCooldownError(
+                {
+                    "detail": (
+                        f"Retry cooldown active for {provider}. "
+                        f"Please wait {meta['cooldown_remaining_seconds']:.1f}s before retrying."
+                    ),
+                    "code": "COOLDOWN_ACTIVE",
+                    "provider": provider,
+                    **meta,
+                }
+            )
+
+        reserved_attempt = state.retry_count + 1
+        base_cooldown, _ = compute_provider_retry_cooldown(
+            provider=provider,
+            attempt=reserved_attempt,
+            outcome=state.last_outcome or "TRANSIENT_ERROR",
+        )
+        state.retry_count = reserved_attempt
+        state.in_progress = True
+        state.last_initiated_at = now
+        state.next_retry_at = now + datetime.timedelta(seconds=base_cooldown)
+        state.cooldown_reason = "IN_PROGRESS"
+        state.save()
+
+    # Step 2: External provider request (outside DB transaction lock)
+    start = time.monotonic()
+    provider_res: dict[str, Any] | None = None
+    try:
+        with collect_provider_stats(), enrichment_http_client():
+            provider_res = search_enrichment_candidates(
+                doi=lookup_doi,
+                query=lookup_query,
+                providers=providers,
+                retry_attempt=reserved_attempt,
+            )
+    finally:
+        # Step 3: Release in_progress lock reliably and extend (never shorten) cooldown if required.
+        done_now = timezone.now()
+        with transaction.atomic():
+            state = EnrichmentRetryState.objects.select_for_update().get(
+                record_fingerprint=fp,
+                provider=provider,
+            )
+            state.in_progress = False
+            if provider_res is None:
+                state.last_outcome = "TRANSIENT_ERROR"
+                state.is_retryable = state.retry_count < _MAX_RETRY_ATTEMPTS
+                state.cooldown_reason = "TRANSIENT_BACKOFF"
+            else:
+                raw_pr = next(
+                    (
+                        r
+                        for r in (provider_res.get("provider_results") or [])
+                        if isinstance(r, dict) and r.get("provider") == provider
+                    ),
+                    None,
+                )
+                if raw_pr is None:
+                    raw_warnings = list(provider_res.get("warnings") or [])
+                    raw_cands = list(provider_res.get("candidates") or [])
+                    raw_pr = _derive_provider_results_fallback(
+                        providers=providers,
+                        warnings=raw_warnings,
+                        raw_candidates=raw_cands,
+                    )[0]
+                outcome = raw_pr.get("outcome") or "TRANSIENT_ERROR"
+                state.last_outcome = outcome
+                outcome_retryable = outcome in _RETRYABLE_PROVIDER_OUTCOMES
+                if outcome_retryable and state.retry_count < _MAX_RETRY_ATTEMPTS:
+                    state.is_retryable = True
+                    provider_wait, reason = compute_provider_retry_cooldown(
+                        provider=provider,
+                        attempt=reserved_attempt,
+                        outcome=outcome,
+                        retry_after_seconds=raw_pr.get("retry_after_seconds"),
+                        cooldown_reason=raw_pr.get("cooldown_reason") or "",
+                    )
+                    candidate_next = done_now + datetime.timedelta(seconds=provider_wait)
+                    if state.next_retry_at is None or candidate_next > state.next_retry_at:
+                        state.next_retry_at = candidate_next
+                    state.cooldown_reason = reason
+                else:
+                    state.is_retryable = False
+                    state.cooldown_reason = ""
+            state.save()
+            final_meta = _serialize_retry_state(state, now=done_now)
+
+    assert provider_res is not None
     warnings = list(provider_res.get("warnings") or [])
     raw_candidates = list(provider_res.get("candidates") or [])
     provider_results = provider_res.get("provider_results")
-    if not isinstance(provider_results, list):
+    if not isinstance(provider_results, list) or not provider_results:
         provider_results = _derive_provider_results_fallback(
             providers=providers,
             warnings=warnings,
             raw_candidates=raw_candidates,
         )
+    provider_results = [
+        {**pr, **final_meta} if pr.get("provider") == provider else dict(pr)
+        for pr in provider_results
+    ]
     provider_results = _attach_retry_tokens(
         provider_results,
         record=record,
-        next_attempt=verified_attempt + 1,
+        next_attempt=final_meta["retry_count"] + 1,
     )
     suggestions = _build_suggestions_for_record(record, missing_fields, raw_candidates)
     total_ms = (time.monotonic() - start) * 1000
@@ -2881,7 +3164,7 @@ def retry_scholar_record_providers(
         "enrichment_retry index=%s providers=%s attempt=%d suggestions=%d total_ms=%.1f",
         index,
         ",".join(providers),
-        verified_attempt,
+        reserved_attempt,
         len(suggestions),
         total_ms,
     )
@@ -3154,11 +3437,17 @@ def enrich_scholar_records(
                     if suggestions:
                         suggestions.sort(key=_candidate_sort_key)
 
-            provider_results = _attach_retry_tokens(
+            provider_results = _sync_initial_retry_states(
                 provider_results,
                 record=record,
-                next_attempt=1,
             )
+            enriched_pr: list[dict[str, Any]] = []
+            for pr in provider_results:
+                next_att = int(pr.get("retry_count", 0)) + 1
+                enriched_pr.extend(
+                    _attach_retry_tokens([pr], record=record, next_attempt=next_att)
+                )
+            provider_results = enriched_pr
 
             for d in diagnostics:
                 logger.info(
