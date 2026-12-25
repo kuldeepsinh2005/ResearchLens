@@ -527,6 +527,7 @@ export default function DiscoveryImportTab({ onImported }) {
     if (!previewData?.items?.length || !suggestion?.fillable_fields) return;
     const currentRecords =
       enrichedRecords || previewData.items.map((item) => ({ ...(item.record || {}) }));
+    let providerYearApplied = false;
     const nextRecords = currentRecords.map((rec, i) => {
       if (i !== itemIndex) return rec;
       const updated = { ...rec };
@@ -538,6 +539,10 @@ export default function DiscoveryImportTab({ onImported }) {
             ? !parseValidYear(cur)
             : cur === null || cur === undefined || !String(cur).trim();
         if (isMissing && val !== null && val !== undefined && String(val).trim() !== "") {
+          if (field === "publication_year") {
+            if (!parseValidYear(val)) continue;
+            providerYearApplied = true;
+          }
           updated[field] = val;
         }
       }
@@ -569,7 +574,7 @@ export default function DiscoveryImportTab({ onImported }) {
         return next;
       });
       setEnrichAcceptedIndices((prev) => ({ ...prev, [itemIndex]: true }));
-      if (suggestion.fillable_fields.publication_year !== undefined) {
+      if (providerYearApplied) {
         setManualYearDrafts((prev) => {
           const next = { ...prev };
           delete next[itemIndex];
