@@ -2833,6 +2833,7 @@ def _sync_initial_retry_states(
                     else:
                         state.is_retryable = False
                         state.cooldown_reason = ""
+                        state.next_retry_at = None
                     state.save()
             elif outcome_retryable and (
                 item.get("cooldown_reason") == "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET"
@@ -3183,6 +3184,8 @@ def retry_scholar_record_providers(
                 else:
                     state.is_retryable = False
                     state.cooldown_reason = ""
+                    if not outcome_retryable:
+                        state.next_retry_at = None
             state.save()
             final_meta = _serialize_retry_state(state, now=done_now)
 

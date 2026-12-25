@@ -224,11 +224,14 @@ export default function DiscoveryImportTab({ onImported }) {
   const [enrichAcceptedIndices, setEnrichAcceptedIndices] = useState({});
   const [cooldownNowMs, setCooldownNowMs] = useState(() => Date.now());
 
-  // Tick every second only while at least one provider has an active future cooldown.
+  // Tick every second only while at least one retryable failed provider has an active cooldown.
   const hasActiveCooldown = useMemo(() => {
     const now = cooldownNowMs;
     return Object.values(enrichByIdx).some((info) =>
       (info?.provider_results || []).some((pr) => {
+        if (!pr?.retryable || pr.outcome === "SUCCESS" || pr.outcome === "EMPTY") {
+          return false;
+        }
         if (!pr?.next_retry_at) return false;
         const targetMs = Date.parse(pr.next_retry_at);
         return Number.isFinite(targetMs) && targetMs > now;
@@ -1623,7 +1626,7 @@ export default function DiscoveryImportTab({ onImported }) {
                                         Retries: {attemptsUsed}/{maxRetries}
                                       </span>
                                     )}
-                                    {isCooldownActive && !limitReached && (
+                                    {isCooldownActive && !limitReached && isFailed && pr.retryable && (
                                       <span className="text-amber-800 font-medium">
                                         Cooldown: {cooldownRemainingSec}s
                                       </span>
@@ -1668,7 +1671,7 @@ export default function DiscoveryImportTab({ onImported }) {
                                       ? "Retrying..."
                                       : limitReached
                                       ? `Limit reached (${maxRetries}/${maxRetries})`
-                                      : isCooldownActive
+                                      : isCooldownActive && isFailed && pr.retryable
                                       ? `Wait ${cooldownRemainingSec}s`
                                       : `Retry ${pr.provider}`}
                                   </button>

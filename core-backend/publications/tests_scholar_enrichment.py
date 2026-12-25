@@ -1867,3 +1867,185 @@ class ScholarMetadataEnrichmentTests(TestCase):
             self.assertIn("mailto:faculty@ddu.ac.in", oa_headers_no_key["User-Agent"])
             OpenAlexClient().search(query="No Key Search")
         self.assertIn("auth_enabled=false", "\n".join(no_key_logs.output))
+
+    @patch("publications.providers.httpx.Client")
+    def test_terminal_outcomes_clear_stale_cooldown_and_retryable_preserve_it(self, mock_client_cls):
+        from datetime import timedelta
+        from django.utils import timezone
+        from publications.discovery import (
+            _attach_retry_tokens,
+            _record_retry_fingerprint,
+            _sync_initial_retry_states,
+        )
+        from publications.models import EnrichmentRetryState
+
+        future_dt = timezone.now() + timedelta(seconds=34000)
+        rec = {"title": "Stale Cooldown Clear Paper", "authors": ["Alice Patel"]}
+        fp = _record_retry_fingerprint(rec)
+
+        # 1. Initial SUCCESS, EMPTY, PERMANENT_ERROR all clear stale future next_retry_at
+        for outcome in ("SUCCESS", "EMPTY", "PERMANENT_ERROR"):
+            EnrichmentRetryState.objects.update_or_create(
+                record_fingerprint=fp,
+                provider="OPENALEX",
+                defaults={
+                    "retry_count": 0,
+                    "last_outcome": "RATE_LIMITED",
+                    "is_retryable": True,
+                    "in_progress": False,
+                    "next_retry_at": future_dt,
+                    "cooldown_reason": "DAILY_BUDGET_EXHAUSTED",
+                },
+            )
+            synced = _sync_initial_retry_states(
+                [{"provider": "OPENALEX", "outcome": outcome, "retryable": False}],
+                record=rec,
+            )
+            state = EnrichmentRetryState.objects.get(record_fingerprint=fp, provider="OPENALEX")
+            self.assertIsNone(state.next_retry_at)
+            self.assertEqual(state.cooldown_reason, "")
+            self.assertFalse(state.is_retryable)
+            self.assertIsNone(synced[0]["next_retry_at"])
+            self.assertEqual(synced[0]["cooldown_remaining_seconds"], 0.0)
+
+        # 2. Initial RATE_LIMITED, TIMEOUT, TRANSIENT_ERROR preserve existing longer cooldown
+        for outcome in ("RATE_LIMITED", "TIMEOUT", "TRANSIENT_ERROR"):
+            EnrichmentRetryState.objects.update_or_create(
+                record_fingerprint=fp,
+                provider="OPENALEX",
+                defaults={
+                    "retry_count": 0,
+                    "last_outcome": "RATE_LIMITED",
+                    "is_retryable": True,
+                    "in_progress": False,
+                    "next_retry_at": future_dt,
+                    "cooldown_reason": "DAILY_BUDGET_EXHAUSTED",
+                },
+            )
+            _sync_initial_retry_states(
+                [
+                    {
+                        "provider": "OPENALEX",
+                        "outcome": outcome,
+                        "retryable": True,
+                        "retry_after_seconds": 10.0 if outcome == "RATE_LIMITED" else None,
+                    }
+                ],
+                record=rec,
+            )
+            state = EnrichmentRetryState.objects.get(record_fingerprint=fp, provider="OPENALEX")
+            self.assertIsNotNone(state.next_retry_at)
+            self.assertGreaterEqual(state.next_retry_at, future_dt)
+
+        # 3. Explicit retry SUCCESS, EMPTY, PERMANENT_ERROR clear next_retry_at
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.__exit__.return_value = False
+        mock_client_cls.return_value = mock_client
+
+        success_resp = MagicMock(status_code=200, headers={})
+        success_resp.json.return_value = {
+            "results": [
+                {
+                    "id": "https://openalex.org/Wclr",
+                    "title": "Stale Cooldown Clear Paper",
+                    "doi": "https://doi.org/10.1000/clr-1",
+                    "publication_year": 2024,
+                    "authorships": [{"author": {"display_name": "Alice Patel"}}],
+                }
+            ]
+        }
+        empty_resp = MagicMock(status_code=200, headers={})
+        empty_resp.json.return_value = {"results": []}
+        perm_resp = MagicMock(status_code=400, headers={})
+
+        for label, resp in (("SUCCESS", success_resp), ("EMPTY", empty_resp), ("PERMANENT_ERROR", perm_resp)):
+            EnrichmentRetryState.objects.update_or_create(
+                record_fingerprint=fp,
+                provider="OPENALEX",
+                defaults={
+                    "retry_count": 0,
+                    "last_outcome": "TRANSIENT_ERROR",
+                    "is_retryable": True,
+                    "in_progress": False,
+                    "next_retry_at": timezone.now() - timedelta(seconds=1),
+                    "cooldown_reason": "TRANSIENT_BACKOFF",
+                },
+            )
+            tok = _attach_retry_tokens(
+                [{"provider": "OPENALEX", "outcome": "TRANSIENT_ERROR", "retryable": True}],
+                record=rec,
+                next_attempt=1,
+            )[0]["retry_token"]
+            mock_client.get.return_value = resp
+            res = self.client.post(
+                "/api/v1/discovery/enrich/retry/",
+                {"record": rec, "providers": ["OPENALEX"], "retry_token": tok},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 200)
+            state = EnrichmentRetryState.objects.get(record_fingerprint=fp, provider="OPENALEX")
+            self.assertEqual(state.last_outcome, label)
+            self.assertIsNone(state.next_retry_at)
+            self.assertEqual(state.cooldown_reason, "")
+            self.assertFalse(state.is_retryable)
+            self.assertIsNone(res.data["provider_results"][0]["next_retry_at"])
+            self.assertEqual(res.data["provider_results"][0]["cooldown_remaining_seconds"], 0.0)
+
+        # 4. Explicit retry RATE_LIMITED (with longer Retry-After), TIMEOUT, and TRANSIENT_ERROR
+        #    must preserve/extend the cooldown and reflect it in both DB state and API response.
+        rl_resp = MagicMock(status_code=429, headers={"Retry-After": "120"})
+        rl_resp.json.return_value = {"reason": "requests_per_second"}
+        timeout_side_effect = httpx.ReadTimeout("timed out")
+        transient_resp = MagicMock(status_code=503, headers={})
+
+        for label, effect in (
+            ("RATE_LIMITED", rl_resp),
+            ("TIMEOUT", timeout_side_effect),
+            ("TRANSIENT_ERROR", transient_resp),
+        ):
+            EnrichmentRetryState.objects.update_or_create(
+                record_fingerprint=fp,
+                provider="OPENALEX",
+                defaults={
+                    "retry_count": 0,
+                    "last_outcome": "TRANSIENT_ERROR",
+                    "is_retryable": True,
+                    "in_progress": False,
+                    "next_retry_at": timezone.now() - timedelta(seconds=1),
+                    "cooldown_reason": "TRANSIENT_BACKOFF",
+                },
+            )
+            tok = _attach_retry_tokens(
+                [{"provider": "OPENALEX", "outcome": "TRANSIENT_ERROR", "retryable": True}],
+                record=rec,
+                next_attempt=1,
+            )[0]["retry_token"]
+            if isinstance(effect, Exception):
+                mock_client.get.side_effect = effect
+            else:
+                mock_client.get.side_effect = None
+                mock_client.get.return_value = effect
+
+            before_call = timezone.now()
+            res = self.client.post(
+                "/api/v1/discovery/enrich/retry/",
+                {"record": rec, "providers": ["OPENALEX"], "retry_token": tok},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 200)
+            state = EnrichmentRetryState.objects.get(record_fingerprint=fp, provider="OPENALEX")
+            self.assertEqual(state.last_outcome, label)
+            self.assertTrue(state.is_retryable)
+            self.assertIsNotNone(state.next_retry_at)
+            # OpenAlex attempt-1 base cooldown is 4s; RATE_LIMITED with Retry-After=120 extends to >=120s
+            min_expected = 115.0 if label == "RATE_LIMITED" else 3.5
+            self.assertGreaterEqual(
+                (state.next_retry_at - before_call).total_seconds(), min_expected
+            )
+            pr = res.data["provider_results"][0]
+            self.assertEqual(pr["outcome"], label)
+            self.assertTrue(pr["retryable"])
+            self.assertIsNotNone(pr["next_retry_at"])
+            self.assertGreaterEqual(pr["cooldown_remaining_seconds"], min_expected)
+            self.assertIsNotNone(pr["retry_token"])
