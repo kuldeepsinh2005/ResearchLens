@@ -5,8 +5,10 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import datetime
+from email.utils import parsedate_to_datetime
 import html
 import logging
+import math
 import re
 import time
 from typing import Any
@@ -79,7 +81,7 @@ def collect_provider_stats():
 
 
 def _parse_retry_after_seconds(raw_value: str | None) -> float | None:
-    """Parse a numeric Retry-After header (seconds) safely; return None if absent or non-numeric."""
+    """Parse HTTP Retry-After header supporting delta-seconds and HTTP-date formats."""
     if not raw_value:
         return None
     stripped = raw_value.strip()
@@ -88,8 +90,15 @@ def _parse_retry_after_seconds(raw_value: str | None) -> float | None:
     try:
         seconds = float(stripped)
     except ValueError:
-        return None
-    if seconds < 0 or seconds != seconds:  # reject negative / NaN
+        try:
+            dt = parsedate_to_datetime(stripped)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        return max(0.0, (dt - now_utc).total_seconds())
+    if seconds < 0 or math.isnan(seconds) or math.isinf(seconds):
         return None
     return seconds
 
@@ -150,8 +159,16 @@ def _extract_openalex_429_info(response: Any) -> dict[str, Any]:
     is_daily_budget = "daily_budget" in reason or "daily" in reason
     if is_daily_budget:
         wait_secs = reset_secs if reset_secs is not None else retry_after_secs
-        cooldown_reason = "DAILY_BUDGET_EXHAUSTED"
-        msg = "OpenAlex daily API budget exhausted (HTTP 429). Retry after daily reset."
+        if wait_secs is not None and wait_secs > 0:
+            cooldown_reason = "DAILY_BUDGET_EXHAUSTED"
+            msg = "OpenAlex daily API budget exhausted (HTTP 429). Retry after daily reset."
+        else:
+            wait_secs = None
+            cooldown_reason = "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET"
+            msg = (
+                "OpenAlex daily API budget exhausted (HTTP 429). "
+                "The provider did not return a reset time; retry is disabled."
+            )
     else:
         wait_secs = retry_after_secs
         cooldown_reason = "RATE_LIMITED_PER_SECOND"
@@ -196,11 +213,13 @@ def compute_provider_retry_cooldown(
     outcome: str,
     retry_after_seconds: float | None = None,
     cooldown_reason: str = "",
-) -> tuple[float, str]:
+) -> tuple[float | None, str]:
     """Return (cooldown_seconds, reason) for a provider using bounded exponential backoff.
 
     - Crossref: base 3s, capped 30s (`3, 6, 12, 24, 30`), or Retry-After if larger.
     - OpenAlex: base 4s, capped 60s (`4, 8, 16, 32, 60`), or Retry-After / daily reset.
+    - OpenAlex daily_budget without a valid reset time returns (None, "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET")
+      rather than inventing a fixed reset duration.
     """
     safe_attempt = max(1, int(attempt))
     if provider == MetadataSource.OPENALEX:
@@ -209,10 +228,17 @@ def compute_provider_retry_cooldown(
         base_backoff = min(30.0, 3.0 * (2 ** (safe_attempt - 1)))
 
     if outcome == "RATE_LIMITED":
+        if cooldown_reason == "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET":
+            return None, "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET"
         if cooldown_reason == "DAILY_BUDGET_EXHAUSTED":
-            wait = retry_after_seconds if retry_after_seconds is not None and retry_after_seconds > 0 else 3600.0
-            return max(base_backoff, wait), "DAILY_BUDGET_EXHAUSTED"
-        wait = retry_after_seconds if retry_after_seconds is not None and retry_after_seconds > 0 else base_backoff
+            if retry_after_seconds is not None and retry_after_seconds > 0:
+                return max(base_backoff, retry_after_seconds), "DAILY_BUDGET_EXHAUSTED"
+            return None, "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET"
+        wait = (
+            retry_after_seconds
+            if retry_after_seconds is not None and retry_after_seconds > 0
+            else base_backoff
+        )
         reason = cooldown_reason or "RATE_LIMITED_PER_SECOND"
         return max(base_backoff, wait), reason
 
@@ -1196,7 +1222,11 @@ def search_enrichment_candidates(
                     wait_secs = last_res.get("retry_after_seconds")
                     if (
                         retry_attempt > 0
-                        and last_res.get("cooldown_reason") != "DAILY_BUDGET_EXHAUSTED"
+                        and last_res.get("cooldown_reason")
+                        not in {
+                            "DAILY_BUDGET_EXHAUSTED",
+                            "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET",
+                        }
                         and wait_secs is not None
                         and 0 < wait_secs <= MAX_RETRY_AFTER_WAIT_SECONDS
                     ):

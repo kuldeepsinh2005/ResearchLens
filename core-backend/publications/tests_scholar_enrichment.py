@@ -714,7 +714,7 @@ class ScholarMetadataEnrichmentTests(TestCase):
         oa_tok = _attach_retry_tokens(
             [{"provider": "OPENALEX", "outcome": "TRANSIENT_ERROR", "retryable": True}],
             record=rec,
-            next_attempt=2,
+            next_attempt=1,
         )[0]["retry_token"]
 
         mock_client.get.side_effect = [
@@ -734,7 +734,7 @@ class ScholarMetadataEnrichmentTests(TestCase):
 
         res_oa = self.client.post(
             "/api/v1/discovery/enrich/retry/",
-            {"record": rec, "providers": ["OPENALEX"], "attempt": 2, "retry_token": oa_tok},
+            {"record": rec, "providers": ["OPENALEX"], "attempt": 1, "retry_token": oa_tok},
             format="json",
         )
         self.assertEqual(res_oa.status_code, 200)
@@ -1633,14 +1633,28 @@ class ScholarMetadataEnrichmentTests(TestCase):
         self.assertGreater(r_cool.data.get("cooldown_remaining_seconds"), 0)
 
         # 3. Stale in_progress lock (> 30s old) is safely recovered when cooldown expired
+        tok2 = _attach_retry_tokens(
+            [{"provider": "OPENALEX", "outcome": "TRANSIENT_ERROR", "retryable": True}],
+            record=rec,
+            next_attempt=2,
+        )[0]["retry_token"]
         EnrichmentRetryState.objects.filter(record_fingerprint=fp, provider="OPENALEX").update(
             in_progress=True,
             last_initiated_at=timezone.now() - timedelta(seconds=60),
             next_retry_at=timezone.now() - timedelta(seconds=5),
         )
-        r_recov = self.client.post(
+        # Replaying old tok1 (attempt=1) when state.retry_count=1 is rejected as stale
+        r_stale = self.client.post(
             "/api/v1/discovery/enrich/retry/",
             {"record": rec, "providers": ["OPENALEX"], "retry_token": tok1},
+            format="json",
+        )
+        self.assertEqual(r_stale.status_code, 400)
+        self.assertEqual(r_stale.data.get("code"), "STALE_RETRY_TOKEN")
+
+        r_recov = self.client.post(
+            "/api/v1/discovery/enrich/retry/",
+            {"record": rec, "providers": ["OPENALEX"], "retry_token": tok2},
             format="json",
         )
         self.assertEqual(r_recov.status_code, 200)
@@ -1717,3 +1731,70 @@ class ScholarMetadataEnrichmentTests(TestCase):
         mock_client.get.return_value = daily_resp
         _, oa_warn = OpenAlexClient().search(query="Test OpenAlex Daily")
         self.assertIn("daily API budget exhausted", oa_warn)
+
+    def test_parse_retry_after_supports_seconds_http_date_and_rejects_malformed(self):
+        from datetime import datetime, timedelta, timezone as dt_tz
+        from email.utils import format_datetime
+        from publications.providers import _parse_retry_after_seconds
+
+        self.assertEqual(_parse_retry_after_seconds("15"), 15.0)
+        self.assertEqual(_parse_retry_after_seconds("2.5"), 2.5)
+        self.assertEqual(_parse_retry_after_seconds("0"), 0.0)
+        # Future HTTP-date (~60s from now)
+        future_dt = datetime.now(dt_tz.utc) + timedelta(seconds=60)
+        parsed_future = _parse_retry_after_seconds(format_datetime(future_dt, usegmt=True))
+        self.assertIsNotNone(parsed_future)
+        self.assertTrue(50.0 <= parsed_future <= 65.0)
+        # Past HTTP-date clamps to 0.0
+        past_dt = datetime.now(dt_tz.utc) - timedelta(seconds=60)
+        self.assertEqual(_parse_retry_after_seconds(format_datetime(past_dt, usegmt=True)), 0.0)
+        # Invalid/negative/infinite/blank values return None
+        for bad in (None, "", "   ", "-5", "NaN", "inf", "not-a-date"):
+            self.assertIsNone(_parse_retry_after_seconds(bad))
+
+    @patch("publications.providers.httpx.Client")
+    def test_openalex_daily_budget_without_reset_disables_retry_instead_of_guessing(
+        self, mock_client_cls
+    ):
+        from publications.discovery import _attach_retry_tokens
+        from publications.models import EnrichmentRetryState
+        from publications.providers import compute_provider_retry_cooldown
+
+        wait, reason = compute_provider_retry_cooldown(
+            provider="OPENALEX",
+            attempt=1,
+            outcome="RATE_LIMITED",
+            retry_after_seconds=None,
+            cooldown_reason="DAILY_BUDGET_EXHAUSTED",
+        )
+        self.assertIsNone(wait)
+        self.assertEqual(reason, "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET")
+
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.__exit__.return_value = False
+        no_reset_resp = MagicMock(status_code=429, headers={})
+        no_reset_resp.json.return_value = {"reason": "daily_budget"}
+        mock_client.get.return_value = no_reset_resp
+        mock_client_cls.return_value = mock_client
+
+        rec = {"title": "Daily Budget Unknown Reset Paper", "authors": ["Alice Patel"]}
+        tok = _attach_retry_tokens(
+            [{"provider": "OPENALEX", "outcome": "RATE_LIMITED", "retryable": True}],
+            record=rec,
+            next_attempt=1,
+        )[0]["retry_token"]
+        res = self.client.post(
+            "/api/v1/discovery/enrich/retry/",
+            {"record": rec, "providers": ["OPENALEX"], "retry_token": tok},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        pr = res.data["provider_results"][0]
+        self.assertEqual(pr["cooldown_reason"], "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET")
+        self.assertFalse(pr["retryable"])
+        self.assertIsNone(pr["retry_token"])
+        self.assertIsNone(pr["next_retry_at"])
+        state = EnrichmentRetryState.objects.get(provider="OPENALEX")
+        self.assertFalse(state.is_retryable)
+        self.assertIsNone(state.next_retry_at)

@@ -1637,8 +1637,14 @@ export default function DiscoveryImportTab({ onImported }) {
                                       Daily API budget exhausted. Retry will be available after the provider reset.
                                     </div>
                                   )}
+                                  {pr.cooldown_reason === "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET" && (
+                                    <div className="text-rose-800">
+                                      Daily API budget exhausted and the provider did not supply a reset time. Retry is disabled until a future enrichment run confirms budget reset.
+                                    </div>
+                                  )}
                                   {pr.outcome === "RATE_LIMITED" &&
-                                    pr.cooldown_reason !== "DAILY_BUDGET_EXHAUSTED" && (
+                                    pr.cooldown_reason !== "DAILY_BUDGET_EXHAUSTED" &&
+                                    pr.cooldown_reason !== "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET" && (
                                     <div className="text-amber-800">
                                       Provider is rate-limiting requests (HTTP 429). Please wait before retrying
                                       {pr.retry_after_seconds

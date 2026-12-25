@@ -2799,8 +2799,18 @@ def _sync_initial_retry_states(
                 # Never clear an active in_progress lock or shorten an active cooldown
                 if not state.in_progress:
                     state.last_outcome = outcome
-                    state.is_retryable = outcome_retryable and state.retry_count < _MAX_RETRY_ATTEMPTS
-                    if outcome_retryable:
+                    unknown_daily = (
+                        item.get("cooldown_reason") == "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET"
+                    )
+                    state.is_retryable = (
+                        outcome_retryable
+                        and not unknown_daily
+                        and state.retry_count < _MAX_RETRY_ATTEMPTS
+                    )
+                    if unknown_daily:
+                        state.next_retry_at = None
+                        state.cooldown_reason = "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET"
+                    elif outcome_retryable:
                         provider_wait, reason = compute_provider_retry_cooldown(
                             provider=prov,
                             attempt=max(1, state.retry_count),
@@ -2808,7 +2818,11 @@ def _sync_initial_retry_states(
                             retry_after_seconds=item.get("retry_after_seconds"),
                             cooldown_reason=item.get("cooldown_reason") or "",
                         )
-                        if outcome == "RATE_LIMITED" and (
+                        if provider_wait is None:
+                            state.is_retryable = False
+                            state.next_retry_at = None
+                            state.cooldown_reason = reason
+                        elif outcome == "RATE_LIMITED" and (
                             item.get("retry_after_seconds") is not None
                             or item.get("cooldown_reason") == "DAILY_BUDGET_EXHAUSTED"
                         ):
@@ -2820,6 +2834,13 @@ def _sync_initial_retry_states(
                         state.is_retryable = False
                         state.cooldown_reason = ""
                     state.save()
+            elif outcome_retryable and (
+                item.get("cooldown_reason") == "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET"
+            ):
+                state.is_retryable = False
+                state.next_retry_at = None
+                state.cooldown_reason = "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET"
+                state.save()
             elif outcome_retryable and outcome == "RATE_LIMITED" and (
                 item.get("retry_after_seconds") is not None
                 or item.get("cooldown_reason") == "DAILY_BUDGET_EXHAUSTED"
@@ -2831,16 +2852,22 @@ def _sync_initial_retry_states(
                     retry_after_seconds=item.get("retry_after_seconds"),
                     cooldown_reason=item.get("cooldown_reason") or "",
                 )
-                state.next_retry_at = now + datetime.timedelta(seconds=provider_wait)
-                state.cooldown_reason = reason
+                if provider_wait is None:
+                    state.is_retryable = False
+                    state.next_retry_at = None
+                    state.cooldown_reason = reason
+                else:
+                    state.next_retry_at = now + datetime.timedelta(seconds=provider_wait)
+                    state.cooldown_reason = reason
                 state.save()
 
             meta = _serialize_retry_state(state, now=now)
 
         item.update(meta)
-        next_attempt = meta["retry_count"] + 1
         item["retryable"] = bool(
-            outcome_retryable and meta["retry_count"] < _MAX_RETRY_ATTEMPTS
+            outcome_retryable
+            and meta["cooldown_reason"] != "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET"
+            and meta["retry_count"] < _MAX_RETRY_ATTEMPTS
         )
         synced.append(item)
 
@@ -3063,7 +3090,22 @@ def retry_scholar_record_providers(
                 }
             )
 
-        reserved_attempt = state.retry_count + 1
+        expected_next_attempt = state.retry_count + 1
+        if verified_attempt != expected_next_attempt:
+            meta = _serialize_retry_state(state, now=now)
+            raise ValidationError(
+                {
+                    "detail": (
+                        f"Stale or out-of-order retry token for {provider}. "
+                        f"Expected attempt {expected_next_attempt}, got {verified_attempt}."
+                    ),
+                    "code": "STALE_RETRY_TOKEN",
+                    "provider": provider,
+                    **meta,
+                }
+            )
+
+        reserved_attempt = expected_next_attempt
         base_cooldown, _ = compute_provider_retry_cooldown(
             provider=provider,
             attempt=reserved_attempt,
@@ -3072,7 +3114,7 @@ def retry_scholar_record_providers(
         state.retry_count = reserved_attempt
         state.in_progress = True
         state.last_initiated_at = now
-        state.next_retry_at = now + datetime.timedelta(seconds=base_cooldown)
+        state.next_retry_at = now + datetime.timedelta(seconds=base_cooldown or 3.0)
         state.cooldown_reason = "IN_PROGRESS"
         state.save()
 
@@ -3121,7 +3163,6 @@ def retry_scholar_record_providers(
                 state.last_outcome = outcome
                 outcome_retryable = outcome in _RETRYABLE_PROVIDER_OUTCOMES
                 if outcome_retryable and state.retry_count < _MAX_RETRY_ATTEMPTS:
-                    state.is_retryable = True
                     provider_wait, reason = compute_provider_retry_cooldown(
                         provider=provider,
                         attempt=reserved_attempt,
@@ -3129,10 +3170,16 @@ def retry_scholar_record_providers(
                         retry_after_seconds=raw_pr.get("retry_after_seconds"),
                         cooldown_reason=raw_pr.get("cooldown_reason") or "",
                     )
-                    candidate_next = done_now + datetime.timedelta(seconds=provider_wait)
-                    if state.next_retry_at is None or candidate_next > state.next_retry_at:
-                        state.next_retry_at = candidate_next
-                    state.cooldown_reason = reason
+                    if provider_wait is None:
+                        state.is_retryable = False
+                        state.next_retry_at = None
+                        state.cooldown_reason = reason
+                    else:
+                        state.is_retryable = True
+                        candidate_next = done_now + datetime.timedelta(seconds=provider_wait)
+                        if state.next_retry_at is None or candidate_next > state.next_retry_at:
+                            state.next_retry_at = candidate_next
+                        state.cooldown_reason = reason
                 else:
                     state.is_retryable = False
                     state.cooldown_reason = ""
@@ -3150,7 +3197,18 @@ def retry_scholar_record_providers(
             raw_candidates=raw_candidates,
         )
     provider_results = [
-        {**pr, **final_meta} if pr.get("provider") == provider else dict(pr)
+        {
+            **pr,
+            **final_meta,
+            **(
+                {"retryable": False}
+                if pr.get("cooldown_reason") == "DAILY_BUDGET_EXHAUSTED_UNKNOWN_RESET"
+                or final_meta["retry_count"] >= _MAX_RETRY_ATTEMPTS
+                else {}
+            ),
+        }
+        if pr.get("provider") == provider
+        else dict(pr)
         for pr in provider_results
     ]
     provider_results = _attach_retry_tokens(
