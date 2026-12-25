@@ -2049,3 +2049,58 @@ class ScholarMetadataEnrichmentTests(TestCase):
             self.assertIsNotNone(pr["next_retry_at"])
             self.assertGreaterEqual(pr["cooldown_remaining_seconds"], min_expected)
             self.assertIsNotNone(pr["retry_token"])
+
+    @patch("publications.providers.httpx.Client")
+    def test_fifth_retry_rate_limited_clears_cooldown_and_disables_retry(self, mock_client_cls):
+        from datetime import timedelta
+        from django.utils import timezone
+        from publications.discovery import _attach_retry_tokens, _record_retry_fingerprint
+        from publications.models import EnrichmentRetryState
+
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.__exit__.return_value = False
+        rl_resp = MagicMock(status_code=429, headers={"Retry-After": "120"})
+        rl_resp.json.return_value = {"reason": "requests_per_second"}
+        mock_client.get.return_value = rl_resp
+        mock_client_cls.return_value = mock_client
+
+        rec = {"title": "Fifth Retry Rate Limited Paper", "authors": ["Alice Patel"]}
+        fp = _record_retry_fingerprint(rec)
+        EnrichmentRetryState.objects.create(
+            record_fingerprint=fp,
+            provider="OPENALEX",
+            retry_count=4,
+            last_outcome="RATE_LIMITED",
+            is_retryable=True,
+            in_progress=False,
+            next_retry_at=timezone.now() - timedelta(seconds=1),
+            cooldown_reason="RATE_LIMITED_PER_SECOND",
+        )
+        tok5 = _attach_retry_tokens(
+            [{"provider": "OPENALEX", "outcome": "RATE_LIMITED", "retryable": True}],
+            record=rec,
+            next_attempt=5,
+        )[0]["retry_token"]
+
+        res = self.client.post(
+            "/api/v1/discovery/enrich/retry/",
+            {"record": rec, "providers": ["OPENALEX"], "attempt": 5, "retry_token": tok5},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        state = EnrichmentRetryState.objects.get(record_fingerprint=fp, provider="OPENALEX")
+        self.assertEqual(state.retry_count, 5)
+        self.assertEqual(state.last_outcome, "RATE_LIMITED")
+        self.assertFalse(state.is_retryable)
+        self.assertIsNone(state.next_retry_at)
+        self.assertEqual(state.cooldown_reason, "")
+
+        pr = res.data["provider_results"][0]
+        self.assertEqual(pr["retry_count"], 5)
+        self.assertEqual(pr["retries_remaining"], 0)
+        self.assertFalse(pr["retryable"])
+        self.assertIsNone(pr["next_retry_at"])
+        self.assertEqual(pr["cooldown_remaining_seconds"], 0.0)
+        self.assertEqual(pr["cooldown_reason"], "")
+        self.assertIsNone(pr["retry_token"])

@@ -3184,8 +3184,7 @@ def retry_scholar_record_providers(
                 else:
                     state.is_retryable = False
                     state.cooldown_reason = ""
-                    if not outcome_retryable:
-                        state.next_retry_at = None
+                    state.next_retry_at = None
             state.save()
             final_meta = _serialize_retry_state(state, now=done_now)
 
