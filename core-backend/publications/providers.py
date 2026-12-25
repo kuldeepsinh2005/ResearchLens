@@ -265,6 +265,9 @@ def _record_provider_event(
     message: str | None = None,
     cooldown_reason: str = "",
     retry_after_seconds_override: float | None = None,
+    auth_enabled: bool | None = None,
+    rate_limit_remaining: Any = None,
+    rate_limit_reset_seconds: float | None = None,
 ) -> None:
     structured_outcome, retryable = _classify_provider_outcome(
         outcome=outcome,
@@ -319,9 +322,18 @@ def _record_provider_event(
         f"retry_attempt={retry_attempt}",
         f"retry_deferred={str(retry_deferred).lower()}",
     ]
+    if auth_enabled is not None:
+        parts.append(f"auth_enabled={str(auth_enabled).lower()}")
     if status_code == 429:
         parts.append(f"retry_after={retry_after or 'none'}")
         parts.append(f"retry_after_action={retry_after_action}")
+        parts.append(f"rate_limit_reason={cooldown_reason or 'unknown'}")
+        parts.append(
+            f"rate_limit_remaining={rate_limit_remaining if rate_limit_remaining is not None else 'none'}"
+        )
+        parts.append(
+            f"reset_seconds={rate_limit_reset_seconds if rate_limit_reset_seconds is not None else 'none'}"
+        )
 
     log_fn = logger.warning if outcome == "failed" else logger.info
     log_fn(" ".join(parts))
@@ -731,10 +743,17 @@ class OpenAlexClient:
         self.timeout = timeout
         self._http_client = http_client
 
+    def _api_key(self) -> str:
+        return (getattr(settings, "OPENALEX_API_KEY", "") or "").strip()
+
     def _headers(self) -> dict[str, str]:
         mailto = getattr(settings, "OPENALEX_MAILTO", "") or ""
         ua = f"ResearchLens/1.0 (mailto:{mailto})" if mailto else "ResearchLens/1.0"
-        return {"User-Agent": ua, "Accept": "application/json"}
+        headers = {"User-Agent": ua, "Accept": "application/json"}
+        api_key = self._api_key()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return headers
 
     def search(
         self,
@@ -815,6 +834,9 @@ class OpenAlexClient:
                 message=info["message"],
                 cooldown_reason=info["cooldown_reason"],
                 retry_after_seconds_override=info["retry_after_seconds"],
+                auth_enabled=bool(self._api_key()),
+                rate_limit_remaining=info.get("rate_limit_remaining"),
+                rate_limit_reset_seconds=info.get("rate_limit_reset_seconds"),
             )
             return [], info["message"]
         if response.status_code >= 400:

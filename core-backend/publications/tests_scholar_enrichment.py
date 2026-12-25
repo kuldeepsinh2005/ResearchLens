@@ -1798,3 +1798,72 @@ class ScholarMetadataEnrichmentTests(TestCase):
         state = EnrichmentRetryState.objects.get(provider="OPENALEX")
         self.assertFalse(state.is_retryable)
         self.assertIsNone(state.next_retry_at)
+
+    @patch("publications.providers.httpx.Client")
+    def test_openalex_api_key_header_isolation_and_no_secret_exposure(self, mock_client_cls):
+        from django.test import override_settings
+        from publications.providers import CrossrefClient, OpenAlexClient
+
+        secret_key = "test-openalex-secret-key-do-not-leak"
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.__exit__.return_value = False
+        mock_client_cls.return_value = mock_client
+
+        # 1. With API key configured: Bearer header sent, mailto preserved, key NEVER leaked
+        rate_resp = MagicMock(
+            status_code=429,
+            headers={"X-RateLimit-Reset": "3600", "X-RateLimit-Remaining": "0"},
+        )
+        rate_resp.json.return_value = {"reason": "daily_budget"}
+        mock_client.get.return_value = rate_resp
+
+        with override_settings(
+            OPENALEX_API_KEY=secret_key,
+            OPENALEX_MAILTO="faculty@ddu.ac.in",
+        ), self.assertLogs("publications.providers", level="INFO") as prov_logs:
+            oa_headers = OpenAlexClient()._headers()
+            cr_headers = CrossrefClient()._headers()
+            self.assertEqual(oa_headers.get("Authorization"), f"Bearer {secret_key}")
+            self.assertIn("mailto:faculty@ddu.ac.in", oa_headers["User-Agent"])
+            self.assertNotIn("Authorization", cr_headers)
+
+            res = self.client.post(
+                "/api/v1/discovery/enrich/",
+                {"records": [{"title": "API Key Isolation Paper", "authors": ["Alice Patel"]}]},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 200)
+
+        joined_logs = "\n".join(prov_logs.output)
+        self.assertNotIn(secret_key, joined_logs)
+        self.assertNotIn(secret_key, str(res.data))
+        self.assertIn("auth_enabled=true", joined_logs)
+        self.assertIn("rate_limit_reason=DAILY_BUDGET_EXHAUSTED", joined_logs)
+        self.assertIn("rate_limit_remaining=0", joined_logs)
+        self.assertIn("reset_seconds=3600.0", joined_logs)
+
+        # Verify request-scoped HTTP client reuse sends Authorization to OpenAlex ONLY
+        oa_client_calls = [
+            c
+            for c in mock_client_cls.call_args_list
+            if "Authorization" in (c.kwargs.get("headers") or {})
+        ]
+        cr_client_calls = [
+            c
+            for c in mock_client_cls.call_args_list
+            if "Authorization" not in (c.kwargs.get("headers") or {})
+        ]
+        self.assertEqual(len(oa_client_calls), 1)
+        self.assertEqual(len(cr_client_calls), 1)
+
+        # 2. Without API key: no Authorization header, mailto still sent, auth_enabled=false
+        with override_settings(
+            OPENALEX_API_KEY="",
+            OPENALEX_MAILTO="faculty@ddu.ac.in",
+        ), self.assertLogs("publications.providers", level="INFO") as no_key_logs:
+            oa_headers_no_key = OpenAlexClient()._headers()
+            self.assertNotIn("Authorization", oa_headers_no_key)
+            self.assertIn("mailto:faculty@ddu.ac.in", oa_headers_no_key["User-Agent"])
+            OpenAlexClient().search(query="No Key Search")
+        self.assertIn("auth_enabled=false", "\n".join(no_key_logs.output))
