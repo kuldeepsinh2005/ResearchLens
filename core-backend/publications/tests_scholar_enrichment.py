@@ -2104,3 +2104,69 @@ class ScholarMetadataEnrichmentTests(TestCase):
         self.assertEqual(pr["cooldown_remaining_seconds"], 0.0)
         self.assertEqual(pr["cooldown_reason"], "")
         self.assertIsNone(pr["retry_token"])
+
+    def test_manual_publication_year_workflow_validation_and_provenance(self):
+        base_rec = {
+            "title": "Manual Year Verification Paper",
+            "authors": ["Alice Patel"],
+            "publication_year": None,
+            "metadata_source": MetadataSource.GOOGLE_SCHOLAR,
+        }
+
+        # 1. Missing year is flagged as invalid in preview and blocked on import
+        prev_missing = self.client.post(
+            "/api/v1/discovery/preview/", {"records": [base_rec]}, format="json"
+        )
+        self.assertEqual(prev_missing.status_code, 200)
+        self.assertTrue(
+            any("publication_year" in e for e in prev_missing.data["items"][0]["errors"])
+        )
+        imp_missing = self.client.post(
+            "/api/v1/discovery/import/",
+            {"records": [base_rec], "author_positions": {"0": 1}},
+            format="json",
+        )
+        self.assertEqual(imp_missing.status_code, 200)
+        self.assertEqual(imp_missing.data["created_publications"], 0)
+
+        # 2. Invalid manual years remain blocked on backend even if frontend validation is bypassed
+        for bad_year in (0, -2024, 2024.5, "abc", True, ""):
+            bad_rec = {**base_rec, "publication_year": bad_year}
+            imp_bad = self.client.post(
+                "/api/v1/discovery/import/",
+                {"records": [bad_rec], "author_positions": {"0": 1}},
+                format="json",
+            )
+            self.assertEqual(imp_bad.status_code, 200)
+            self.assertEqual(imp_bad.data["created_publications"], 0)
+        self.assertEqual(Publication.objects.count(), 0)
+
+        # 3. Valid manual year clears missing-year validation and imports with GOOGLE_SCHOLAR provenance
+        valid_rec = {**base_rec, "publication_year": 2023}
+        prev_valid = self.client.post(
+            "/api/v1/discovery/preview/", {"records": [valid_rec]}, format="json"
+        )
+        self.assertEqual(prev_valid.status_code, 200)
+        self.assertEqual(prev_valid.data["items"][0]["errors"], [])
+        self.assertEqual(prev_valid.data["items"][0]["classification"], "NEW")
+
+        imp_valid = self.client.post(
+            "/api/v1/discovery/import/",
+            {"records": [valid_rec], "author_positions": {"0": 1}},
+            format="json",
+        )
+        self.assertEqual(imp_valid.status_code, 200)
+        self.assertEqual(imp_valid.data["created_publications"], 1)
+        pub = Publication.objects.get()
+        self.assertEqual(pub.publication_year, 2023)
+        self.assertEqual(pub.metadata_source, MetadataSource.GOOGLE_SCHOLAR)
+
+        # 4. Other missing required metadata (title) continues blocking import even with a valid year
+        no_title_rec = {"title": "", "authors": ["Alice Patel"], "publication_year": 2023}
+        imp_no_title = self.client.post(
+            "/api/v1/discovery/import/",
+            {"records": [no_title_rec], "author_positions": {"0": 1}},
+            format="json",
+        )
+        self.assertEqual(imp_no_title.status_code, 200)
+        self.assertEqual(imp_no_title.data["created_publications"], 0)

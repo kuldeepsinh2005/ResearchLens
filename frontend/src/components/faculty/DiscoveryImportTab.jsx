@@ -222,6 +222,9 @@ export default function DiscoveryImportTab({ onImported }) {
   const [enrichRetryErrors, setEnrichRetryErrors] = useState({});
   const [enrichRejectedKeys, setEnrichRejectedKeys] = useState({});
   const [enrichAcceptedIndices, setEnrichAcceptedIndices] = useState({});
+  const [manualYearDrafts, setManualYearDrafts] = useState({});
+  const [manualYearErrors, setManualYearErrors] = useState({});
+  const [manualYearByIdx, setManualYearByIdx] = useState({});
   const [cooldownNowMs, setCooldownNowMs] = useState(() => Date.now());
 
   // Tick every second only while at least one retryable failed provider has an active cooldown.
@@ -365,6 +368,9 @@ export default function DiscoveryImportTab({ onImported }) {
     setEnrichRetryErrors({});
     setEnrichRejectedKeys({});
     setEnrichAcceptedIndices({});
+    setManualYearDrafts({});
+    setManualYearErrors({});
+    setManualYearByIdx({});
     setPreviewPage(1);
     setCoveragePage(1);
   };
@@ -431,6 +437,9 @@ export default function DiscoveryImportTab({ onImported }) {
       setEnrichRetryErrors({});
       setEnrichRejectedKeys({});
       setEnrichAcceptedIndices({});
+      setManualYearDrafts({});
+      setManualYearErrors({});
+      setManualYearByIdx({});
       setPreviewPage(1);
     } catch (err) {
       setError(err.message || "Preview failed.");
@@ -560,6 +569,23 @@ export default function DiscoveryImportTab({ onImported }) {
         return next;
       });
       setEnrichAcceptedIndices((prev) => ({ ...prev, [itemIndex]: true }));
+      if (suggestion.fillable_fields.publication_year !== undefined) {
+        setManualYearDrafts((prev) => {
+          const next = { ...prev };
+          delete next[itemIndex];
+          return next;
+        });
+        setManualYearErrors((prev) => {
+          const next = { ...prev };
+          delete next[itemIndex];
+          return next;
+        });
+        setManualYearByIdx((prev) => {
+          const next = { ...prev };
+          delete next[itemIndex];
+          return next;
+        });
+      }
       setEnrichStatusMsg(
         `Applied accepted metadata to Item #${itemIndex + 1} (provenance preserved as GOOGLE_SCHOLAR) and re-checked duplicates.`
       );
@@ -725,8 +751,181 @@ export default function DiscoveryImportTab({ onImported }) {
     }
   };
 
+  const parseStrictManualYear = (raw) => {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) return { valid: false, value: null, error: "Enter a publication year." };
+    if (!/^\d+$/.test(trimmed)) {
+      return {
+        valid: false,
+        value: null,
+        error: "Publication year must be a positive integer (>= 1).",
+      };
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      return {
+        valid: false,
+        value: null,
+        error: "Publication year must be a positive integer (>= 1).",
+      };
+    }
+    return { valid: true, value: parsed, error: "" };
+  };
+
+  const handleManualYearInputChange = (itemIndex, rawValue) => {
+    setManualYearDrafts((prev) => ({ ...prev, [itemIndex]: rawValue }));
+    const trimmed = String(rawValue ?? "").trim();
+    if (!trimmed) {
+      setManualYearErrors((prev) => {
+        const next = { ...prev };
+        delete next[itemIndex];
+        return next;
+      });
+      return;
+    }
+    const check = parseStrictManualYear(rawValue);
+    setManualYearErrors((prev) => {
+      const next = { ...prev };
+      if (check.valid) delete next[itemIndex];
+      else next[itemIndex] = check.error;
+      return next;
+    });
+  };
+
+  const getAppliedYearString = (itemIndex) => {
+    const rec =
+      (enrichedRecords && enrichedRecords[itemIndex]) ||
+      previewData?.items?.find((it) => it.index === itemIndex)?.record;
+    const yr = parseValidYear(rec?.publication_year);
+    return yr !== null ? String(yr) : "";
+  };
+
+  const isManualYearDirty = (itemIndex) => {
+    if (!Object.prototype.hasOwnProperty.call(manualYearDrafts, itemIndex)) {
+      return false;
+    }
+    const draftTrimmed = String(manualYearDrafts[itemIndex] ?? "").trim();
+    return draftTrimmed !== getAppliedYearString(itemIndex);
+  };
+
+  const handleApplyManualYear = async (itemIndex) => {
+    if (!previewData?.items?.length) return;
+    const raw = manualYearDrafts[itemIndex];
+    const check = parseStrictManualYear(raw);
+    if (!check.valid) {
+      setManualYearErrors((prev) => ({ ...prev, [itemIndex]: check.error }));
+      return;
+    }
+    const currentRecords =
+      enrichedRecords || previewData.items.map((item) => ({ ...(item.record || {}) }));
+    const nextRecords = currentRecords.map((rec, i) => {
+      if (i !== itemIndex) return rec;
+      return {
+        ...rec,
+        publication_year: check.value,
+        metadata_source: rec.metadata_source || "GOOGLE_SCHOLAR",
+      };
+    });
+
+    setEnrichLoading(true);
+    setEnrichError("");
+    try {
+      const rePreview = await discoveryApi.preview({ records: nextRecords });
+      setEnrichedRecords(nextRecords);
+      setPreviewData(rePreview);
+      setManualYearByIdx((prev) => ({ ...prev, [itemIndex]: true }));
+      setManualYearDrafts((prev) => {
+        const next = { ...prev };
+        delete next[itemIndex];
+        return next;
+      });
+      setManualYearErrors((prev) => {
+        const next = { ...prev };
+        delete next[itemIndex];
+        return next;
+      });
+      const idxKey = String(itemIndex);
+      setConfirmedMatches((m) => {
+        const next = { ...m };
+        delete next[idxKey];
+        return next;
+      });
+      setAuthorPositions((p) => {
+        const next = { ...p };
+        delete next[idxKey];
+        return next;
+      });
+      setEnrichStatusMsg(
+        `Applied manually entered year (${check.value}) to Item #${itemIndex + 1} (provenance preserved as GOOGLE_SCHOLAR) and re-validated.`
+      );
+    } catch (err) {
+      setEnrichError(err.message || "Failed to re-preview record after setting publication year.");
+    } finally {
+      setEnrichLoading(false);
+    }
+  };
+
+  const handleClearManualYear = async (itemIndex) => {
+    if (!previewData?.items?.length) return;
+    const currentRecords =
+      enrichedRecords || previewData.items.map((item) => ({ ...(item.record || {}) }));
+    const nextRecords = currentRecords.map((rec, i) => {
+      if (i !== itemIndex) return rec;
+      return {
+        ...rec,
+        publication_year: null,
+        metadata_source: rec.metadata_source || "GOOGLE_SCHOLAR",
+      };
+    });
+
+    setEnrichLoading(true);
+    setEnrichError("");
+    try {
+      const rePreview = await discoveryApi.preview({ records: nextRecords });
+      setEnrichedRecords(nextRecords);
+      setPreviewData(rePreview);
+      setManualYearDrafts((prev) => {
+        const next = { ...prev };
+        delete next[itemIndex];
+        return next;
+      });
+      setManualYearErrors((prev) => {
+        const next = { ...prev };
+        delete next[itemIndex];
+        return next;
+      });
+      setManualYearByIdx((prev) => {
+        const next = { ...prev };
+        delete next[itemIndex];
+        return next;
+      });
+      setEnrichStatusMsg(
+        `Cleared manual publication year on Item #${itemIndex + 1}; missing-year validation restored.`
+      );
+    } catch (err) {
+      setEnrichError(err.message || "Failed to re-preview record after clearing publication year.");
+    } finally {
+      setEnrichLoading(false);
+    }
+  };
+
   const handleImport = async () => {
     setError("");
+    const invalidYearEntries = Object.entries(manualYearErrors).filter(([, msg]) => Boolean(msg));
+    if (invalidYearEntries.length > 0) {
+      const [badIdx, badMsg] = invalidYearEntries[0];
+      setError(`Item #${Number(badIdx) + 1}: ${badMsg}`);
+      return;
+    }
+    const dirtyYearIndex = Object.keys(manualYearDrafts)
+      .map(Number)
+      .find((idx) => isManualYearDirty(idx));
+    if (dirtyYearIndex !== undefined) {
+      setError(
+        `Item #${dirtyYearIndex + 1}: You have an unapplied publication year change. Click Apply Year before importing.`
+      );
+      return;
+    }
     setLoading(true);
     try {
       const payload = enrichedRecords ? { records: enrichedRecords } : buildPayload();
@@ -1556,9 +1755,80 @@ export default function DiscoveryImportTab({ onImported }) {
                     </div>
                   )}
 
-                  {missingYear && (
-                    <div className="text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded px-2.5 py-1.5">
-                      Missing required publication year — this record cannot be imported until a valid year is recovered.
+                  {(missingYear || manualYearByIdx[item.index]) && (
+                    <div
+                      className={`text-xs rounded px-2.5 py-2 space-y-1.5 border ${
+                        missingYear
+                          ? "text-rose-800 bg-rose-50 border-rose-200"
+                          : "text-emerald-900 bg-emerald-50 border-emerald-200"
+                      }`}
+                    >
+                      <div>
+                        {missingYear
+                          ? "Missing required publication year — recover it via enrichment or enter a verified year manually to import."
+                          : `Publication year set manually (${item.record?.publication_year}) — provenance preserved as GOOGLE_SCHOLAR.`}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label
+                          htmlFor={`manual-year-${item.index}`}
+                          className="font-medium text-slate-800"
+                        >
+                          Publication Year
+                        </label>
+                        <input
+                          id={`manual-year-${item.index}`}
+                          type="text"
+                          inputMode="numeric"
+                          placeholder="e.g. 2024"
+                          disabled={enrichLoading}
+                          value={
+                            manualYearDrafts[item.index] !== undefined
+                              ? manualYearDrafts[item.index]
+                              : item.record?.publication_year ?? ""
+                          }
+                          onChange={(e) =>
+                            handleManualYearInputChange(item.index, e.target.value)
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleApplyManualYear(item.index);
+                            }
+                          }}
+                          className="w-28 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
+                        />
+                        <button
+                          type="button"
+                          disabled={enrichLoading || Boolean(manualYearErrors[item.index])}
+                          onClick={() => handleApplyManualYear(item.index)}
+                          className="rounded bg-slate-800 text-white px-2.5 py-1 text-[11px] font-medium hover:bg-slate-900 disabled:opacity-50"
+                        >
+                          Apply Year
+                        </button>
+                        {manualYearByIdx[item.index] && (
+                          <button
+                            type="button"
+                            disabled={enrichLoading}
+                            onClick={() => handleClearManualYear(item.index)}
+                            className="rounded border border-slate-300 bg-white text-slate-700 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-50 disabled:opacity-50"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                      {manualYearErrors[item.index] ? (
+                        <div className="text-rose-700 font-medium">
+                          {manualYearErrors[item.index]}
+                        </div>
+                      ) : isManualYearDirty(item.index) ? (
+                        <div className="text-amber-900 font-medium">
+                          You have an unapplied publication year change. Click Apply Year before importing
+                          {manualYearByIdx[item.index] &&
+                          !String(manualYearDrafts[item.index] ?? "").trim()
+                            ? " (or click Clear to remove it)."
+                            : "."}
+                        </div>
+                      ) : null}
                     </div>
                   )}
 
