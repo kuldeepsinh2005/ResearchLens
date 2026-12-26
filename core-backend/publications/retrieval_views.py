@@ -11,8 +11,10 @@ from faculty.serializers import PublicFacultySerializer
 
 from .embedding_client import EmbeddingClientError
 from .retrieval import (
+    search_faculty_hybrid,
     search_faculty_vector,
     search_publications_fts,
+    search_publications_hybrid,
     search_publications_vector,
     validate_retrieval_params,
 )
@@ -124,6 +126,88 @@ class FacultyVectorSearchView(APIView):
                         "distance": item["distance"],
                     }
                     for item in rows
+                ],
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PublicationHybridSearchView(APIView):
+    """Public read-only hybrid (FTS + pgvector + RRF) search across visible publications."""
+
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        query, limit = validate_retrieval_params(
+            request.query_params.get("q"),
+            request.query_params.get("limit"),
+        )
+        payload = search_publications_hybrid(query, limit=limit)
+        results = payload["results"]
+        return Response(
+            {
+                "query": payload["query"],
+                "method": payload["method"],
+                "rrf_k": payload["rrf_k"],
+                "model": payload["model"],
+                "degraded": payload["degraded"],
+                "warnings": payload["warnings"],
+                "count": len(results),
+                "limit": limit,
+                "results": [
+                    {
+                        "rank": item["rank"],
+                        "id": item["id"],
+                        "rrf_score": item["rrf_score"],
+                        "sources": item["sources"],
+                        "source_ranks": item["source_ranks"],
+                        "fts_score": item["fts_score"],
+                        "vector_similarity": item["vector_similarity"],
+                        "vector_distance": item["vector_distance"],
+                        "publication": PublicPublicationSerializer(item["publication"]).data,
+                    }
+                    for item in results
+                ],
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class FacultyHybridSearchView(APIView):
+    """Public read-only hybrid (FTS + pgvector + RRF) search across active faculty profiles."""
+
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        query, limit = validate_retrieval_params(
+            request.query_params.get("q"),
+            request.query_params.get("limit"),
+        )
+        payload = search_faculty_hybrid(query, limit=limit)
+        results = payload["results"]
+        return Response(
+            {
+                "query": payload["query"],
+                "method": payload["method"],
+                "rrf_k": payload["rrf_k"],
+                "model": payload["model"],
+                "degraded": payload["degraded"],
+                "warnings": payload["warnings"],
+                "count": len(results),
+                "limit": limit,
+                "results": [
+                    {
+                        "rank": item["rank"],
+                        "id": item["id"],
+                        "rrf_score": item["rrf_score"],
+                        "sources": item["sources"],
+                        "source_ranks": item["source_ranks"],
+                        "fts_score": item["fts_score"],
+                        "vector_similarity": item["vector_similarity"],
+                        "vector_distance": item["vector_distance"],
+                        "faculty": PublicFacultySerializer(item["faculty"]).data,
+                    }
+                    for item in results
                 ],
             },
             status=status.HTTP_200_OK,

@@ -416,3 +416,228 @@ class RetrievalTests(TestCase):
         # Existing public list APIs unaffected
         self.assertEqual(self.client.get("/api/v1/publications/").status_code, 200)
         self.assertEqual(self.client.get("/api/v1/faculty/").status_code, 200)
+
+
+@override_settings(EMBEDDING_MODEL=MODEL_NAME, EMBEDDING_DIMENSIONS=EXPECTED_EMBEDDING_DIMENSIONS)
+class HybridRetrievalTests(TestCase):
+    """Tests RRF fusion math, publication/faculty hybrid endpoints, visibility, and partial failures."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.dept_active = Department.objects.create(code="CE", name="Computer Engineering", is_active=True)
+        self.dept_inactive = Department.objects.create(code="OLD", name="Inactive Dept", is_active=False)
+
+        self.user_a = User.objects.create_user(email="a@ddu.ac.in", password="StrongPassword123!", role=UserRole.FACULTY)
+        self.user_b = User.objects.create_user(email="b@ddu.ac.in", password="StrongPassword123!", role=UserRole.FACULTY)
+        self.user_c = User.objects.create_user(email="c@ddu.ac.in", password="StrongPassword123!", role=UserRole.FACULTY)
+        self.user_inact = User.objects.create_user(email="in@ddu.ac.in", password="StrongPassword123!", role=UserRole.FACULTY, is_active=False)
+
+        self.fac_crypto = FacultyProfile.objects.create(
+            user=self.user_a,
+            department=self.dept_active,
+            full_name="Dr. Crypto Expert",
+            designation="Associate Professor",
+            qualifications="Ph.D",
+            research_interests="cryptography, network security",
+            institutional_email="crypto.secret@ddu.ac.in",
+            is_active=True,
+        )
+        self.fac_no_interests = FacultyProfile.objects.create(
+            user=self.user_b,
+            department=self.dept_active,
+            full_name="Prof. Generic Faculty",
+            designation="Assistant Professor",
+            qualifications=None,
+            research_interests=None,
+            is_active=True,
+        )
+        self.fac_inactive_user = FacultyProfile.objects.create(
+            user=self.user_inact,
+            department=self.dept_active,
+            full_name="Dr. Inactive Crypto",
+            designation="Professor",
+            research_interests="cryptography",
+            is_active=True,
+        )
+        self.fac_inactive_dept = FacultyProfile.objects.create(
+            user=self.user_c,
+            department=self.dept_inactive,
+            full_name="Dr. Old Dept Crypto",
+            designation="Professor",
+            research_interests="cryptography",
+            is_active=True,
+        )
+
+        FacultyEmbedding.objects.create(
+            faculty=self.fac_crypto, embedding=_mixed_vector(0.8, 0.6), model_name=MODEL_NAME, content_hash="1" * 64
+        )
+        # Even if generic faculty happened to have a closer vector, lexical + RRF boosts exact match
+        FacultyEmbedding.objects.create(
+            faculty=self.fac_no_interests, embedding=_basis_vector(0), model_name=MODEL_NAME, content_hash="2" * 64
+        )
+        FacultyEmbedding.objects.create(
+            faculty=self.fac_inactive_user, embedding=_basis_vector(0), model_name=MODEL_NAME, content_hash="3" * 64
+        )
+        FacultyEmbedding.objects.create(
+            faculty=self.fac_inactive_dept, embedding=_basis_vector(0), model_name=MODEL_NAME, content_hash="4" * 64
+        )
+
+        self.pub_both = Publication.objects.create(
+            title="Keystroke Dynamics for Bot Detection",
+            abstract="Detects automated scripts via typing speed.",
+            keywords=["Bot Detection", "Biometrics"],
+            publication_year=2025,
+        )
+        self.pub_fts_only = Publication.objects.create(
+            title="Trajectories for Bot Detection",
+            abstract="Mouse movement classification.",
+            publication_year=2024,
+        )
+        self.pub_vec_only = Publication.objects.create(
+            title="Unrelated Survey Paper",
+            abstract="General overview.",
+            publication_year=2023,
+        )
+        self.pub_hidden = Publication.objects.create(
+            title="Hidden Bot Detection Paper",
+            abstract="Should never leak.",
+            publication_year=2025,
+        )
+
+        for p in (self.pub_both, self.pub_fts_only, self.pub_vec_only):
+            PublicationAuthor.objects.create(
+                publication=p,
+                faculty=self.fac_crypto,
+                author_name="Crypto Expert",
+                author_position=1,
+                approval_status=ApprovalStatus.APPROVED,
+                is_removed=False,
+            )
+        PublicationAuthor.objects.create(
+            publication=self.pub_hidden,
+            faculty=self.fac_crypto,
+            author_name="Crypto Expert",
+            author_position=1,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=False,
+        )
+
+        PublicationEmbedding.objects.create(
+            publication=self.pub_both, embedding=_basis_vector(0), model_name=MODEL_NAME, content_hash="a" * 64
+        )
+        PublicationEmbedding.objects.create(
+            publication=self.pub_vec_only, embedding=_mixed_vector(0.8, 0.6), model_name=MODEL_NAME, content_hash="b" * 64
+        )
+        PublicationEmbedding.objects.create(
+            publication=self.pub_hidden, embedding=_basis_vector(0), model_name=MODEL_NAME, content_hash="c" * 64
+        )
+
+    def test_reciprocal_rank_fusion_math_dedup_ties_and_empty(self):
+        from .retrieval import RRF_K, reciprocal_rank_fusion
+
+        class _Obj:
+            def __init__(self, oid):
+                self.id = oid
+
+        a, b, c = _Obj("aaa"), _Obj("bbb"), _Obj("ccc")
+        fused = reciprocal_rank_fusion(
+            {
+                "fts": [{"publication": a, "score": 1.0}, {"publication": a, "score": 0.9}, {"publication": b, "score": 0.5}],
+                "vector": [{"publication": b, "similarity": 0.9, "distance": 0.1}, {"publication": a, "similarity": 0.8, "distance": 0.2}, {"publication": c, "similarity": 0.7, "distance": 0.3}],
+            },
+            entity_key="publication",
+            k=RRF_K,
+            limit=10,
+        )
+        self.assertEqual([r["id"] for r in fused], ["aaa", "bbb", "ccc"])
+        self.assertEqual([r["rank"] for r in fused], [1, 2, 3])
+        # a: rank 1 in fts, rank 2 in vector
+        expected_a = round(1 / (60 + 1) + 1 / (60 + 2), 6)
+        self.assertEqual(fused[0]["rrf_score"], expected_a)
+        self.assertEqual(fused[0]["sources"], ["fts", "vector"])
+        self.assertEqual(fused[0]["source_ranks"], {"fts": 1, "vector": 2})
+        # c: vector only at rank 3
+        self.assertEqual(fused[2]["rrf_score"], round(1 / (60 + 3), 6))
+        self.assertEqual(fused[2]["sources"], ["vector"])
+        # Empty lists
+        self.assertEqual(reciprocal_rank_fusion({"fts": [], "vector": []}, entity_key="publication"), [])
+
+    def test_publication_hybrid_endpoint_combines_sources_and_enforces_visibility(self):
+        with patch(
+            "publications.retrieval.generate_embeddings",
+            return_value={
+                "model": MODEL_NAME,
+                "dimensions": EXPECTED_EMBEDDING_DIMENSIONS,
+                "embeddings": [_basis_vector(0)],
+            },
+        ):
+            res = self.client.get("/api/v1/publications/search/hybrid/", {"q": "Bot Detection", "limit": 5})
+
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["method"], "hybrid")
+        self.assertEqual(res.data["rrf_k"], 60)
+        self.assertFalse(res.data["degraded"])
+        self.assertEqual(res.data["warnings"], [])
+
+        results = res.data["results"]
+        ids = [r["id"] for r in results]
+        # pub_both appears in both FTS and vector -> must rank #1
+        self.assertEqual(ids[0], str(self.pub_both.id))
+        self.assertEqual(results[0]["sources"], ["fts", "vector"])
+        self.assertEqual(results[0]["rank"], 1)
+        # pub_fts_only remains eligible
+        self.assertIn(str(self.pub_fts_only.id), ids)
+        # Hidden publication never leaks
+        self.assertNotIn(str(self.pub_hidden.id), ids)
+        # Raw embedding never exposed
+        self.assertNotIn("embedding", results[0])
+        self.assertNotIn("embedding", results[0]["publication"])
+
+    def test_publication_hybrid_graceful_degradation_when_nlp_unavailable(self):
+        with patch(
+            "publications.retrieval.generate_embeddings",
+            side_effect=EmbeddingClientError("NLP down", code="connection_error"),
+        ):
+            res = self.client.get("/api/v1/publications/search/hybrid/", {"q": "Bot Detection"})
+
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.data["degraded"])
+        self.assertEqual(len(res.data["warnings"]), 1)
+        ids = [r["id"] for r in res.data["results"]]
+        self.assertIn(str(self.pub_both.id), ids)
+        self.assertIn(str(self.pub_fts_only.id), ids)
+        for item in res.data["results"]:
+            self.assertEqual(item["sources"], ["fts"])
+
+    def test_faculty_hybrid_boosts_lexical_match_enforces_visibility_and_privacy(self):
+        with patch(
+            "publications.retrieval.generate_embeddings",
+            return_value={
+                "model": MODEL_NAME,
+                "dimensions": EXPECTED_EMBEDDING_DIMENSIONS,
+                "embeddings": [_basis_vector(0)],
+            },
+        ):
+            res = self.client.get("/api/v1/faculty/search/hybrid/", {"q": "cryptography", "limit": 5})
+
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["method"], "hybrid")
+        self.assertFalse(res.data["degraded"])
+        results = res.data["results"]
+        ids = [r["id"] for r in results]
+        # Exact research_interests match (both FTS & vector) beats vector-only null-interest faculty
+        self.assertEqual(ids[0], str(self.fac_crypto.id))
+        self.assertEqual(results[0]["sources"], ["fts", "vector"])
+        # Inactive user / department excluded
+        self.assertNotIn(str(self.fac_inactive_user.id), ids)
+        self.assertNotIn(str(self.fac_inactive_dept.id), ids)
+        # Private fields never exposed
+        self.assertNotIn("institutional_email", results[0]["faculty"])
+        self.assertNotIn("embedding", results[0])
+
+    def test_hybrid_validation_rejects_invalid_params(self):
+        self.assertEqual(self.client.get("/api/v1/publications/search/hybrid/").status_code, 400)
+        self.assertEqual(self.client.get("/api/v1/publications/search/hybrid/", {"q": "   "}).status_code, 400)
+        self.assertEqual(self.client.get("/api/v1/publications/search/hybrid/", {"q": "a" * 501}).status_code, 400)
+        self.assertEqual(self.client.get("/api/v1/publications/search/hybrid/", {"q": "ai", "limit": 0}).status_code, 400)
+        self.assertEqual(self.client.get("/api/v1/faculty/search/hybrid/", {"q": "ai", "limit": 51}).status_code, 400)

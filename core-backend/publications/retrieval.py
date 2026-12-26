@@ -30,6 +30,90 @@ MAX_RETRIEVAL_LIMIT = 50
 MAX_QUERY_LENGTH = 500
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 FTS_CONFIG = "english"
+RRF_K = 60
+
+
+def _candidate_limit(limit: int) -> int:
+    """Bound per-source candidate pool to avoid fetching unnecessarily large lists."""
+    return min(max(limit * 3, 20), MAX_RETRIEVAL_LIMIT)
+
+
+def reciprocal_rank_fusion(
+    ranked_lists: dict[str, list[dict[str, Any]]],
+    *,
+    entity_key: str,
+    k: int = RRF_K,
+    limit: int = DEFAULT_RETRIEVAL_LIMIT,
+) -> list[dict[str, Any]]:
+    """Combine multiple 1-based ranked result lists using standard Reciprocal Rank Fusion.
+
+    RRF_score(d) = sum(1 / (k + rank_i(d))) across all sources containing canonical ID d.
+    Deterministic tie-breaking: (-rrf_score, -num_sources, best_rank, canonical_id).
+    """
+    fused: dict[str, dict[str, Any]] = {}
+
+    for source_name, items in ranked_lists.items():
+        seen_in_source: set[str] = set()
+        rank = 0
+        for item in items:
+            entity = item.get(entity_key)
+            if entity is None:
+                continue
+            canonical_id = str(entity.id)
+            if canonical_id in seen_in_source:
+                continue
+            seen_in_source.add(canonical_id)
+            rank += 1
+
+            entry = fused.get(canonical_id)
+            if entry is None:
+                entry = {
+                    "id": canonical_id,
+                    entity_key: entity,
+                    "rrf_score": 0.0,
+                    "sources": [],
+                    "source_ranks": {},
+                    "fts_score": None,
+                    "vector_similarity": None,
+                    "vector_distance": None,
+                    "_best_rank": rank,
+                }
+                fused[canonical_id] = entry
+
+            entry["rrf_score"] += 1.0 / (k + rank)
+            entry["sources"].append(source_name)
+            entry["source_ranks"][source_name] = rank
+            if rank < entry["_best_rank"]:
+                entry["_best_rank"] = rank
+
+            if "score" in item:
+                entry["fts_score"] = item["score"]
+            if "similarity" in item:
+                entry["vector_similarity"] = item["similarity"]
+            if "distance" in item:
+                entry["vector_distance"] = item["distance"]
+
+    ordered = sorted(
+        fused.values(),
+        key=lambda e: (-round(e["rrf_score"], 12), -len(e["sources"]), e["_best_rank"], e["id"]),
+    )[:limit]
+
+    results: list[dict[str, Any]] = []
+    for final_rank, entry in enumerate(ordered, start=1):
+        results.append(
+            {
+                "rank": final_rank,
+                "id": entry["id"],
+                entity_key: entry[entity_key],
+                "rrf_score": round(entry["rrf_score"], 6),
+                "sources": sorted(entry["sources"]),
+                "source_ranks": entry["source_ranks"],
+                "fts_score": entry["fts_score"],
+                "vector_similarity": entry["vector_similarity"],
+                "vector_distance": entry["vector_distance"],
+            }
+        )
+    return results
 
 
 def _get_configured_model() -> str:
@@ -219,3 +303,116 @@ def search_faculty_vector(
         for profile in qs
     ]
     return results, model_name
+
+
+def _build_faculty_search_vector():
+    """Weighted PostgreSQL SearchVector across public faculty metadata fields."""
+    return (
+        SearchVector("full_name", weight="A", config=FTS_CONFIG)
+        + SearchVector("research_interests", weight="B", config=FTS_CONFIG)
+        + SearchVector("qualifications", weight="C", config=FTS_CONFIG)
+        + SearchVector("designation", weight="D", config=FTS_CONFIG)
+    )
+
+
+def search_faculty_fts(query: str, *, limit: int = DEFAULT_RETRIEVAL_LIMIT) -> list[dict[str, Any]]:
+    """Run weighted PostgreSQL full-text search across active public faculty profiles."""
+    cleaned_query, safe_limit = validate_retrieval_params(query, limit)
+    search_vector = _build_faculty_search_vector()
+    search_query = SearchQuery(cleaned_query, config=FTS_CONFIG, search_type="websearch")
+
+    qs = (
+        get_active_public_faculty_queryset()
+        .annotate(
+            search_vector=search_vector,
+            rank=SearchRank(search_vector, search_query),
+        )
+        .filter(search_vector=search_query)
+        .order_by("-rank", "full_name")[:safe_limit]
+    )
+
+    return [
+        {
+            "faculty": profile,
+            "score": round(float(profile.rank or 0.0), 4),
+        }
+        for profile in qs
+    ]
+
+
+def search_publications_hybrid(
+    query: str, *, limit: int = DEFAULT_RETRIEVAL_LIMIT, k: int = RRF_K
+) -> dict[str, Any]:
+    """Combine publication FTS and vector similarity rankings with Reciprocal Rank Fusion."""
+    cleaned_query, safe_limit = validate_retrieval_params(query, limit)
+    pool_limit = _candidate_limit(safe_limit)
+
+    fts_rows = search_publications_fts(cleaned_query, limit=pool_limit)
+    ranked_lists: dict[str, list[dict[str, Any]]] = {"fts": fts_rows}
+    model_name: str | None = None
+    degraded = False
+    warnings: list[str] = []
+
+    try:
+        vector_rows, model_name = search_publications_vector(cleaned_query, limit=pool_limit)
+        ranked_lists["vector"] = vector_rows
+    except EmbeddingClientError as exc:
+        degraded = True
+        warnings.append(
+            f"Vector retrieval unavailable ({exc.code}); returning FTS results only."
+        )
+
+    fused = reciprocal_rank_fusion(
+        ranked_lists,
+        entity_key="publication",
+        k=k,
+        limit=safe_limit,
+    )
+    return {
+        "query": cleaned_query,
+        "method": "hybrid",
+        "rrf_k": k,
+        "model": model_name,
+        "degraded": degraded,
+        "warnings": warnings,
+        "results": fused,
+    }
+
+
+def search_faculty_hybrid(
+    query: str, *, limit: int = DEFAULT_RETRIEVAL_LIMIT, k: int = RRF_K
+) -> dict[str, Any]:
+    """Combine faculty lexical FTS and vector similarity rankings with Reciprocal Rank Fusion."""
+    cleaned_query, safe_limit = validate_retrieval_params(query, limit)
+    pool_limit = _candidate_limit(safe_limit)
+
+    fts_rows = search_faculty_fts(cleaned_query, limit=pool_limit)
+    ranked_lists: dict[str, list[dict[str, Any]]] = {"fts": fts_rows}
+    model_name: str | None = None
+    degraded = False
+    warnings: list[str] = []
+
+    try:
+        vector_rows, model_name = search_faculty_vector(cleaned_query, limit=pool_limit)
+        ranked_lists["vector"] = vector_rows
+    except EmbeddingClientError as exc:
+        degraded = True
+        warnings.append(
+            f"Vector retrieval unavailable ({exc.code}); returning lexical faculty results only."
+        )
+
+    fused = reciprocal_rank_fusion(
+        ranked_lists,
+        entity_key="faculty",
+        k=k,
+        limit=safe_limit,
+    )
+    return {
+        "query": cleaned_query,
+        "method": "hybrid",
+        "rrf_k": k,
+        "model": model_name,
+        "degraded": degraded,
+        "warnings": warnings,
+        "results": fused,
+    }

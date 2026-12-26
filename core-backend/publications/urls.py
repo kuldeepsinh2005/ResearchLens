@@ -2,7 +2,11 @@
 
 from django.urls import path
 
-from .retrieval_views import PublicationFTSSearchView, PublicationVectorSearchView
+from .retrieval_views import (
+    PublicationFTSSearchView,
+    PublicationHybridSearchView,
+    PublicationVectorSearchView,
+)
 from .views import (
     AdminPublicationAuthorAddView,
     AdminPublicationAuthorAssignView,
@@ -46,6 +50,7 @@ urlpatterns = [
     path("", PublicationListView.as_view(), name="publication-list"),
     path("search/fts/", PublicationFTSSearchView.as_view(), name="publication-search-fts"),
     path("search/vector/", PublicationVectorSearchView.as_view(), name="publication-search-vector"),
+    path("search/hybrid/", PublicationHybridSearchView.as_view(), name="publication-search-hybrid"),
     path("admin/", AdminPublicationListView.as_view(), name="publication-admin-list"),
     path("admin/<uuid:pk>/", AdminPublicationDetailView.as_view(), name="publication-admin-detail"),
     path("admin/<uuid:pk>/authors/add/", AdminPublicationAuthorAddView.as_view(), name="publication-admin-author-add"),

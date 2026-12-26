@@ -81,6 +81,26 @@ This log records architectural and implementation decisions for ResearchLens. Ne
   - Vector avg: `P@3=0.444`, `R@3=1.000`, `MRR=0.917` (strong recall on conceptual queries, noisier tail on exact queries).
 - **Scope boundary:** Hybrid retrieval (RRF), query planning, Ollama Q&A, citation validation, and React assistant UI are deferred to subsequent steps.
 
+## Step 5 Hybrid Retrieval + Reciprocal Rank Fusion (RRF) Notes
+
+- **Endpoints (all read-only, `AllowAny`):**
+  - `GET /api/v1/publications/search/hybrid/?q=<query>&limit=<1..50>` (default `limit=10`).
+  - `GET /api/v1/faculty/search/hybrid/?q=<query>&limit=<1..50>` (default `limit=10`).
+  - Existing `/publications/search/fts/`, `/publications/search/vector/`, and `/faculty/search/vector/` endpoints remain unchanged.
+- **RRF fusion (`reciprocal_rank_fusion` in `publications/retrieval.py`):**
+  - Standard formula `RRF_score(d) = Σ 1 / (k + rank_i(d))` with `RRF_K = 60` and 1-based rankings.
+  - Bounded per-source candidate pool: `min(max(limit * 3, 20), 50)`.
+  - Deduplicates by canonical record UUID, exposes `rank`, `id`, `rrf_score`, `sources`, `source_ranks`, `fts_score`, `vector_similarity`, and `vector_distance`, never raw embedding vectors.
+  - Deterministic tie-breaking: `(-round(rrf_score, 12), -len(sources), best_rank, canonical_id)`.
+- **Faculty lexical + semantic hybrid:** Added `search_faculty_fts()` (`full_name` A, `research_interests` B, `qualifications` C, `designation` D, `english` config, `websearch`) fused with `search_faculty_vector()` via RRF. Did **not** alter `build_faculty_embedding_text()` so existing 24 faculty embeddings remain valid without re-backfill.
+- **Missing faculty metadata:** `19/24` active faculty profiles currently lack `research_interests`; they are NOT excluded from search, and dual-source hits (`sources: ["fts", "vector"]`) naturally score ~2× higher (`~0.0328`) than vector-only tail matches (`~0.0161`).
+- **Partial failure handling:** If FastAPI vector retrieval fails (`EmbeddingClientError`), hybrid endpoints return HTTP `200` with FTS-only results, `degraded: true`, and explicit `warnings` rather than silently omitting vector failures.
+- **Live evaluation (`k=3`):**
+  - Publications (6 queries): FTS `P@3=0.278, R@3=0.667, MRR=0.667` | Vector `P@3=0.444, R@3=1.000, MRR=0.917` | Hybrid `P@3=0.444, R@3=1.000, MRR=0.917` (clear ~2× RRF separation for dual-source matches).
+  - Faculty (4 queries): FTS `P@3=0.417, R@3=0.688, MRR=0.750` | Vector `P@3=0.500, R@3=0.938, MRR=1.000` | Hybrid `P@3=0.500, R@3=0.938, MRR=1.000`.
+- **Known limitations:** `websearch` AND-semantics return empty FTS results for `"cybersecurity and cryptography"` when a faculty profile lists only `"cryptography"`; duplicate publication records remain separate until explicitly merged.
+- **Scope boundary:** Query planning (Step 6), Ollama Q&A, citation validation, and React assistant UI remain deferred.
+
 ## Superseded Proposals
 
 Earlier proposals describing FastAPI with direct read-only PostgreSQL access, asymmetric JWT sharing with FastAPI, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pgvector`, `pg_trgm`, and additional ingestion/provenance tables remain superseded and must not be implemented without explicit approval.
