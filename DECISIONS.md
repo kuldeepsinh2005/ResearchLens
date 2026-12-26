@@ -58,6 +58,15 @@ This log records architectural and implementation decisions for ResearchLens. Ne
 - **Failure reporting & exit codes:** Prints separate Publications/Faculty summaries (`examined`, `generated`, `updated`, `skipped`, `changed_during_processing`, `failed`, `retry_attempts`) with failed IDs/reasons. Returns `0` on clean success, non-zero (`CommandError`) if any record failed. Rerunning retries only missing/outdated/failed/changed records.
 - **Scope boundary:** Automatic embedding synchronization (signals/API hooks/background workers) is **not** included in Step 2; it is reserved for Step 3.
 
+## Step 3 Automatic Embedding Synchronization Notes
+
+- **Mechanism:** `post_save` signal receivers ([publications/signals.py](core-backend/publications/signals.py)) registered in `PublicationsConfig.ready()` scheduling post-commit callbacks via `transaction.on_commit()` into [publications/embedding_sync.py](core-backend/publications/embedding_sync.py).
+- **Why chosen:** Single centralized hook covers DRF views/serializers, `ingestion.py`, `deduplication.py` (both merge workflows), `import_faculty.py`, Django Admin, and direct ORM creates/saves without duplicating sync logic or holding DB transactions open during FastAPI HTTP calls. Zero production `QuerySet.update()`/`bulk_create()`/`bulk_update()` write paths exist for `Publication` or `FacultyProfile`.
+- **Relevant-field & hash gating:** Immediately skips saves whose `update_fields` do not intersect `PUBLICATION_EMBEDDING_FIELDS` (`title`, `abstract`, `keywords`, `venue_name`) or `FACULTY_EMBEDDING_FIELDS` (`full_name`, `designation`, `qualifications`, `research_interests`). Also skips when computed SHA-256 `content_hash` and `model_name` already match the stored embedding.
+- **Duplicate merge handling:** Both Super Admin workflows (`confirm-duplicate/` Duplicate Review Queue and `POST /api/v1/publications/merge/` direct merge) call `merge_publications()`. Clearing `source_pub.doi` does not trigger sync; `source_pub.delete()` removes its embedding via `on_delete=CASCADE` with zero HTTP calls; `target_pub.save()` triggers post-commit sync only if embedding-relevant fields changed.
+- **Failure & concurrency safety:** Rolled-back transactions never fire callbacks. FastAPI failures are caught, logged with record ID/error code, and never fail canonical writes; existing valid embeddings are preserved and can be repaired via `backfill_embeddings`. Captures `expected_hash` at save time and re-verifies under `select_for_update()` before saving so stale callbacks or concurrent edits cannot overwrite newer embeddings.
+- **Scope boundary:** No Redis, Celery, background workers, search/RRF, Ollama, Q&A API, or UI changes.
+
 ## Superseded Proposals
 
 Earlier proposals describing FastAPI with direct read-only PostgreSQL access, asymmetric JWT sharing with FastAPI, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pgvector`, `pg_trgm`, and additional ingestion/provenance tables remain superseded and must not be implemented without explicit approval.

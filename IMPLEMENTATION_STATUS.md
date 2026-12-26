@@ -86,7 +86,8 @@ This status reflects the current repository progress reported on 2026-12-13. Upd
 - **Hybrid Search + LLM Q&A (in progress):**
   - [x] **Step 1 — Embedding Infrastructure & Service Integration (`3bb1029`, corrected in `321078d`):** `pgvector/pgvector:pg16`, `PublicationEmbedding` and `FacultyEmbedding` (`0011_publicationembedding_facultyembedding.py`), `embedding_text.py`, `embedding_client.py`, FastAPI `POST /nlp/embeddings/generate/` + `GET /health/ready/` with `BAAI/bge-small-en-v1.5` (384 dims, cached in `nlp_model_cache:/models`).
   - [x] **Step 2 — Initial Embedding Generation & Backfill:** Added `backfill_embeddings` management command with `--batch-size`, `--publications-only`, `--faculty-only`, `--force`, `--dry-run`, keyset-paginated batching, bounded transient retries, per-record failure isolation, stale-write concurrency protection, and idempotent SHA-256 + model-name checks. Automatic synchronization is **not** included (reserved for Step 3).
-  - [ ] **Steps 3–10:** Automatic embedding synchronization, retrieval, hybrid ranking/RRF, query planning, Ollama Q&A, citation validation, and React assistant UI.
+  - [x] **Step 3 — Automatic Embedding Synchronization:** Added `post_save` + `transaction.on_commit()` synchronization (`publications/embedding_sync.py`, `publications/signals.py`, wired in `PublicationsConfig.ready()`) covering `Publication` and `FacultyProfile` create/update/delete and both Super Admin merge workflows (`confirm-duplicate/` and `POST /api/v1/publications/merge/`). Relevant-field + hash gating, failure isolation, stale-callback protection, and `on_delete=CASCADE` deletion.
+  - [ ] **Steps 4–10:** Retrieval, hybrid ranking/RRF, query planning, Ollama Q&A, citation validation, and React assistant UI.
 
 ## Explicitly deferred
 
