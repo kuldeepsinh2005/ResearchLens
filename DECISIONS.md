@@ -121,6 +121,17 @@ This log records architectural and implementation decisions for ResearchLens. Ne
 - **Temporary conversation context (page-session only):** React in-memory `AssistantProvider` (`frontend/src/context/AssistantContext.jsx`, mounted inside `AuthProvider`) tracks recent messages (max `6`, `500` chars) and referenced publication/faculty UUIDs (max `10` each) across SPA navigation only — zero `localStorage`, `sessionStorage`, cookies, or DB persistence. Automatically clears on logout, login, or account change, and resets on full page refresh. Django `validate_conversation_context()` strictly validates UUIDs/limits/roles (`user`/`assistant`), never treats previous assistant text as authoritative evidence, and independently re-enforces public visibility on every referenced ID.
 - **Scope boundary:** Final Ollama answer generation, streaming, persistent chat history, citation UI, and React assistant UI remain deferred to Step 7+.
 
+## Step 6A Query Planner and Context Validation Corrections Notes
+
+- **Corrections implemented (no schema/migration/FastAPI changes):**
+  - **Faculty analytics classification:** Added `faculty_by_topic` and `total_faculty` metrics using exact DB `.distinct().count()` over active public faculty (`count_faculty_fts()`), fixing `"How many faculty members work on NLP?"` which previously fell through to `total_publications`.
+  - **Exact topic counts:** Added `count_publications_fts()` using PostgreSQL `.distinct().count()` directly (removing the 50-row cap on `publications_by_topic`).
+  - **Malformed role validation:** Checked `isinstance(role, str)` before `frozenset` membership so `role: []`, `{}`, numbers, booleans, `null`, and unsupported strings all return HTTP `400` instead of `500`.
+  - **Consistent year-range filters:** Applied `year`/`year_from`/`year_to` consistently before grouping in `publications_by_year` and in `faculty_publication_count` and `publications_by_topic`.
+  - **Faculty-reference follow-up resolution:** Pronoun-based publication follow-ups (`"What publications have they written?"`) resolve strictly from validated `referenced_faculty_ids` against active public faculty and `APPROVED`/`is_removed=False` associations; without usable faculty references, returns `UNSUPPORTED` + `requires_clarification: true` (never generic retrieval).
+  - **`recent_messages` clarified:** Structured reference IDs are authoritative for resolution; `recent_messages` text is validated and retained only for future Step 7 answer generation and is never parsed as evidence.
+  - **Tighter Ollama fallback validation:** `QUERY_PLANNER_LLM_FALLBACK_ENABLED` remains `False` by default. `validate_and_normalize_plan()` now rejects `ANALYTICS` without an allowlisted metric, `PUBLICATION_EXPLAIN` without ≥1 UUID, `PUBLICATION_COMPARE` without ≥2 UUIDs, discovery without `search_query`, conflicting `year`+`year_from`/`year_to`, and inverted year ranges.
+
 ## Superseded Proposals
 
 Earlier proposals describing FastAPI with direct read-only PostgreSQL access, asymmetric JWT sharing with FastAPI, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pgvector`, `pg_trgm`, and additional ingestion/provenance tables remain superseded and must not be implemented without explicit approval.

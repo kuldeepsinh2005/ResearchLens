@@ -49,10 +49,12 @@ ALLOWED_INTENTS = frozenset(
 ALLOWED_METRICS = frozenset(
     {
         "total_publications",
+        "total_faculty",
         "publications_by_year",
         "publications_in_year",
         "faculty_publication_count",
         "publications_by_topic",
+        "faculty_by_topic",
     }
 )
 
@@ -87,11 +89,26 @@ _UNSUPPORTED_TERMS_RE = re.compile(
     re.IGNORECASE,
 )
 _FACULTY_COUNT_NAME_RE = re.compile(
-    r"how\s+many\s+(?:papers|publications)\s+(?:does|did|has)\s+(.+?)\s+(?:have|publish|published)\??$",
+    r"how\s+many\s+(?:papers|publications)\s+(?:does|did|has)\s+(.+?)\s+"
+    r"(?:have|publish|published)(?:\s+(?:in\s+\d{4}|between\s+\d{4}\s+(?:and|to|-)\s+\d{4}|from\s+\d{4}\s+to\s+\d{4}))?\??$",
     re.IGNORECASE,
 )
 _TOPIC_COUNT_RE = re.compile(
     r"how\s+many\s+(?:papers|publications)\s+(?:are\s+)?(?:about|on|related\s+to|associated\s+with|in)\s+(.+?)\??$",
+    re.IGNORECASE,
+)
+_FACULTY_COUNT_TOPIC_RE = re.compile(
+    r"how\s+many\s+(?:faculty(?:\s+members?)?|professors?|researchers?)\s+"
+    r"(?:work|works|working|research|researches|focus|specialize|specializes)\s+"
+    r"(?:on|in|about)\s+(.+?)\??$",
+    re.IGNORECASE,
+)
+_PRONOUN_FACULTY_PUBS_RE = re.compile(
+    r"(?:\bwhat\s+(?:papers|publications)\s+(?:have|did)\s+they\b|"
+    r"\bshow\s+their\s+(?:papers|publications)\b|"
+    r"\btheir\s+(?:papers|publications|work)\b|"
+    r"\b(?:papers|publications)\s+(?:they\s+)?(?:have\s+)?(?:written|published)\b|"
+    r"\bwhat\s+have\s+they\s+published\b)",
     re.IGNORECASE,
 )
 _LEADING_FILLER_RE = re.compile(
@@ -179,7 +196,7 @@ def validate_conversation_context(raw_context: Any) -> dict[str, Any]:
                 )
             role = msg.get("role")
             content = msg.get("content")
-            if role not in ALLOWED_CONVERSATION_ROLES:
+            if not isinstance(role, str) or role not in ALLOWED_CONVERSATION_ROLES:
                 raise ValidationError(
                     {"recent_messages": f"recent_messages[{idx}].role must be 'user' or 'assistant'."}
                 )
@@ -273,62 +290,90 @@ def _build_plan(
 
 def validate_and_normalize_plan(raw_plan: Any, original_question: str) -> dict[str, Any]:
     """Strictly validate an untrusted (e.g. LLM-suggested) query plan against allowlists."""
-    if not isinstance(raw_plan, dict):
+    def _reject(reason: str) -> dict[str, Any]:
         return _build_plan(
             intent=INTENT_UNSUPPORTED,
             original_question=original_question,
             requires_clarification=True,
             planner_source="ollama_fallback",
-            reason="Model returned a non-object plan.",
+            reason=reason,
         )
+
+    if not isinstance(raw_plan, dict):
+        return _reject("Model returned a non-object plan.")
 
     intent = raw_plan.get("intent")
     if not isinstance(intent, str) or intent not in ALLOWED_INTENTS:
-        return _build_plan(
-            intent=INTENT_UNSUPPORTED,
-            original_question=original_question,
-            requires_clarification=True,
-            planner_source="ollama_fallback",
-            reason="Model returned an unsupported or invalid intent.",
-        )
+        return _reject("Model returned an unsupported or invalid intent.")
 
     raw_query = raw_plan.get("search_query")
-    search_query = (
-        " ".join(raw_query.split()).strip()[:MAX_QUESTION_LENGTH]
-        if isinstance(raw_query, str) and raw_query.strip()
-        else _clean_search_query(original_question)
-    )
+    if raw_query is not None and not isinstance(raw_query, str):
+        return _reject("Model returned a non-string search_query.")
+    search_query = " ".join((raw_query or "").split()).strip()[:MAX_QUESTION_LENGTH]
 
     # Validate filters strictly (year / year_from / year_to / metric only).
     safe_filters: dict[str, Any] = {}
     raw_filters = raw_plan.get("filters")
-    if isinstance(raw_filters, dict):
+    if raw_filters is not None:
+        if not isinstance(raw_filters, dict):
+            return _reject("Model returned invalid filters.")
         for key in ("year", "year_from", "year_to"):
-            val = raw_filters.get(key)
-            if isinstance(val, int) and not isinstance(val, bool) and MIN_YEAR <= val <= MAX_YEAR:
+            if key in raw_filters and raw_filters[key] is not None:
+                val = raw_filters[key]
+                if isinstance(val, bool) or not isinstance(val, int) or not (MIN_YEAR <= val <= MAX_YEAR):
+                    return _reject(f"Model returned invalid filter value for '{key}'.")
                 safe_filters[key] = val
-        metric = raw_filters.get("metric")
-        if isinstance(metric, str) and metric in ALLOWED_METRICS:
+        if "year" in safe_filters and ("year_from" in safe_filters or "year_to" in safe_filters):
+            return _reject("Model returned conflicting year and year-range filters.")
+        if (
+            "year_from" in safe_filters
+            and "year_to" in safe_filters
+            and safe_filters["year_from"] > safe_filters["year_to"]
+        ):
+            return _reject("Model returned an inverted year range.")
+        if "metric" in raw_filters and raw_filters["metric"] is not None:
+            metric = raw_filters["metric"]
+            if not isinstance(metric, str) or metric not in ALLOWED_METRICS:
+                return _reject("Model returned an unsupported analytics metric.")
             safe_filters["metric"] = metric
 
-    # Validate entities strictly (publication_ids UUID list and optional faculty_name).
+    # Validate entities strictly (publication_ids / faculty_ids UUID lists and optional faculty_name).
     safe_entities: dict[str, Any] = {}
     raw_entities = raw_plan.get("entities")
-    if isinstance(raw_entities, dict):
-        raw_ids = raw_entities.get("publication_ids")
-        if isinstance(raw_ids, list):
-            valid_ids: list[str] = []
-            for item in raw_ids[:5]:
-                if isinstance(item, str):
+    if raw_entities is not None:
+        if not isinstance(raw_entities, dict):
+            return _reject("Model returned invalid entities.")
+        for id_key in ("publication_ids", "faculty_ids"):
+            raw_ids = raw_entities.get(id_key)
+            if raw_ids is not None:
+                if not isinstance(raw_ids, list):
+                    return _reject(f"Model returned invalid '{id_key}'.")
+                valid_ids: list[str] = []
+                for item in raw_ids[:5]:
+                    if not isinstance(item, str):
+                        return _reject(f"Model returned non-string entry in '{id_key}'.")
                     try:
                         valid_ids.append(str(uuid.UUID(item.strip())))
                     except ValueError:
-                        continue
-            if valid_ids:
-                safe_entities["publication_ids"] = valid_ids
+                        return _reject(f"Model returned invalid UUID in '{id_key}'.")
+                if valid_ids:
+                    safe_entities[id_key] = valid_ids
         raw_fname = raw_entities.get("faculty_name")
-        if isinstance(raw_fname, str) and raw_fname.strip():
+        if raw_fname is not None:
+            if not isinstance(raw_fname, str) or not raw_fname.strip():
+                return _reject("Model returned invalid 'faculty_name'.")
             safe_entities["faculty_name"] = " ".join(raw_fname.split()).strip()[:150]
+
+    # Enforce per-intent completeness invariants (never silently default to total_publications).
+    if intent == INTENT_ANALYTICS and "metric" not in safe_filters:
+        return _reject("Analytics intent requires an explicitly allowlisted metric.")
+    if intent == INTENT_PUBLICATION_EXPLAIN and not safe_entities.get("publication_ids"):
+        return _reject("Publication explanation intent requires a valid publication UUID.")
+    if intent == INTENT_PUBLICATION_COMPARE and len(safe_entities.get("publication_ids") or []) < 2:
+        return _reject("Publication comparison intent requires two valid publication UUIDs.")
+    if intent in {INTENT_PUBLICATION_DISCOVERY, INTENT_FACULTY_DISCOVERY, INTENT_COMBINED_DISCOVERY}:
+        if not search_query and not safe_entities.get("faculty_ids"):
+            return _reject("Discovery intent requires a non-empty search_query.")
 
     # Derive execution flags strictly from the allowlisted intent (never trust LLM flags).
     return _build_plan(
@@ -360,6 +405,7 @@ def _deterministic_plan(
     """Apply maintainable deterministic rules. Returns None when uncertain."""
     ctx = conversation_context or {}
     ref_pub_ids = ctx.get("referenced_publication_ids") or []
+    ref_fac_ids = ctx.get("referenced_faculty_ids") or []
     pub_ids = _extract_valid_uuids(question)
     year_filters = _extract_year_filters(question)
     has_faculty = bool(_FACULTY_TERMS_RE.search(question))
@@ -417,6 +463,27 @@ def _deterministic_plan(
                 reason="Faculty publication count query detected.",
             )
 
+        fac_topic_match = _FACULTY_COUNT_TOPIC_RE.search(question)
+        if fac_topic_match:
+            topic = fac_topic_match.group(1).strip(" ?.,!;:")
+            return _build_plan(
+                intent=INTENT_ANALYTICS,
+                original_question=question,
+                search_query=topic,
+                filters={"metric": "faculty_by_topic"},
+                requires_analytics=True,
+                reason="Faculty count by research topic query detected.",
+            )
+
+        if has_faculty and not has_publication:
+            return _build_plan(
+                intent=INTENT_ANALYTICS,
+                original_question=question,
+                filters={"metric": "total_faculty"},
+                requires_analytics=True,
+                reason="Total active public faculty count query detected.",
+            )
+
         if re.search(r"\b(?:by\s+year|per\s+year|yearly|breakdown)\b", question, re.IGNORECASE):
             return _build_plan(
                 intent=INTENT_ANALYTICS,
@@ -464,6 +531,29 @@ def _deterministic_plan(
             requires_publication_retrieval=True,
             requires_faculty_retrieval=True,
             reason="Combined faculty and publication discovery request detected.",
+        )
+
+    if _PRONOUN_FACULTY_PUBS_RE.search(question):
+        if ref_fac_ids:
+            return _build_plan(
+                intent=INTENT_PUBLICATION_DISCOVERY,
+                original_question=question,
+                search_query="",
+                entities={"faculty_ids": ref_fac_ids},
+                filters=year_filters,
+                requires_publication_retrieval=True,
+                requires_clarification=False,
+                reason="Follow-up publication lookup resolved from validated faculty reference IDs.",
+            )
+        return _build_plan(
+            intent=INTENT_UNSUPPORTED,
+            original_question=question,
+            requires_publication_retrieval=False,
+            requires_clarification=True,
+            reason=(
+                "No valid faculty reference IDs were provided to resolve the pronoun reference. "
+                "Please specify the faculty member's name or ask about faculty first."
+            ),
         )
 
     if has_faculty:

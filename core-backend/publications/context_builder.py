@@ -23,9 +23,10 @@ from .query_planner import (
     INTENT_UNSUPPORTED,
 )
 from .retrieval import (
+    count_faculty_fts,
+    count_publications_fts,
     get_active_public_faculty_queryset,
     search_faculty_hybrid,
-    search_publications_fts,
     search_publications_hybrid,
 )
 from .services import get_public_publications_queryset
@@ -175,9 +176,26 @@ def _normalize_faculty(profile, *, retrieval_meta: dict[str, Any] | None = None,
 def _execute_analytics(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     """Execute deterministic, allowlisted, public-visibility-safe ORM aggregations."""
     filters = plan.get("filters") or {}
-    metric = filters.get("metric") or "total_publications"
+    metric = filters.get("metric")
     warnings: list[str] = []
     public_qs = get_public_publications_queryset()
+
+    def _apply_year_filters(qs):
+        applied_years: dict[str, Any] = {}
+        if "year" in filters:
+            qs = qs.filter(publication_year=filters["year"])
+            applied_years["year"] = filters["year"]
+        if "year_from" in filters:
+            qs = qs.filter(publication_year__gte=filters["year_from"])
+            applied_years["year_from"] = filters["year_from"]
+        if "year_to" in filters:
+            qs = qs.filter(publication_year__lte=filters["year_to"])
+            applied_years["year_to"] = filters["year_to"]
+        return qs, applied_years
+
+    if not metric:
+        warnings.append("No analytics metric specified.")
+        return [], warnings
 
     if metric == "total_publications":
         count = public_qs.count()
@@ -186,9 +204,35 @@ def _execute_analytics(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list
             warnings,
         )
 
+    if metric == "total_faculty":
+        count = get_active_public_faculty_queryset().distinct().count()
+        return (
+            [{"metric": "total_faculty", "value": count, "filters": {}, "note": "Distinct active publicly visible faculty profiles."}],
+            warnings,
+        )
+
+    if metric == "faculty_by_topic":
+        topic = (plan.get("search_query") or "").strip()
+        if not topic:
+            warnings.append("No topic provided for faculty topic count.")
+            return [], warnings
+        count = count_faculty_fts(topic)
+        return (
+            [
+                {
+                    "metric": "faculty_by_topic",
+                    "value": count,
+                    "filters": {"topic": topic, "method": "fts"},
+                    "note": "Exact DB count of distinct active public faculty matching topic via PostgreSQL FTS.",
+                }
+            ],
+            warnings,
+        )
+
     if metric == "publications_by_year":
+        filtered_qs, applied = _apply_year_filters(public_qs)
         rows = (
-            public_qs.order_by()
+            filtered_qs.order_by()
             .values("publication_year")
             .annotate(count=Count("id", distinct=True))
             .order_by("-publication_year")
@@ -198,22 +242,12 @@ def _execute_analytics(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list
             for r in rows
         ]
         return (
-            [{"metric": "publications_by_year", "value": breakdown, "filters": {}, "note": "Distinct publicly visible publications grouped by year."}],
+            [{"metric": "publications_by_year", "value": breakdown, "filters": applied, "note": "Distinct publicly visible publications grouped by year."}],
             warnings,
         )
 
     if metric == "publications_in_year":
-        qs = public_qs
-        applied: dict[str, Any] = {}
-        if "year" in filters:
-            qs = qs.filter(publication_year=filters["year"])
-            applied["year"] = filters["year"]
-        if "year_from" in filters:
-            qs = qs.filter(publication_year__gte=filters["year_from"])
-            applied["year_from"] = filters["year_from"]
-        if "year_to" in filters:
-            qs = qs.filter(publication_year__lte=filters["year_to"])
-            applied["year_to"] = filters["year_to"]
+        qs, applied = _apply_year_filters(public_qs)
         return (
             [{"metric": "publications_in_year", "value": qs.count(), "filters": applied, "note": "Distinct publicly visible canonical publications."}],
             warnings,
@@ -243,10 +277,8 @@ def _execute_analytics(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list
             authors__approval_status=ApprovalStatus.APPROVED,
             authors__is_removed=False,
         )
-        applied = {"faculty_id": str(profile.id), "faculty_name": profile.full_name}
-        if "year" in filters:
-            qs = qs.filter(publication_year=filters["year"])
-            applied["year"] = filters["year"]
+        qs, applied_years = _apply_year_filters(qs)
+        applied = {"faculty_id": str(profile.id), "faculty_name": profile.full_name, **applied_years}
         count = qs.distinct().count()
         return (
             [
@@ -265,14 +297,23 @@ def _execute_analytics(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list
         if not topic:
             warnings.append("No topic provided for topic count.")
             return [], warnings
-        rows = search_publications_fts(topic, limit=50)
+        exact_count = count_publications_fts(
+            topic,
+            year=filters.get("year"),
+            year_from=filters.get("year_from"),
+            year_to=filters.get("year_to"),
+        )
+        applied = {"topic": topic, "method": "fts"}
+        for key in ("year", "year_from", "year_to"):
+            if key in filters:
+                applied[key] = filters[key]
         return (
             [
                 {
                     "metric": "publications_by_topic",
-                    "value": len(rows),
-                    "filters": {"topic": topic, "method": "fts"},
-                    "note": "Count of distinct publicly visible publications matching topic via PostgreSQL FTS (capped at 50).",
+                    "value": exact_count,
+                    "filters": applied,
+                    "note": "Exact DB count of distinct publicly visible publications matching topic via PostgreSQL FTS.",
                 }
             ],
             warnings,
@@ -293,6 +334,7 @@ def execute_plan_and_build_context(
     search_query = (plan.get("search_query") or "").strip()
     entities = plan.get("entities") or {}
     pub_ids = entities.get("publication_ids") or []
+    fac_ids = entities.get("faculty_ids") or []
 
     publications_out: list[dict[str, Any]] = []
     seen_pub_ids: set[str] = set()
@@ -313,7 +355,44 @@ def execute_plan_and_build_context(
         publications_out.append(norm)
         missing_data.extend(miss)
 
-    if intent == INTENT_PUBLICATION_DISCOVERY and search_query:
+    if intent == INTENT_PUBLICATION_DISCOVERY and fac_ids:
+        # Resolve validated faculty references strictly through active public faculty queryset.
+        retrieval_methods.append("faculty_reference_publications")
+        active_faculty = list(
+            get_active_public_faculty_queryset().filter(id__in=fac_ids)
+        )
+        active_map = {str(p.id): p for p in active_faculty}
+        valid_profiles = []
+        for fid in fac_ids:
+            if fid in active_map:
+                valid_profiles.append(active_map[fid])
+            else:
+                warnings.append(f"Faculty reference {fid} was not found or is not publicly active.")
+        if valid_profiles:
+            qs = (
+                get_public_publications_queryset()
+                .filter(
+                    authors__faculty__in=valid_profiles,
+                    authors__approval_status=ApprovalStatus.APPROVED,
+                    authors__is_removed=False,
+                )
+                .distinct()
+            )
+            filters = plan.get("filters") or {}
+            if "year" in filters:
+                qs = qs.filter(publication_year=filters["year"])
+            if "year_from" in filters:
+                qs = qs.filter(publication_year__gte=filters["year_from"])
+            if "year_to" in filters:
+                qs = qs.filter(publication_year__lte=filters["year_to"])
+            for pub in qs[:max_publications]:
+                _add_pub(pub, exact=True)
+            for prof in valid_profiles[:max_faculty]:
+                norm, miss = _normalize_faculty(prof)
+                faculty_out.append(norm)
+                missing_data.extend(miss)
+
+    elif intent == INTENT_PUBLICATION_DISCOVERY and search_query:
         try:
             hybrid = search_publications_hybrid(search_query, limit=max_publications)
             retrieval_methods.append("publication_hybrid")

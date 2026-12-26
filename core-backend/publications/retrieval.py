@@ -211,6 +211,32 @@ def search_publications_fts(query: str, *, limit: int = DEFAULT_RETRIEVAL_LIMIT)
     ]
 
 
+def count_publications_fts(
+    query: str,
+    *,
+    year: int | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
+) -> int:
+    """Return exact DB-level count of distinct public publications matching FTS query."""
+    cleaned_query, _ = validate_retrieval_params(query, 1)
+    search_vector = _build_publication_search_vector()
+    search_query = SearchQuery(cleaned_query, config=FTS_CONFIG, search_type="websearch")
+    qs = get_public_publications_queryset()
+    if year is not None:
+        qs = qs.filter(publication_year=year)
+    if year_from is not None:
+        qs = qs.filter(publication_year__gte=year_from)
+    if year_to is not None:
+        qs = qs.filter(publication_year__lte=year_to)
+    return (
+        qs.annotate(search_vector=search_vector)
+        .filter(search_vector=search_query)
+        .distinct()
+        .count()
+    )
+
+
 def _embed_query(query: str) -> tuple[list[float], str]:
     """Generate and validate a query embedding vector using the FastAPI service."""
     model_name = _get_configured_model()
@@ -338,6 +364,20 @@ def search_faculty_fts(query: str, *, limit: int = DEFAULT_RETRIEVAL_LIMIT) -> l
         }
         for profile in qs
     ]
+
+
+def count_faculty_fts(query: str) -> int:
+    """Return exact DB-level count of distinct active public faculty matching FTS query."""
+    cleaned_query, _ = validate_retrieval_params(query, 1)
+    search_vector = _build_faculty_search_vector()
+    search_query = SearchQuery(cleaned_query, config=FTS_CONFIG, search_type="websearch")
+    return (
+        get_active_public_faculty_queryset()
+        .annotate(search_vector=search_vector)
+        .filter(search_vector=search_query)
+        .distinct()
+        .count()
+    )
 
 
 def search_publications_hybrid(

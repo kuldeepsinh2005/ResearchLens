@@ -427,3 +427,255 @@ class QueryPlannerAndContextTests(TestCase):
             ).status_code,
             400,
         )
+
+    def test_step6a_faculty_analytics_classification_and_visibility(self):
+        # Inactive faculty matching NLP must not be counted
+        u_inact = User.objects.create_user(
+            email="inactive.nlp@ddu.ac.in", password="StrongPassword123!", role=UserRole.FACULTY, is_active=False
+        )
+        FacultyProfile.objects.create(
+            user=u_inact,
+            department=self.dept,
+            full_name="Dr. Inactive NLP",
+            designation="Professor",
+            research_interests="NLP",
+            is_active=True,
+        )
+
+        res = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "How many faculty members work on NLP?"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["plan"]["intent"], INTENT_ANALYTICS)
+        metric = res.data["context"]["analytics"][0]
+        self.assertEqual(metric["metric"], "faculty_by_topic")
+        # Only fac_a is active & matches NLP (must NOT return total publication count!)
+        self.assertEqual(metric["value"], 1)
+
+        res_total_fac = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "How many faculty members are there?"},
+            format="json",
+        )
+        self.assertEqual(res_total_fac.status_code, 200)
+        self.assertEqual(res_total_fac.data["context"]["analytics"][0]["metric"], "total_faculty")
+        self.assertEqual(res_total_fac.data["context"]["analytics"][0]["value"], 2)
+
+    def test_step6a_exact_topic_count_exceeds_50(self):
+        # Create 55 matching public publications to confirm exact DB count (no 50-row cap)
+        for i in range(55):
+            p = Publication.objects.create(
+                title=f"Quantum Computing Study {i}",
+                publication_year=2025,
+                metadata_source=MetadataSource.MANUAL,
+            )
+            PublicationAuthor.objects.create(
+                publication=p,
+                faculty=self.fac_a,
+                author_name="Alice Patel",
+                author_position=1,
+                approval_status=ApprovalStatus.APPROVED,
+                is_removed=False,
+            )
+        # Also create 1 PENDING matching publication that must NOT be counted
+        p_pend = Publication.objects.create(title="Quantum Computing Pending", publication_year=2025)
+        PublicationAuthor.objects.create(
+            publication=p_pend,
+            faculty=self.fac_a,
+            author_name="Alice Patel",
+            author_position=1,
+            approval_status=ApprovalStatus.PENDING,
+            is_removed=False,
+        )
+
+        res = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "How many publications are related to quantum computing?"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        metric = res.data["context"]["analytics"][0]
+        self.assertEqual(metric["metric"], "publications_by_topic")
+        self.assertEqual(metric["value"], 55)
+
+    def test_step6a_malformed_roles_return_400_not_500(self):
+        for bad_role in ([], {}, 123, True, False, None, "system"):
+            res = self.client.post(
+                "/api/v1/assistant/plan/",
+                {
+                    "question": "Find papers about NLP",
+                    "conversation_context": {
+                        "recent_messages": [{"role": bad_role, "content": "hello"}]
+                    },
+                },
+                format="json",
+            )
+            self.assertEqual(res.status_code, 400, f"Expected 400 for role={bad_role!r}")
+
+        for good_role in ("user", "assistant"):
+            res = self.client.post(
+                "/api/v1/assistant/plan/",
+                {
+                    "question": "Show publication counts by year",
+                    "conversation_context": {
+                        "recent_messages": [{"role": good_role, "content": "hi"}]
+                    },
+                },
+                format="json",
+            )
+            self.assertEqual(res.status_code, 200)
+
+    def test_step6a_year_range_applied_to_grouped_and_faculty_analytics(self):
+        p_2020 = Publication.objects.create(title="Paper 2020", publication_year=2020)
+        p_2022 = Publication.objects.create(title="Paper 2022", publication_year=2022)
+        for p in (p_2020, p_2022):
+            PublicationAuthor.objects.create(
+                publication=p,
+                faculty=self.fac_a,
+                author_name="Alice Patel",
+                author_position=1,
+                approval_status=ApprovalStatus.APPROVED,
+                is_removed=False,
+            )
+
+        res = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "Show publication counts by year between 2020 and 2024"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        metric = res.data["context"]["analytics"][0]
+        self.assertEqual(metric["metric"], "publications_by_year")
+        years = [row["year"] for row in metric["value"]]
+        self.assertEqual(years, [2024, 2022, 2020])
+        self.assertNotIn(2025, years)
+        self.assertEqual(metric["filters"], {"year_from": 2020, "year_to": 2024})
+
+        # Empty year range returns empty list
+        res_empty = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "Show publication counts by year between 1990 and 1995"},
+            format="json",
+        )
+        self.assertEqual(res_empty.status_code, 200)
+        self.assertEqual(res_empty.data["context"]["analytics"][0]["value"], [])
+
+        # Faculty publication count with year range
+        res_fac_range = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "How many publications did Alice Patel publish between 2020 and 2024?"},
+            format="json",
+        )
+        self.assertEqual(res_fac_range.status_code, 200)
+        fac_metric = res_fac_range.data["context"]["analytics"][0]
+        self.assertEqual(fac_metric["metric"], "faculty_publication_count")
+        self.assertEqual(fac_metric["value"], 3)
+
+    def test_step6a_faculty_reference_followup_and_missing_reference_clarification(self):
+        # Missing faculty references -> MUST ask for clarification, never generic retrieval
+        res_missing = self.client.post(
+            "/api/v1/assistant/plan/",
+            {
+                "question": "What publications have they written?",
+                "conversation_context": {
+                    "recent_messages": [
+                        {"role": "user", "content": "Who works on NLP?"},
+                        {"role": "assistant", "content": "Alice Patel works on NLP."},
+                    ],
+                },
+            },
+            format="json",
+        )
+        self.assertEqual(res_missing.status_code, 200)
+        self.assertEqual(res_missing.data["plan"]["intent"], INTENT_UNSUPPORTED)
+        self.assertTrue(res_missing.data["plan"]["requires_clarification"])
+        self.assertEqual(res_missing.data["context"]["publications"], [])
+        self.assertEqual(res_missing.data["context"]["retrieval_methods"], [])
+
+        # Valid active faculty reference -> resolves approved public publications only
+        res_valid = self.client.post(
+            "/api/v1/assistant/plan/",
+            {
+                "question": "What publications have they written?",
+                "conversation_context": {
+                    "referenced_faculty_ids": [str(self.fac_a.id)],
+                },
+            },
+            format="json",
+        )
+        self.assertEqual(res_valid.status_code, 200)
+        self.assertEqual(
+            res_valid.data["context"]["retrieval_methods"],
+            ["faculty_reference_publications"],
+        )
+        pub_ids = res_valid.data["context"]["evidence_ids"]["publications"]
+        self.assertIn(str(self.pub_shared.id), pub_ids)
+        self.assertIn(str(self.pub_no_abstract.id), pub_ids)
+        self.assertNotIn(str(self.pub_hidden.id), pub_ids)
+
+        # Inactive faculty reference must NOT expose associated publications
+        u_inact = User.objects.create_user(
+            email="hidden.fac@ddu.ac.in", password="StrongPassword123!", role=UserRole.FACULTY, is_active=False
+        )
+        fac_inact = FacultyProfile.objects.create(
+            user=u_inact, department=self.dept, full_name="Dr. Hidden Fac", designation="Professor", is_active=True
+        )
+        pub_inact = Publication.objects.create(title="Inactive Only Paper", publication_year=2025)
+        PublicationAuthor.objects.create(
+            publication=pub_inact, faculty=fac_inact, author_name="Hidden Fac",
+            author_position=1, approval_status=ApprovalStatus.APPROVED, is_removed=False,
+        )
+        res_inact = self.client.post(
+            "/api/v1/assistant/plan/",
+            {
+                "question": "What publications have they written?",
+                "conversation_context": {"referenced_faculty_ids": [str(fac_inact.id)]},
+            },
+            format="json",
+        )
+        self.assertEqual(res_inact.status_code, 200)
+        self.assertEqual(res_inact.data["context"]["publications"], [])
+        self.assertTrue(len(res_inact.data["context"]["warnings"]) >= 1)
+
+    def test_step6a_tighter_ollama_fallback_validation(self):
+        # ANALYTICS without metric rejected (never defaults to total_publications)
+        self.assertEqual(
+            validate_and_normalize_plan({"intent": "ANALYTICS"}, "test")["intent"],
+            INTENT_UNSUPPORTED,
+        )
+        # PUBLICATION_EXPLAIN without publication_ids rejected
+        self.assertEqual(
+            validate_and_normalize_plan({"intent": "PUBLICATION_EXPLAIN"}, "test")["intent"],
+            INTENT_UNSUPPORTED,
+        )
+        # PUBLICATION_COMPARE with only 1 UUID rejected
+        self.assertEqual(
+            validate_and_normalize_plan(
+                {"intent": "PUBLICATION_COMPARE", "entities": {"publication_ids": [str(self.pub_shared.id)]}},
+                "test",
+            )["intent"],
+            INTENT_UNSUPPORTED,
+        )
+        # Discovery without search_query rejected
+        self.assertEqual(
+            validate_and_normalize_plan({"intent": "PUBLICATION_DISCOVERY", "search_query": "   "}, "test")["intent"],
+            INTENT_UNSUPPORTED,
+        )
+        # Conflicting year + year_from rejected
+        self.assertEqual(
+            validate_and_normalize_plan(
+                {"intent": "ANALYTICS", "filters": {"metric": "publications_in_year", "year": 2024, "year_from": 2020}},
+                "test",
+            )["intent"],
+            INTENT_UNSUPPORTED,
+        )
+        # Inverted year range rejected
+        self.assertEqual(
+            validate_and_normalize_plan(
+                {"intent": "ANALYTICS", "filters": {"metric": "publications_by_year", "year_from": 2025, "year_to": 2020}},
+                "test",
+            )["intent"],
+            INTENT_UNSUPPORTED,
+        )
