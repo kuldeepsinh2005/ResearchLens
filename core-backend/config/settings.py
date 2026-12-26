@@ -142,6 +142,11 @@ OPENALEX_MAILTO = os.getenv("OPENALEX_MAILTO", "researchlens-dev@ddu.ac.in")
 OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY", "").strip()
 CROSSREF_MAILTO = os.getenv("CROSSREF_MAILTO", "researchlens-dev@ddu.ac.in")
 NLP_SERVICE_URL = os.getenv("NLP_SERVICE_URL", "http://nlp:8001")
+EMBEDDING_MODEL = (
+    os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5").strip()
+    or "BAAI/bge-small-en-v1.5"
+)
+EMBEDDING_DIMENSIONS = int(os.getenv("EMBEDDING_DIMENSIONS", "384"))
 
 LOGGING = {
     "version": 1,

@@ -44,6 +44,20 @@ This log records architectural and implementation decisions for ResearchLens. Ne
   - Django: `docker compose exec -T backend python manage.py test publications.tests_embeddings --noinput -v 2`
   - FastAPI: `docker compose exec -T -e EMBEDDING_LOAD_ON_STARTUP=false nlp pytest -v`
 
+## Step 2 Initial Embedding Generation & Backfill Notes
+
+- **Management command:** `core-backend/publications/management/commands/backfill_embeddings.py` (`python manage.py backfill_embeddings`).
+- **Arguments:**
+  - `--batch-size <N>` (default `32`, valid range `1..64`, matching FastAPI `MAX_BATCH_SIZE`).
+  - `--publications-only` / `--faculty-only` (mutually exclusive; both processed by default).
+  - `--force` (regenerate even when content hash and model name match; off by default).
+  - `--dry-run` (read-only preview: no FastAPI calls and no DB writes).
+- **Idempotency & scope:** Processes **all** `Publication` and `FacultyProfile` records (independent of public visibility/approval state). Computes SHA-256 hash using `embedding_text.py`; generates when missing, skips when hash and `model_name` match, regenerates when hash or configured `EMBEDDING_MODEL` changes or `--force` is set.
+- **Batching, retries, & isolation:** Keyset-paginated bounded batches calling `embedding_client.generate_embeddings()` (never holding DB transactions/locks open during HTTP calls). Retries transient failures (`connection_error`, `timeout`, HTTP 5xx/429) up to 3 attempts with short backoff (`0.5s`, `1.0s`). Permanent errors are never retried. Failing batches fall back to per-record isolation so healthy records continue.
+- **Concurrency safety:** Re-reads and locks each source record (`select_for_update()`) inside `transaction.atomic()` before saving; skips stale writes if source text hash changed during inference and preserves existing embeddings on failure.
+- **Failure reporting & exit codes:** Prints separate Publications/Faculty summaries (`examined`, `generated`, `updated`, `skipped`, `changed_during_processing`, `failed`, `retry_attempts`) with failed IDs/reasons. Returns `0` on clean success, non-zero (`CommandError`) if any record failed. Rerunning retries only missing/outdated/failed/changed records.
+- **Scope boundary:** Automatic embedding synchronization (signals/API hooks/background workers) is **not** included in Step 2; it is reserved for Step 3.
+
 ## Superseded Proposals
 
 Earlier proposals describing FastAPI with direct read-only PostgreSQL access, asymmetric JWT sharing with FastAPI, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pgvector`, `pg_trgm`, and additional ingestion/provenance tables remain superseded and must not be implemented without explicit approval.
