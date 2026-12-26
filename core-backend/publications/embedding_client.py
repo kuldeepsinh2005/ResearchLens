@@ -120,6 +120,7 @@ def generate_embeddings(
     *,
     expected_dimensions: int = EXPECTED_EMBEDDING_DIMENSIONS,
     expected_model: str | None = None,
+    is_query: bool = False,
     connect_timeout: float = DEFAULT_EMBEDDING_CONNECT_TIMEOUT,
     read_timeout: float = DEFAULT_EMBEDDING_READ_TIMEOUT,
 ) -> dict[str, Any]:
@@ -155,9 +156,13 @@ def generate_embeddings(
         pool=connect_timeout,
     )
 
+    request_payload: dict[str, Any] = {"texts": cleaned_texts}
+    if is_query:
+        request_payload["is_query"] = True
+
     try:
         with httpx.Client(timeout=timeout) as client:
-            response = client.post(url, json={"texts": cleaned_texts})
+            response = client.post(url, json=request_payload)
             response.raise_for_status()
             data = response.json()
     except httpx.TimeoutException as exc:

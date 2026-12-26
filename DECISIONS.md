@@ -67,6 +67,20 @@ This log records architectural and implementation decisions for ResearchLens. Ne
 - **Failure & concurrency safety:** Rolled-back transactions never fire callbacks. FastAPI failures are caught, logged with record ID/error code, and never fail canonical writes; existing valid embeddings are preserved and can be repaired via `backfill_embeddings`. Captures `expected_hash` at save time and re-verifies under `select_for_update()` before saving so stale callbacks or concurrent edits cannot overwrite newer embeddings.
 - **Scope boundary:** No Redis, Celery, background workers, search/RRF, Ollama, Q&A API, or UI changes.
 
+## Step 4 Retrieval Implementation Notes
+
+- **Endpoints (all read-only, `AllowAny`):**
+  - `GET /api/v1/publications/search/fts/?q=<query>&limit=<1..50>` (default `limit=10`).
+  - `GET /api/v1/publications/search/vector/?q=<query>&limit=<1..50>` (default `limit=10`).
+  - `GET /api/v1/faculty/search/vector/?q=<query>&limit=<1..50>` (default `limit=10`).
+- **PostgreSQL FTS:** Weighted `SearchVector` (`english` config, `websearch` query type) across `title` (`A`), `keywords` JSONField cast safely to text (`B`), `abstract` (`C`), and `venue_name` (`D`), ranked with `SearchRank`. Existing `idx_pub_norm_title_fts` GIN index on `normalized_title` (`simple`) is preserved untouched; no new migration/index was added because `jsonb::text` is `STABLE` (not `IMMUTABLE`) in PG16 and sequential scan is sub-millisecond at current scale.
+- **pgvector similarity retrieval:** Generates query embeddings via existing `embedding_client.generate_embeddings(..., is_query=True)` (backward-compatible BGE query instruction prefix added to FastAPI `GenerateEmbeddingsRequest`). Executes `CosineDistance` strictly inside PostgreSQL against `PublicationEmbedding` / `FacultyEmbedding` rows matching `settings.EMBEDDING_MODEL`. Never exposes raw 384-dim vectors and never regenerates stored embeddings during search.
+- **Visibility enforcement:** Publication FTS and vector queries both start from `get_public_publications_queryset()` (`APPROVED`, `is_removed=False`, active faculty/user/department). Faculty vector queries start from `get_active_public_faculty_queryset()` (active profile/user/department) and serialize via `PublicFacultySerializer`.
+- **Live evaluation (56 pubs, 24 faculty; 25 abstracts, 35 keyword arrays, 53 venues; 6 curated queries):**
+  - FTS avg: `P@3=0.278`, `R@3=0.667`, `MRR=0.667` (exact precision on title/keyword/abstract; `0` hits on conceptual queries using different wording).
+  - Vector avg: `P@3=0.444`, `R@3=1.000`, `MRR=0.917` (strong recall on conceptual queries, noisier tail on exact queries).
+- **Scope boundary:** Hybrid retrieval (RRF), query planning, Ollama Q&A, citation validation, and React assistant UI are deferred to subsequent steps.
+
 ## Superseded Proposals
 
 Earlier proposals describing FastAPI with direct read-only PostgreSQL access, asymmetric JWT sharing with FastAPI, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pgvector`, `pg_trgm`, and additional ingestion/provenance tables remain superseded and must not be implemented without explicit approval.

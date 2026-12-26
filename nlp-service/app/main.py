@@ -233,6 +233,7 @@ def health_ready():
 
 class GenerateEmbeddingsRequest(BaseModel):
     texts: list[str] = Field(..., min_length=1, max_length=MAX_BATCH_SIZE)
+    is_query: bool = False
 
     @field_validator("texts")
     @classmethod
@@ -261,7 +262,7 @@ class GenerateEmbeddingsResponse(BaseModel):
 @app.post("/nlp/embeddings/generate/", response_model=GenerateEmbeddingsResponse)
 def generate_embeddings(payload: GenerateEmbeddingsRequest) -> GenerateEmbeddingsResponse:
     try:
-        vectors = embedding_service.embed_texts(payload.texts)
+        vectors = embedding_service.embed_texts(payload.texts, is_query=payload.is_query)
     except EmbeddingModelUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except EmbeddingInferenceError as exc:
