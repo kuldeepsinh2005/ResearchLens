@@ -2,7 +2,11 @@
 
 from django.urls import path
 
-from publications.retrieval_views import FacultyHybridSearchView, FacultyVectorSearchView
+from publications.retrieval_views import (
+    FacultyFTSSearchView,
+    FacultyHybridSearchView,
+    FacultyVectorSearchView,
+)
 
 from .views import (
     FacultyIdentifierVerifyView,
@@ -26,6 +30,7 @@ urlpatterns = [
         name="faculty-me-publication-detail",
     ),
     path("", PublicFacultyListView.as_view(), name="public-faculty-list"),
+    path("search/fts/", FacultyFTSSearchView.as_view(), name="faculty-search-fts"),
     path("search/vector/", FacultyVectorSearchView.as_view(), name="faculty-search-vector"),
     path("search/hybrid/", FacultyHybridSearchView.as_view(), name="faculty-search-hybrid"),
     path("<uuid:pk>/", PublicFacultyDetailView.as_view(), name="public-faculty-detail"),

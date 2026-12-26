@@ -11,6 +11,7 @@ from faculty.serializers import PublicFacultySerializer
 
 from .embedding_client import EmbeddingClientError
 from .retrieval import (
+    search_faculty_fts,
     search_faculty_hybrid,
     search_faculty_vector,
     search_publications_fts,
@@ -83,6 +84,35 @@ class PublicationVectorSearchView(APIView):
                         "publication": PublicPublicationSerializer(item["publication"]).data,
                         "similarity": item["similarity"],
                         "distance": item["distance"],
+                    }
+                    for item in rows
+                ],
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class FacultyFTSSearchView(APIView):
+    """Public read-only weighted PostgreSQL full-text search across active faculty profiles."""
+
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        query, limit = validate_retrieval_params(
+            request.query_params.get("q"),
+            request.query_params.get("limit"),
+        )
+        rows = search_faculty_fts(query, limit=limit)
+        return Response(
+            {
+                "query": query,
+                "method": "fts",
+                "count": len(rows),
+                "limit": limit,
+                "results": [
+                    {
+                        "faculty": PublicFacultySerializer(item["faculty"]).data,
+                        "score": item["score"],
                     }
                     for item in rows
                 ],

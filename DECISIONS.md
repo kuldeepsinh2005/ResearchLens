@@ -101,6 +101,16 @@ This log records architectural and implementation decisions for ResearchLens. Ne
 - **Known limitations:** `websearch` AND-semantics return empty FTS results for `"cybersecurity and cryptography"` when a faculty profile lists only `"cryptography"`; duplicate publication records remain separate until explicitly merged.
 - **Scope boundary:** Query planning (Step 6), Ollama Q&A, citation validation, and React assistant UI remain deferred.
 
+## Step 7A Expanded PostgreSQL FTS Audit & Completion Notes
+
+- **Audit result:** Publication FTS (`title` A, `keywords` B, `abstract` C, `venue_name` D) and Faculty FTS (`full_name` A, `research_interests` B, `qualifications` C, `designation` D) already used PostgreSQL `english` configuration, `websearch` parsing, `SearchRank`, and strict public visibility filtering.
+- **Minimal gaps fixed:**
+  - Exposed standalone read-only `GET /api/v1/faculty/search/fts/?q=<query>&limit=<1..50>` (`FacultyFTSSearchView`) mirroring publication FTS.
+  - Added `"id"` as final deterministic tie-breaker to both `search_publications_fts()` and `search_faculty_fts()` ordering.
+  - Added focused tests for faculty FTS, punctuation/websearch safety, privacy, visibility, and deterministic tie-breaking.
+- **No schema/index change:** Existing `idx_pub_norm_title_fts` GIN index preserved; dynamic multi-field `SearchVector` remains appropriate at current scale because `jsonb::text` is `STABLE` (not `IMMUTABLE`) in PG16.
+- **Evaluation note:** Small manually curated dataset (6 publication queries, 4 faculty queries); Pub FTS avg `P@3=0.278, R@3=0.667, MRR=0.667`, Fac FTS avg `P@3=0.417, R@3=0.688, MRR=0.750`. Ranking behaviour is unchanged by the surgical fixes (only tie-breaking determinism and HTTP exposure of faculty FTS were added). Not proof of general retrieval quality.
+
 ## Superseded Proposals
 
 Earlier proposals describing FastAPI with direct read-only PostgreSQL access, asymmetric JWT sharing with FastAPI, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pgvector`, `pg_trgm`, and additional ingestion/provenance tables remain superseded and must not be implemented without explicit approval.

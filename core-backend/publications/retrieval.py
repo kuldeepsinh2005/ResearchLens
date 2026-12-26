@@ -199,7 +199,7 @@ def search_publications_fts(query: str, *, limit: int = DEFAULT_RETRIEVAL_LIMIT)
             rank=SearchRank(search_vector, search_query),
         )
         .filter(search_vector=search_query)
-        .order_by("-rank", "-publication_year", "title")[:safe_limit]
+        .order_by("-rank", "-publication_year", "title", "id")[:safe_limit]
     )
 
     return [
@@ -328,7 +328,7 @@ def search_faculty_fts(query: str, *, limit: int = DEFAULT_RETRIEVAL_LIMIT) -> l
             rank=SearchRank(search_vector, search_query),
         )
         .filter(search_vector=search_query)
-        .order_by("-rank", "full_name")[:safe_limit]
+        .order_by("-rank", "full_name", "id")[:safe_limit]
     )
 
     return [

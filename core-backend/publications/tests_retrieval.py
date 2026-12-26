@@ -641,3 +641,57 @@ class HybridRetrievalTests(TestCase):
         self.assertEqual(self.client.get("/api/v1/publications/search/hybrid/", {"q": "a" * 501}).status_code, 400)
         self.assertEqual(self.client.get("/api/v1/publications/search/hybrid/", {"q": "ai", "limit": 0}).status_code, 400)
         self.assertEqual(self.client.get("/api/v1/faculty/search/hybrid/", {"q": "ai", "limit": 51}).status_code, 400)
+
+    def test_faculty_fts_endpoint_ranking_visibility_privacy_and_validation(self):
+        # Name match (weight A) & research_interests match (weight B)
+        res_name = self.client.get("/api/v1/faculty/search/fts/", {"q": "Crypto Expert"})
+        self.assertEqual(res_name.status_code, 200)
+        self.assertEqual(res_name.data["method"], "fts")
+        self.assertEqual(
+            [r["faculty"]["id"] for r in res_name.data["results"]],
+            [str(self.fac_crypto.id)],
+        )
+        self.assertNotIn("institutional_email", res_name.data["results"][0]["faculty"])
+        self.assertNotIn("embedding", res_name.data["results"][0])
+
+        # Research interest search excludes inactive user and inactive department
+        res_interest = self.client.get("/api/v1/faculty/search/fts/", {"q": "cryptography"})
+        self.assertEqual(res_interest.status_code, 200)
+        ids = [r["faculty"]["id"] for r in res_interest.data["results"]]
+        self.assertEqual(ids, [str(self.fac_crypto.id)])
+        self.assertNotIn(str(self.fac_inactive_user.id), ids)
+        self.assertNotIn(str(self.fac_inactive_dept.id), ids)
+
+        # Punctuation / websearch special characters do not raise 500
+        res_punct = self.client.get(
+            "/api/v1/publications/search/fts/",
+            {"q": '"Bot Detection" & (OR : --)'},
+        )
+        self.assertEqual(res_punct.status_code, 200)
+
+        # Validation
+        self.assertEqual(self.client.get("/api/v1/faculty/search/fts/").status_code, 400)
+        self.assertEqual(self.client.get("/api/v1/faculty/search/fts/", {"q": "  "}).status_code, 400)
+        self.assertEqual(self.client.get("/api/v1/faculty/search/fts/", {"q": "crypto", "limit": 0}).status_code, 400)
+        self.assertEqual(self.client.get("/api/v1/faculty/search/fts/", {"q": "crypto", "limit": 51}).status_code, 400)
+
+    def test_fts_deterministic_tie_breaking_by_id(self):
+        # Create two publications with identical rank, year, and title
+        dup1 = Publication.objects.create(title="Identical FTS Tie Paper", publication_year=2025)
+        dup2 = Publication.objects.create(title="Identical FTS Tie Paper", publication_year=2025)
+        for p in (dup1, dup2):
+            PublicationAuthor.objects.create(
+                publication=p,
+                faculty=self.fac_crypto,
+                author_name="Crypto Expert",
+                author_position=1,
+                approval_status=ApprovalStatus.APPROVED,
+                is_removed=False,
+            )
+        r1 = self.client.get("/api/v1/publications/search/fts/", {"q": "Identical FTS Tie Paper"})
+        r2 = self.client.get("/api/v1/publications/search/fts/", {"q": "Identical FTS Tie Paper"})
+        self.assertEqual(r1.status_code, 200)
+        ids1 = [item["publication"]["id"] for item in r1.data["results"]]
+        ids2 = [item["publication"]["id"] for item in r2.data["results"]]
+        self.assertEqual(ids1, ids2)
+        self.assertEqual(ids1, sorted([str(dup1.id), str(dup2.id)]))
