@@ -391,6 +391,11 @@ def execute_plan_and_build_context(
                 norm, miss = _normalize_faculty(prof)
                 faculty_out.append(norm)
                 missing_data.extend(miss)
+        else:
+            requires_clarification = True
+            warnings.append(
+                "None of the referenced faculty profiles could be resolved or are publicly available."
+            )
 
     elif intent == INTENT_PUBLICATION_DISCOVERY and search_query:
         try:

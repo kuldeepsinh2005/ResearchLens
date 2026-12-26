@@ -94,13 +94,14 @@ _FACULTY_COUNT_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 _TOPIC_COUNT_RE = re.compile(
-    r"how\s+many\s+(?:papers|publications)\s+(?:are\s+)?(?:about|on|related\s+to|associated\s+with|in)\s+(.+?)\??$",
+    r"how\s+many\s+(?:papers|publications)\s+(?:are\s+)?(?:about|on|related\s+to|associated\s+with|in)\s+(.+?)"
+    r"(?:\s+(?:in\s+\d{4}|between\s+\d{4}\s+(?:and|to|-)\s+\d{4}|from\s+\d{4}\s+to\s+\d{4}))?\??$",
     re.IGNORECASE,
 )
 _FACULTY_COUNT_TOPIC_RE = re.compile(
     r"how\s+many\s+(?:faculty(?:\s+members?)?|professors?|researchers?)\s+"
-    r"(?:work|works|working|research|researches|focus|specialize|specializes)\s+"
-    r"(?:on|in|about)\s+(.+?)\??$",
+    r"(?:are\s+)?(?:(?:work|works|working|focus|focuses|focusing|specialize|specializes|specializing)\s+(?:on|in|about)|"
+    r"(?:research|researches|researching)(?:\s+(?:on|in|about))?)\s+(.+?)\??$",
     re.IGNORECASE,
 )
 _PRONOUN_FACULTY_PUBS_RE = re.compile(
@@ -288,6 +289,11 @@ def _build_plan(
     }
 
 
+ALLOWED_PLAN_KEYS = frozenset({"intent", "search_query", "filters", "entities"})
+ALLOWED_FILTER_KEYS = frozenset({"year", "year_from", "year_to", "metric"})
+ALLOWED_ENTITY_KEYS = frozenset({"publication_ids", "faculty_ids", "faculty_name"})
+
+
 def validate_and_normalize_plan(raw_plan: Any, original_question: str) -> dict[str, Any]:
     """Strictly validate an untrusted (e.g. LLM-suggested) query plan against allowlists."""
     def _reject(reason: str) -> dict[str, Any]:
@@ -301,6 +307,10 @@ def validate_and_normalize_plan(raw_plan: Any, original_question: str) -> dict[s
 
     if not isinstance(raw_plan, dict):
         return _reject("Model returned a non-object plan.")
+
+    unknown_keys = sorted(set(raw_plan.keys()) - ALLOWED_PLAN_KEYS)
+    if unknown_keys:
+        return _reject(f"Model returned unknown plan keys: {', '.join(unknown_keys)}.")
 
     intent = raw_plan.get("intent")
     if not isinstance(intent, str) or intent not in ALLOWED_INTENTS:
@@ -317,6 +327,9 @@ def validate_and_normalize_plan(raw_plan: Any, original_question: str) -> dict[s
     if raw_filters is not None:
         if not isinstance(raw_filters, dict):
             return _reject("Model returned invalid filters.")
+        unknown_filter_keys = sorted(set(raw_filters.keys()) - ALLOWED_FILTER_KEYS)
+        if unknown_filter_keys:
+            return _reject(f"Model returned unknown filter keys: {', '.join(unknown_filter_keys)}.")
         for key in ("year", "year_from", "year_to"):
             if key in raw_filters and raw_filters[key] is not None:
                 val = raw_filters[key]
@@ -343,6 +356,9 @@ def validate_and_normalize_plan(raw_plan: Any, original_question: str) -> dict[s
     if raw_entities is not None:
         if not isinstance(raw_entities, dict):
             return _reject("Model returned invalid entities.")
+        unknown_entity_keys = sorted(set(raw_entities.keys()) - ALLOWED_ENTITY_KEYS)
+        if unknown_entity_keys:
+            return _reject(f"Model returned unknown entity keys: {', '.join(unknown_entity_keys)}.")
         for id_key in ("publication_ids", "faculty_ids"):
             raw_ids = raw_entities.get(id_key)
             if raw_ids is not None:
@@ -364,16 +380,44 @@ def validate_and_normalize_plan(raw_plan: Any, original_question: str) -> dict[s
                 return _reject("Model returned invalid 'faculty_name'.")
             safe_entities["faculty_name"] = " ".join(raw_fname.split()).strip()[:150]
 
-    # Enforce per-intent completeness invariants (never silently default to total_publications).
-    if intent == INTENT_ANALYTICS and "metric" not in safe_filters:
-        return _reject("Analytics intent requires an explicitly allowlisted metric.")
-    if intent == INTENT_PUBLICATION_EXPLAIN and not safe_entities.get("publication_ids"):
-        return _reject("Publication explanation intent requires a valid publication UUID.")
-    if intent == INTENT_PUBLICATION_COMPARE and len(safe_entities.get("publication_ids") or []) < 2:
-        return _reject("Publication comparison intent requires two valid publication UUIDs.")
-    if intent in {INTENT_PUBLICATION_DISCOVERY, INTENT_FACULTY_DISCOVERY, INTENT_COMBINED_DISCOVERY}:
+    has_year_filters = any(k in safe_filters for k in ("year", "year_from", "year_to"))
+
+    # Enforce per-intent and metric-specific completeness invariants.
+    if intent == INTENT_ANALYTICS:
+        metric = safe_filters.get("metric")
+        if not metric:
+            return _reject("Analytics intent requires an explicitly allowlisted metric.")
+        if metric in {"total_publications", "total_faculty"} and has_year_filters:
+            return _reject(f"Metric '{metric}' does not support year filters.")
+        if metric == "publications_in_year" and not has_year_filters:
+            return _reject("Metric 'publications_in_year' requires a valid year or year range.")
+        if metric == "publications_by_topic" and not search_query:
+            return _reject("Metric 'publications_by_topic' requires a non-empty search_query.")
+        if metric == "faculty_by_topic":
+            if not search_query:
+                return _reject("Metric 'faculty_by_topic' requires a non-empty search_query.")
+            if has_year_filters:
+                return _reject("Metric 'faculty_by_topic' does not support year filters.")
+        if metric == "faculty_publication_count" and not safe_entities.get("faculty_name"):
+            return _reject("Metric 'faculty_publication_count' requires a non-empty faculty_name.")
+    elif intent == INTENT_PUBLICATION_EXPLAIN:
+        if not safe_entities.get("publication_ids"):
+            return _reject("Publication explanation intent requires a valid publication UUID.")
+    elif intent == INTENT_PUBLICATION_COMPARE:
+        if len(safe_entities.get("publication_ids") or []) < 2:
+            return _reject("Publication comparison intent requires two valid publication UUIDs.")
+    elif intent == INTENT_PUBLICATION_DISCOVERY:
         if not search_query and not safe_entities.get("faculty_ids"):
-            return _reject("Discovery intent requires a non-empty search_query.")
+            return _reject("Publication discovery requires a non-empty search_query or faculty_ids.")
+    elif intent == INTENT_FACULTY_DISCOVERY:
+        if not search_query:
+            return _reject("Faculty discovery requires a non-empty search_query.")
+    elif intent == INTENT_COMBINED_DISCOVERY:
+        if not search_query:
+            return _reject("Combined discovery requires a non-empty search_query.")
+    elif intent == INTENT_UNSUPPORTED:
+        if safe_filters or safe_entities:
+            return _reject("Unsupported intent must not carry filters or entities.")
 
     # Derive execution flags strictly from the allowlisted intent (never trust LLM flags).
     return _build_plan(
@@ -493,15 +537,6 @@ def _deterministic_plan(
                 reason="Publication count by year query detected.",
             )
 
-        if year_filters:
-            return _build_plan(
-                intent=INTENT_ANALYTICS,
-                original_question=question,
-                filters={"metric": "publications_in_year", **year_filters},
-                requires_analytics=True,
-                reason="Publication count for specific year/range detected.",
-            )
-
         topic_match = _TOPIC_COUNT_RE.search(question)
         if topic_match:
             topic = topic_match.group(1).strip(" ?.,!;:")
@@ -509,9 +544,18 @@ def _deterministic_plan(
                 intent=INTENT_ANALYTICS,
                 original_question=question,
                 search_query=topic,
-                filters={"metric": "publications_by_topic"},
+                filters={"metric": "publications_by_topic", **year_filters},
                 requires_analytics=True,
                 reason="Publication count by research topic detected.",
+            )
+
+        if year_filters:
+            return _build_plan(
+                intent=INTENT_ANALYTICS,
+                original_question=question,
+                filters={"metric": "publications_in_year", **year_filters},
+                requires_analytics=True,
+                reason="Publication count for specific year/range detected.",
             )
 
         return _build_plan(

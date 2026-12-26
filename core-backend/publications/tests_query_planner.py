@@ -175,7 +175,7 @@ class QueryPlannerAndContextTests(TestCase):
         mock_resp = MagicMock()
         mock_resp.raise_for_status.return_value = None
         mock_resp.json.return_value = {
-            "response": '{"intent": "PUBLICATION_DISCOVERY", "search_query": "gujarati nlp", "sql": "DROP TABLE publications;"}'
+            "response": '{"intent": "PUBLICATION_DISCOVERY", "search_query": "gujarati nlp"}'
         }
         cm = MagicMock()
         cm.__enter__.return_value.post.return_value = mock_resp
@@ -186,7 +186,23 @@ class QueryPlannerAndContextTests(TestCase):
             p = plan_query("gujarati nlp overview")
         self.assertEqual(p["intent"], INTENT_PUBLICATION_DISCOVERY)
         self.assertEqual(p["planner_source"], "ollama_fallback")
-        self.assertNotIn("sql", p)
+
+        # Unknown key ('sql') MUST now be rejected explicitly instead of ignored
+        sql_resp = MagicMock()
+        sql_resp.raise_for_status.return_value = None
+        sql_resp.json.return_value = {
+            "response": '{"intent": "PUBLICATION_DISCOVERY", "search_query": "gujarati nlp", "sql": "DROP TABLE publications;"}'
+        }
+        cm_sql = MagicMock()
+        cm_sql.__enter__.return_value.post.return_value = sql_resp
+        with (
+            override_settings(QUERY_PLANNER_LLM_FALLBACK_ENABLED=True),
+            patch("publications.query_planner.httpx.Client", return_value=cm_sql),
+        ):
+            p_sql = plan_query("gujarati nlp overview")
+        self.assertEqual(p_sql["intent"], INTENT_UNSUPPORTED)
+        self.assertTrue(p_sql["requires_clarification"])
+        self.assertIn("unknown plan keys", p_sql["reason"].lower())
 
         # Timeout -> graceful UNSUPPORTED with requires_clarification
         with (
@@ -679,3 +695,116 @@ class QueryPlannerAndContextTests(TestCase):
             )["intent"],
             INTENT_UNSUPPORTED,
         )
+
+    def test_step6a1_faculty_reference_resolution_states(self):
+        import uuid
+
+        bad_uuid = str(uuid.uuid4())
+        # All valid
+        r_all = self.client.post(
+            "/api/v1/assistant/plan/",
+            {
+                "question": "What publications have they written?",
+                "conversation_context": {"referenced_faculty_ids": [str(self.fac_a.id)]},
+            },
+            format="json",
+        )
+        self.assertEqual(r_all.status_code, 200)
+        self.assertFalse(r_all.data["context"]["requires_clarification"])
+        self.assertTrue(len(r_all.data["context"]["publications"]) >= 1)
+
+        # Mixed valid + invalid -> returns valid results + warning, no clarification block
+        r_mixed = self.client.post(
+            "/api/v1/assistant/plan/",
+            {
+                "question": "What publications have they written?",
+                "conversation_context": {"referenced_faculty_ids": [str(self.fac_a.id), bad_uuid]},
+            },
+            format="json",
+        )
+        self.assertEqual(r_mixed.status_code, 200)
+        self.assertFalse(r_mixed.data["context"]["requires_clarification"])
+        self.assertTrue(len(r_mixed.data["context"]["publications"]) >= 1)
+        self.assertTrue(any(bad_uuid in w for w in r_mixed.data["context"]["warnings"]))
+
+        # All invalid -> requires_clarification=True and clear warning
+        r_none = self.client.post(
+            "/api/v1/assistant/plan/",
+            {
+                "question": "What publications have they written?",
+                "conversation_context": {"referenced_faculty_ids": [bad_uuid]},
+            },
+            format="json",
+        )
+        self.assertEqual(r_none.status_code, 200)
+        self.assertTrue(r_none.data["context"]["requires_clarification"])
+        self.assertEqual(r_none.data["context"]["publications"], [])
+        self.assertTrue(any("none of the referenced faculty" in w.lower() for w in r_none.data["context"]["warnings"]))
+
+    def test_step6a1_strict_metric_and_intent_plan_validation(self):
+        # Unknown top-level / filter / entity keys rejected
+        self.assertEqual(validate_and_normalize_plan({"intent": "PUBLICATION_DISCOVERY", "search_query": "ai", "extra": 1}, "q")["intent"], INTENT_UNSUPPORTED)
+        self.assertEqual(validate_and_normalize_plan({"intent": "ANALYTICS", "filters": {"metric": "total_publications", "bad": 1}}, "q")["intent"], INTENT_UNSUPPORTED)
+        self.assertEqual(validate_and_normalize_plan({"intent": "PUBLICATION_EXPLAIN", "entities": {"publication_ids": [str(self.pub_shared.id)], "bad": 1}}, "q")["intent"], INTENT_UNSUPPORTED)
+
+        # Metric-specific rejections
+        self.assertEqual(validate_and_normalize_plan({"intent": "ANALYTICS", "filters": {"metric": "publications_by_topic"}}, "q")["intent"], INTENT_UNSUPPORTED)
+        self.assertEqual(validate_and_normalize_plan({"intent": "ANALYTICS", "filters": {"metric": "faculty_by_topic"}}, "q")["intent"], INTENT_UNSUPPORTED)
+        self.assertEqual(validate_and_normalize_plan({"intent": "ANALYTICS", "filters": {"metric": "faculty_publication_count"}}, "q")["intent"], INTENT_UNSUPPORTED)
+        self.assertEqual(validate_and_normalize_plan({"intent": "ANALYTICS", "filters": {"metric": "total_publications", "year": 2024}}, "q")["intent"], INTENT_UNSUPPORTED)
+        self.assertEqual(validate_and_normalize_plan({"intent": "ANALYTICS", "filters": {"metric": "total_faculty", "year": 2024}}, "q")["intent"], INTENT_UNSUPPORTED)
+        self.assertEqual(validate_and_normalize_plan({"intent": "ANALYTICS", "filters": {"metric": "publications_in_year"}}, "q")["intent"], INTENT_UNSUPPORTED)
+        self.assertEqual(validate_and_normalize_plan({"intent": "ANALYTICS", "search_query": "nlp", "filters": {"metric": "faculty_by_topic", "year": 2024}}, "q")["intent"], INTENT_UNSUPPORTED)
+
+        # FACULTY_DISCOVERY with only faculty_ids and empty search_query rejected
+        self.assertEqual(
+            validate_and_normalize_plan({"intent": "FACULTY_DISCOVERY", "search_query": "", "entities": {"faculty_ids": [str(self.fac_a.id)]}}, "q")["intent"],
+            INTENT_UNSUPPORTED,
+        )
+        # UNSUPPORTED carrying filters/entities rejected
+        self.assertEqual(
+            validate_and_normalize_plan({"intent": "UNSUPPORTED", "filters": {"year": 2024}}, "q")["intent"],
+            INTENT_UNSUPPORTED,
+        )
+
+        # Valid plans accepted for all 7 analytics metrics
+        valid_cases = [
+            {"intent": "ANALYTICS", "filters": {"metric": "total_publications"}},
+            {"intent": "ANALYTICS", "filters": {"metric": "total_faculty"}},
+            {"intent": "ANALYTICS", "filters": {"metric": "publications_in_year", "year": 2024}},
+            {"intent": "ANALYTICS", "filters": {"metric": "publications_by_year", "year_from": 2020, "year_to": 2024}},
+            {"intent": "ANALYTICS", "search_query": "cryptography", "filters": {"metric": "publications_by_topic", "year_from": 2020, "year_to": 2024}},
+            {"intent": "ANALYTICS", "search_query": "nlp", "filters": {"metric": "faculty_by_topic"}},
+            {"intent": "ANALYTICS", "entities": {"faculty_name": "Alice Patel"}, "filters": {"metric": "faculty_publication_count", "year": 2024}},
+        ]
+        for payload in valid_cases:
+            res = validate_and_normalize_plan(payload, "q")
+            self.assertEqual(res["intent"], INTENT_ANALYTICS, f"Expected ANALYTICS for {payload}")
+
+    def test_step6a1_topic_count_year_precedence_and_faculty_topic_variants(self):
+        p1 = plan_query("How many publications are related to quantum computing between 2020 and 2024?")
+        self.assertEqual(p1["filters"], {"metric": "publications_by_topic", "year_from": 2020, "year_to": 2024})
+        self.assertEqual(p1["search_query"].lower(), "quantum computing")
+
+        p2 = plan_query("How many publications were published between 2020 and 2024?")
+        self.assertEqual(p2["filters"], {"metric": "publications_in_year", "year_from": 2020, "year_to": 2024})
+
+        p3 = plan_query("How many publications are related to cryptography in 2023?")
+        self.assertEqual(p3["filters"], {"metric": "publications_by_topic", "year": 2023})
+        self.assertEqual(p3["search_query"].lower(), "cryptography")
+
+        p4 = plan_query("Show publication counts by year between 2020 and 2024.")
+        self.assertEqual(p4["filters"], {"metric": "publications_by_year", "year_from": 2020, "year_to": 2024})
+
+        faculty_variants = [
+            ("How many faculty members work on NLP?", "nlp"),
+            ("How many faculty members research NLP?", "nlp"),
+            ("How many professors specialize in machine learning?", "machine learning"),
+            ("How many researchers focus on computer vision?", "computer vision"),
+            ("How many faculty members are working in cybersecurity?", "cybersecurity"),
+        ]
+        for question, expected_topic in faculty_variants:
+            plan = plan_query(question)
+            self.assertEqual(plan["intent"], INTENT_ANALYTICS, question)
+            self.assertEqual(plan["filters"].get("metric"), "faculty_by_topic", question)
+            self.assertEqual(plan["search_query"].lower(), expected_topic, question)
