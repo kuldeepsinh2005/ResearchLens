@@ -7,8 +7,11 @@ from django.contrib.postgres.indexes import GinIndex
 from django.contrib.postgres.search import SearchVector
 from django.db import models
 from django.db.models import F, Q
+from pgvector.django import VectorField
 
 from .services import normalize_doi, normalize_title
+
+EMBEDDING_DIMENSIONS = 384
 
 
 class VenueType(models.TextChoices):
@@ -531,3 +534,47 @@ class EnrichmentRetryState(models.Model):
             f"retries={self.retry_count}/{self.MAX_RETRY_ATTEMPTS}, "
             f"outcome={self.last_outcome})"
         )
+
+
+class PublicationEmbedding(models.Model):
+    """Stores a single 384-dimensional vector embedding for a canonical Publication."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    publication = models.OneToOneField(
+        Publication,
+        on_delete=models.CASCADE,
+        related_name="embedding",
+    )
+    embedding = VectorField(dimensions=EMBEDDING_DIMENSIONS)
+    model_name = models.CharField(max_length=128)
+    content_hash = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "publication_embeddings"
+
+    def __str__(self) -> str:
+        return f"PublicationEmbedding({self.publication_id}, {self.model_name})"
+
+
+class FacultyEmbedding(models.Model):
+    """Stores a single 384-dimensional vector embedding for a canonical FacultyProfile."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    faculty = models.OneToOneField(
+        "faculty.FacultyProfile",
+        on_delete=models.CASCADE,
+        related_name="embedding",
+    )
+    embedding = VectorField(dimensions=EMBEDDING_DIMENSIONS)
+    model_name = models.CharField(max_length=128)
+    content_hash = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "faculty_embeddings"
+
+    def __str__(self) -> str:
+        return f"FacultyEmbedding({self.faculty_id}, {self.model_name})"

@@ -23,6 +23,26 @@ This log records architectural and implementation decisions for ResearchLens. Ne
 | 2026-12-17 | Restrict canonical publication metadata edits (`PATCH /api/v1/publications/<pk>/` and `/admin/<pk>/`) to `DEPT_ADMIN` (department-exclusive: ≥1 linked faculty in admin's dept, 0 in other depts) and `SUPER_ADMIN` (supersedes 2026-12-09 faculty metadata editing). | Protects shared canonical metadata and author lists from conflicting co-author edits; faculty retain self-service association lifecycle actions (`approve`, `reject`, `remove`, `restore`, `unclaim`, `re-add`, `correct-position`). |
 | 2026-12-17 | Admin release, reassign, and swap record `UNCLAIMED` suppression on vacated source slots, while `get_faculty_dismissed_queryset()` excludes publications where the faculty already holds another association (`Exists`/`OuterRef`). | Prevents discovery from restoring old vacated slots while avoiding misleading "Rejected & Unclaimed" entries after admin position corrections. |
 | 2026-12-22 | Phase 4A.5.3 repository-wide duplicate scan accepts the existing `MAX_CANDIDATES = 100` per-source DB cap as an MVP trade-off with deterministic lower-UUID pair ownership and signed stateless `continuation_token` binding `scan_run_id`, `scan_started_at`, `updated_after`, and `dry_run`. | Avoids a scan-state table or background queue; discovery is bounded and best-effort rather than mathematically exhaustive if a publication exceeds 100 asymmetric candidate hits. |
+| 2026-12-26 | **Hybrid Search + LLM Q&A — Step 1 (Embedding Infrastructure & Service Integration):** Explicitly enable `pgvector` on PostgreSQL 16 (`pgvector/pgvector:pg16`, preserving `pgdata`), add `PublicationEmbedding` (`publication_embeddings`) and `FacultyEmbedding` (`faculty_embeddings`) with 384-dim `VectorField` and `content_hash`, add deterministic text builders (`publications/embedding_text.py`), add FastAPI `POST /nlp/embeddings/generate/` + `GET /health/ready/` using `BAAI/bge-small-en-v1.5` (CPU default, cached in `nlp_model_cache:/models`), and add Django HTTP client (`publications/embedding_client.py`). | Keeps FastAPI stateless with zero DB credentials/Django imports; keeps Django as sole schema/auth/business-logic owner. No vector indexes, backfill, sync, hybrid search, Ollama, or UI yet (subsequent steps). |
+
+## Step 1 Embedding Infrastructure Notes
+
+- **Dependencies:** `core-backend/requirements.txt` adds `pgvector>=0.3.6,<0.4`. `nlp-service/requirements.txt` adds `sentence-transformers>=3.3,<4.0` and `torch>=2.5,<2.7` (installed from the CPU wheel index in `nlp-service/Dockerfile`).
+- **PostgreSQL & backup precaution:** `docker-compose.yml` uses `pgvector/pgvector:pg16` with the existing `pgdata` volume, credentials, and `5433:5432` port mapping unchanged. Always back up before recreating `db`:
+  ```powershell
+  docker compose exec -T db pg_dump -U rl_admin -d researchlens --format=custom --file=/tmp/researchlens_pre_pgvector.dump
+  docker compose cp db:/tmp/researchlens_pre_pgvector.dump ./researchlens_pre_pgvector.dump
+  ```
+  Never run `docker compose down -v`.
+- **Environment variables (`nlp` service):** `EMBEDDING_MODEL=BAAI/bge-small-en-v1.5`, `EMBEDDING_DIMENSIONS=384`, `MODEL_CACHE_DIR=/models` (backed by named volume `nlp_model_cache`). Optional `EMBEDDING_LOAD_ON_STARTUP=false` disables startup model loading for unit tests.
+- **FastAPI contract:**
+  - `GET /health/` → `{"service": "nlp", "status": "ok"}` (process health, always 200 when running).
+  - `GET /health/ready/` → `200` when model is loaded (`ready: true`), `503` otherwise (`ready: false`).
+  - `POST /nlp/embeddings/generate/` → Request: `{"texts": ["..."]}` (1–64 non-empty strings, max 8192 chars each). Response: `{"model": "BAAI/bge-small-en-v1.5", "dimensions": 384, "embeddings": [[...]]}`.
+- **Django client:** `publications.embedding_client.generate_embeddings(texts, ...)` uses `settings.NLP_SERVICE_URL`, validates dimensions/count/finite floats, applies connect/read timeouts, and raises `EmbeddingClientError` on failure. Never call inside model `save()` or open DB transactions.
+- **Test commands:**
+  - Django: `docker compose exec -T backend python manage.py test publications.tests_embeddings --noinput -v 2`
+  - FastAPI: `docker compose exec -T -e EMBEDDING_LOAD_ON_STARTUP=false nlp pytest -v`
 
 ## Superseded Proposals
 

@@ -7,18 +7,42 @@ canonical writes or approval actions.
 
 from __future__ import annotations
 
+import os
 import re
 import unicodedata
+from contextlib import asynccontextmanager
 from difflib import SequenceMatcher
 from typing import Any
 
-from fastapi import FastAPI
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, field_validator
+
+from .embeddings import (
+    MAX_BATCH_SIZE,
+    MAX_TEXT_LENGTH,
+    EmbeddingInferenceError,
+    EmbeddingModelUnavailableError,
+    embedding_service,
+)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Skip automatic model download/load only when explicitly disabled (e.g. unit tests).
+    if os.getenv("EMBEDDING_LOAD_ON_STARTUP", "true").strip().lower() not in {"0", "false", "no"}:
+        embedding_service.load()
+    yield
+
 
 app = FastAPI(
     title="ResearchLens NLP Assistance Service",
-    version="1.0.0",
-    description="Stateless, optional NLP assistance for author matching and topic extraction.",
+    version="1.1.0",
+    description=(
+        "Stateless NLP assistance for author matching, topic extraction, "
+        "and text embedding generation."
+    ),
+    lifespan=lifespan,
 )
 
 _PREFIX_RE = re.compile(r"^(?:dr|prof|mr|mrs|ms|miss|shri|smt|er)\.?(?:\s+|$)", re.IGNORECASE)
@@ -194,6 +218,60 @@ def _score_candidate(
 @app.get("/health/")
 def health() -> dict[str, str]:
     return {"service": "nlp", "status": "ok"}
+
+
+@app.get("/health/ready/")
+def health_ready():
+    status = embedding_service.status()
+    if not status["ready"]:
+        return JSONResponse(
+            status_code=503,
+            content={"service": "nlp", "status": "not_ready", **status},
+        )
+    return {"service": "nlp", "status": "ready", **status}
+
+
+class GenerateEmbeddingsRequest(BaseModel):
+    texts: list[str] = Field(..., min_length=1, max_length=MAX_BATCH_SIZE)
+
+    @field_validator("texts")
+    @classmethod
+    def validate_texts(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for idx, text in enumerate(values):
+            if not isinstance(text, str):
+                raise ValueError(f"texts[{idx}] must be a string.")
+            stripped = text.strip()
+            if not stripped:
+                raise ValueError(f"texts[{idx}] must not be empty.")
+            if len(stripped) > MAX_TEXT_LENGTH:
+                raise ValueError(
+                    f"texts[{idx}] exceeds maximum length of {MAX_TEXT_LENGTH} characters."
+                )
+            cleaned.append(stripped)
+        return cleaned
+
+
+class GenerateEmbeddingsResponse(BaseModel):
+    model: str
+    dimensions: int
+    embeddings: list[list[float]]
+
+
+@app.post("/nlp/embeddings/generate/", response_model=GenerateEmbeddingsResponse)
+def generate_embeddings(payload: GenerateEmbeddingsRequest) -> GenerateEmbeddingsResponse:
+    try:
+        vectors = embedding_service.embed_texts(payload.texts)
+    except EmbeddingModelUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except EmbeddingInferenceError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    return GenerateEmbeddingsResponse(
+        model=embedding_service.model_name,
+        dimensions=embedding_service.dimensions,
+        embeddings=vectors,
+    )
 
 
 @app.post("/nlp/author-match/", response_model=AuthorMatchResponse)
