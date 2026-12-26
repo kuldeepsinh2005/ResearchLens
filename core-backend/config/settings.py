@@ -147,6 +147,13 @@ EMBEDDING_MODEL = (
     or "BAAI/bge-small-en-v1.5"
 )
 EMBEDDING_DIMENSIONS = int(os.getenv("EMBEDDING_DIMENSIONS", "384"))
+QUERY_PLANNER_LLM_FALLBACK_ENABLED = (
+    os.getenv("QUERY_PLANNER_LLM_FALLBACK_ENABLED", "False").strip().lower()
+    in {"1", "true", "yes"}
+)
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434").strip().rstrip("/")
+QUERY_PLANNER_OLLAMA_MODEL = os.getenv("QUERY_PLANNER_OLLAMA_MODEL", "llama3.2:3b").strip()
+QUERY_PLANNER_TIMEOUT_SECONDS = float(os.getenv("QUERY_PLANNER_TIMEOUT_SECONDS", "5.0"))
 
 LOGGING = {
     "version": 1,

@@ -7,6 +7,8 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
+from publications.assistant_views import AssistantPlanView
+
 
 @api_view(["GET"])
 @permission_classes([AllowAny])
@@ -36,4 +38,5 @@ urlpatterns = [
     path("api/v1/faculty/", include("faculty.urls")),
     path("api/v1/publications/", include("publications.urls")),
     path("api/v1/discovery/", include("publications.discovery_urls")),
+    path("api/v1/assistant/plan/", AssistantPlanView.as_view(), name="assistant-plan"),
 ]

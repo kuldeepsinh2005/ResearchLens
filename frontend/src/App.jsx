@@ -1,6 +1,7 @@
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import Layout from "./components/Layout.jsx";
 import ProtectedRoute from "./components/ProtectedRoute.jsx";
+import { AssistantProvider } from "./context/AssistantContext.jsx";
 import { AuthProvider } from "./context/AuthContext.jsx";
 import AdminWorkspacePage from "./pages/AdminWorkspacePage.jsx";
 import FacultyDirectoryPage from "./pages/FacultyDirectoryPage.jsx";
@@ -13,34 +14,36 @@ import PublicationsPage from "./pages/PublicationsPage.jsx";
 export default function App() {
   return (
     <AuthProvider>
-      <BrowserRouter>
-        <Routes>
-          <Route element={<Layout />}>
-            <Route path="/" element={<FacultyDirectoryPage />} />
-            <Route path="/faculty/:id" element={<FacultyProfilePage />} />
-            <Route path="/publications" element={<PublicationsPage />} />
-            <Route path="/publications/:id" element={<PublicationDetailPage />} />
-            <Route path="/login" element={<LoginPage />} />
-            <Route
-              path="/faculty-workspace"
-              element={
-                <ProtectedRoute allowedRoles={["FACULTY"]}>
-                  <FacultyWorkspacePage />
-                </ProtectedRoute>
-              }
-            />
-            <Route
-              path="/admin"
-              element={
-                <ProtectedRoute allowedRoles={["DEPT_ADMIN", "SUPER_ADMIN"]}>
-                  <AdminWorkspacePage />
-                </ProtectedRoute>
-              }
-            />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Route>
-        </Routes>
-      </BrowserRouter>
+      <AssistantProvider>
+        <BrowserRouter>
+          <Routes>
+            <Route element={<Layout />}>
+              <Route path="/" element={<FacultyDirectoryPage />} />
+              <Route path="/faculty/:id" element={<FacultyProfilePage />} />
+              <Route path="/publications" element={<PublicationsPage />} />
+              <Route path="/publications/:id" element={<PublicationDetailPage />} />
+              <Route path="/login" element={<LoginPage />} />
+              <Route
+                path="/faculty-workspace"
+                element={
+                  <ProtectedRoute allowedRoles={["FACULTY"]}>
+                    <FacultyWorkspacePage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/admin"
+                element={
+                  <ProtectedRoute allowedRoles={["DEPT_ADMIN", "SUPER_ADMIN"]}>
+                    <AdminWorkspacePage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Route>
+          </Routes>
+        </BrowserRouter>
+      </AssistantProvider>
     </AuthProvider>
   );
 }
