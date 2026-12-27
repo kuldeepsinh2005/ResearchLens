@@ -1,5 +1,7 @@
 # ResearchLens — Project Status
 
+> **Historical Snapshot (2026-12-18, baseline `4a9b3a1`):** This document reflects the earlier Batch 2 cycle prior to Phase 4A.4/4A.5, enrichment retries, and Hybrid Search / LLM Q&A Steps 1–7. For current status at `a3378e7`, use `IMPLEMENTATION_STATUS.md`, `DECISIONS.md`, and `TESTING_STATUS.md`.
+
 **Last Updated:** 2026-12-18  
 **Repository Baseline:** Commit `4a9b3a1` (`small fix`, following `c15a073` Batch 2 Remediation 2)
 

@@ -1,5 +1,7 @@
 # ResearchLens --- Module Implementation Guide
 
+> **Historical Reference (v1.0, aligned with initial v2.1 spec):** Describes the foundational Modules 1–7 cycle prior to later duplicate-decision, enrichment, and Hybrid Search / LLM Q&A milestones (`a3378e7`). Use `IMPLEMENTATION_STATUS.md`, `DECISIONS.md`, and `GEMINI.md` for current architecture and progress.
+
 **Version:** 1.0\
 **Aligned with:** ResearchLens v2.1 project specification\
 **Purpose:** Explain what each implementation module is responsible for,

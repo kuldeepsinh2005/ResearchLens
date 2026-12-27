@@ -1,9 +1,11 @@
 # ResearchLens — Testing Status
 
-**Last Updated:** 2026-12-18
+**Last Updated:** 2026-12-27
+**Repository Baseline:** `a3378e7` (`main`)
 
-> Status labels: `NOT_STARTED`, `IN_PROGRESS`, `IMPLEMENTED`, `TESTED`, `DEFERRED`, `BLOCKED`.  
-> No test is marked `TESTED` unless executed and observed passing.
+> Status labels: `NOT_STARTED`, `IN_PROGRESS`, `IMPLEMENTED`, `TESTED`, `PARTIALLY_VERIFIED`, `DEFERRED`, `BLOCKED`.
+> Automated Django test counts do **not** include FastAPI/NLP `pytest` tests or frontend UI tests.
+> Individual live checks are recorded separately from comprehensive end-to-end verification.
 
 ---
 
@@ -11,60 +13,70 @@
 
 | Scenario / Suite | Expected Result | Actual Result | Status | Date Tested | Notes |
 |---|---|---|---|---|---|
-| Full Django backend suite (`docker compose exec -T backend python manage.py test -v 2`) | All unit, API, RBAC, lifecycle, ingestion, NLP-client, E2E, and concurrency tests pass. | `Ran 166 tests in 73.570s` — `OK` (0 failures, 0 errors). | `TESTED` | 2026-12-17 | Executed after final edit of Batch 2 Remediation 2 (`c15a073`). |
-| Batch 2 Admin suite (`publications.tests_batch2_admin`) | Authorization/scoping, metadata edit, author CRUD/reorder, assign/release/reassign/swap/status, serializer contract, suppression retention, dismissed exclusion, atomicity, and concurrency pass. | `Ran 7 tests in 5.159s` — `OK`. | `TESTED` | 2026-12-17 | Includes `Batch2AdminConcurrencyTests` (`TransactionTestCase`). |
-| Standalone `nlp-service` `pytest` suite (`nlp-service/tests/test_nlp.py`) | `/health/`, `/nlp/author-match/`, `/nlp/extract-topics/` pass. | Not re-run in this documentation session (`6/6` reported passing on 2026-12-14). | `IMPLEMENTED` | — | Django-side `publications.tests_nlp` passed inside the 166-test run on 2026-12-17. |
-| Standalone `scripts/faculty_scraper` `pytest` suite | Offline HTML extractor/normalizer/validator tests pass. | Not re-run in this session (`9/9` reported passing on 2026-12-12). | `IMPLEMENTED` | — | `import_faculty` Django management tests ran inside the 166-test suite. |
+| Full Django backend suite (`docker compose exec -T backend python manage.py test --noinput -v 1`) | All unit, API, RBAC, lifecycle, ingestion, duplicate-decision, enrichment, retrieval, planner, answer-generation, citation-validation, and concurrency tests pass. | `Ran 400 tests in 133.187s` — `OK` (0 failures, 0 errors). | `TESTED` | 2026-12-27 | Executed at `a3378e7`. Ollama answer-generation tests mock Ollama HTTP responses. |
+| Focused assistant suite (`publications.tests_answer_generator`, `tests_query_planner`, `tests_retrieval`) | Query planning, year-range enforcement, analytics, semantic evidence isolation, citations, relationships, rate limiting, and retrieval pass. | `Ran 49 tests in 17.131s` — `OK`. | `TESTED` | 2026-12-27 | Subset of the 400-test run. |
+| Historical Batch 2 baseline (`4a9b3a1`) | Earlier milestone verification before duplicate decisions, enrichment retry, and Steps 1–7. | `Ran 166 tests in 73.570s` — `OK`. | `TESTED` | 2026-12-17 | Historical record only (superseded by the 400-test run). |
 
 ---
 
-## 2. Frontend Build Verification
+## 2. Django Checks & Migration Consistency
+
+| Check | Expected Result | Actual Result | Status | Date Tested |
+|---|---|---|---|---|
+| `docker compose exec -T backend python manage.py check` | 0 system check issues. | `System check identified no issues (0 silenced).` | `TESTED` | 2026-12-27 |
+| `docker compose exec -T backend python manage.py makemigrations --check --dry-run` | No pending model changes. | `No changes detected`. | `TESTED` | 2026-12-27 |
+| `docker compose exec -T backend python manage.py migrate --check` | All migrations applied cleanly. | Exited `0` (no unapplied migrations). | `TESTED` | 2026-12-27 |
+| `git diff --check` | Clean diff whitespace. | Exited `0`. | `TESTED` | 2026-12-27 |
+
+---
+
+## 3. FastAPI / NLP & Scraper Tests
+
+| Suite | Status | Notes |
+|---|---|---|
+| Standalone `nlp-service` `pytest` suite (`nlp-service/tests/test_nlp.py`) | Historical (`6/6` reported passing on 2026-12-14) | **Not freshly re-run at `a3378e7`.** No FastAPI files changed during Step 7 follow-up corrections. |
+| Standalone `scripts/faculty_scraper` `pytest` suite | Historical (`9/9` reported passing on 2026-12-12) | **Not freshly re-run at `a3378e7`.** `import_faculty` Django tests remain in the 400-test suite. |
+
+---
+
+## 4. Frontend Build & Automated UI Tests
 
 | Scenario | Expected Result | Actual Result | Status | Date Tested | Notes |
 |---|---|---|---|---|---|
-| Production Vite bundle (`docker compose exec -T frontend npm run build`) | Zero syntax/import/JSX/CSS build errors. | `✓ 53 modules transformed`, `✓ built in 1.76s` (exit code `0`). | `TESTED` | 2026-12-17 | Run after `AdminPublicationManagementPanel.jsx` fix. |
-| Automated frontend unit/UI tests | Component rendering and interaction tests pass. | No test runner configured in `frontend/package.json`. | `NOT_STARTED` | — | UI behavior verified via code inspection + production build; manual browser testing required. |
+| Production Vite bundle (`docker compose exec -T frontend npm run build`) | Zero syntax/import/JSX/CSS build errors. | `vite v5.4.21`, `✓ 58 modules transformed`, `✓ built in 1.95s` (exit code `0`). | `TESTED` | 2026-12-27 | Run at `a3378e7` after adding the related-suggestions panel. |
+| Automated frontend unit/UI test suite | Component rendering and interaction tests pass. | No test runner configured in `frontend/package.json`. | `NOT_STARTED` | — | UI correctness relies on code inspection, production build, and manual testing. |
 
 ---
 
-## 3. Django Checks & Migration Consistency
+## 5. Manual PowerShell API Regression (`/api/v1/assistant/plan/`)
 
-| Check | Expected Result | Actual Result | Status | Date Tested | Notes |
-|---|---|---|---|---|---|
-| `docker compose exec -T backend python manage.py check` | 0 system check issues. | `System check identified no issues (0 silenced).` | `TESTED` | 2026-12-17 | — |
-| `docker compose exec -T backend python manage.py makemigrations --check --dry-run` | No pending model changes. | `No changes detected`. | `TESTED` | 2026-12-17 | Confirms 5-table schema is in sync with migrations. |
-| Table inventory (`connection.introspection.table_names()`) | Exactly 5 core app tables (`departments`, `users`, `faculty_profiles`, `publications`, `publication_authors`) plus standard Django auth/session/migration tables. | Verified exact 5 app tables present. | `TESTED` | 2026-12-17 | — |
-| `docker compose config --quiet` & `git diff --check` | Valid Compose config and clean diff whitespace. | Both exited `0`. | `TESTED` | 2026-12-17 | — |
+Executed at `a3378e7` via `.\test_script.ps1 -FacultyName "Bhavika Gambhava" -OutputFile "test_results.json"` against live `http://localhost:8000/api/v1/assistant/plan/` (note: tests planning, retrieval, and evidence separation — **not** Ollama answer generation):
 
----
+| Test | Actual Result | Status |
+|---|---|---|
+| Faculty summary — approved associations only | All 8 returned publications have an approved association with `Dr. Bhavika M. Gambhava`. | `TESTED` |
+| Strict year range (`Show papers published after 2022 but before 2026.`) | Planner applied `2023–2025`; all returned publications with known years are within range. | `TESTED` |
+| Mixed retrieval — evidence separation (`Which papers use deep learning for sign language?`) | Semantic-only results isolated in `related_suggestions` (`8`); factual `publications`: `0`; `evidence_sufficient`: `false`. | `TESTED` |
 
-## 4. Manual Functional Testing
-
-| Scenario | Expected Result | Actual Result | Status | Date Tested | Notes |
-|---|---|---|---|---|---|
-| Admin Workspace -> Publication Management UI (metadata edit, author reorder/add/delete, assign/release/reassign/swap, status button visibility) | **Reject** only appears on `PENDING` non-hidden rows; unclaimed rows show **Assign Faculty**/**Delete** only; mutations update UI cleanly. | Not yet executed in live browser after `c15a073`. | `NOT_STARTED` | — | Pending manual QA walkthrough. |
-| Faculty Workspace -> Rejected & Unclaimed after admin swap/reassignment vs full release | Swapped/reassigned faculty do not see false entry; released faculty can re-add original slot. | Automated API tests passed; live browser walkthrough pending. | `NOT_STARTED` | — | Pending manual QA walkthrough. |
-| Live external provider smoke check (Crossref, OpenAlex, ORCID, DDU scraper) | Live HTTP responses parse cleanly without timeout errors. | Dependent on external network/API availability; not run in this session. | `NOT_STARTED` | — | Automated suite uses mocked provider responses. |
+Raw responses saved to `test_results.json`.
 
 ---
 
-## 5. Permission Testing (Automated)
+## 6. Manual Assistant UI / Live Ollama Verification (Individual Scenarios)
 
-| Scenario | Expected Result | Actual Result | Status | Date Tested | Notes |
-|---|---|---|---|---|---|
-| Faculty attempting `PATCH /api/v1/publications/<pk>/` or `/api/v1/publications/admin/*` | HTTP `403 Forbidden`. | Verified in `tests.py`, `tests_e2e.py`, `tests_phase12.py`, and `tests_batch2_admin.py`. | `TESTED` | 2026-12-17 | Part of 166-test run. |
-| `DEPT_ADMIN` cross-department or unlinked publication management | HTTP `403` / `404` as scoped; cross-dept publications read-only (`is_manageable=False`). | Verified in `test_authorization_and_department_scoping_matrix`. | `TESTED` | 2026-12-17 | Part of 166-test run. |
-| Public visitor visibility | Only `APPROVED` & `is_removed=False` publications with active faculty/user/department visible. | Verified in `tests.py`, `tests_e2e.py`, `tests_phase12.py`. | `TESTED` | 2026-12-17 | Part of 166-test run. |
+User-provided live observations (classified as **individual live scenarios**, not comprehensive end-to-end verification):
 
----
+| Question | Observed Behavior | Status |
+|---|---|---|
+| `Which papers use deep learning for sign language?` | Returned `insufficient_evidence`; semantic related suggestions appeared separately from direct evidence and were not presented as factual citations. | `PARTIALLY_VERIFIED` |
+| `Show papers published after 2022 but before 2026.` | Returned a successful response using `llama3.2:latest`; citation `[P1]` was validated and rendered in the frontend alongside the answer. | `PARTIALLY_VERIFIED` |
 
-## 6. Data Integrity Testing (Automated)
-
-| Scenario | Expected Result | Actual Result | Status | Date Tested | Notes |
-|---|---|---|---|---|---|
-| Normalized DOI uniqueness, `normalized_title` protection, `publication_year >= 1` | Collisions/invalid inputs return `400`/`409` atomically. | Verified in `tests.py` and `tests_batch2_admin.py`. | `TESTED` | 2026-12-17 | — |
-| Release/reassign/swap suppression & transaction rollback on mid-flight error | `UNCLAIMED` suppression preserved; unrelated suppressions untouched; DB rolls back on error. | Verified in `test_serializer_contract_and_admin_suppression_regression` & `test_status_rules_and_dismissed_visibility_after_swap_reassign_release`. | `TESTED` | 2026-12-17 | — |
-| Concurrent claim / unclaim / re-add / admin assign (`TransactionTestCase`) | One succeeds (`200`), concurrent collision returns `409`, zero duplicate associations. | 4 concurrency tests passed in 166-test run. | `TESTED` | 2026-12-17 | — |
+### Outstanding Verification
+- More varied live Ollama queries against `POST /api/v1/assistant/ask/` (analytics, comparisons, co-authors, follow-ups).
+- Live verification of faculty research summaries.
+- Questions requesting unsupported details such as experimental datasets and accuracy figures.
+- Broader browser/UI regression across Assistant error handling, Ollama-unavailable fallback UI, and conversation reset on refresh/logout/login.
+- Manual browser walkthrough of earlier Admin Publication Management and Faculty Rejected & Unclaimed UI flows (pending since Batch 2).
 
 ---
 
@@ -72,5 +84,6 @@
 
 | Area | Status | Notes |
 |---|---|---|
-| Batch 3 extended concurrency stress & admin UI polish testing | `DEFERRED` | Deferred with Batch 3. |
-| Semantic search / `pgvector` / LLM Q&A / Redis-Celery testing | `DEFERRED` | Features are out of scope / deferred. |
+| Streaming LLM responses, persistent chat history, Text-to-SQL | `DEFERRED` | Out of scope / not approved. |
+| Citation counts, H-index, full-paper PDF parsing | `DEFERRED` | Out of scope / not approved. |
+| Extended concurrency stress testing beyond existing `TransactionTestCase` tests | `DEFERRED` | Not currently scheduled. |

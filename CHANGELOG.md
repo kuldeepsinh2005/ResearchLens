@@ -1,5 +1,7 @@
 # ResearchLens — Changelog
 
+> **Historical Snapshot (through 2026-12-17, baseline `4a9b3a1`):** Entries after Batch 2 Remediation 2 (including Phase 4A.4/4A.5, enrichment retries, and LLM Q&A Steps 1–7 through `a3378e7`) are tracked in `git log`, `IMPLEMENTATION_STATUS.md`, and `DECISIONS.md`.
+
 Chronological record of significant implementation milestones, remediations, and architectural updates.
 
 ---

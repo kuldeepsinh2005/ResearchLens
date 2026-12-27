@@ -10,7 +10,7 @@ The system maintains faculty profiles and publication metadata so users can disc
 
 ## 2. Initial scope
 
-### Included
+### Included (current baseline `a3378e7`)
 - Department directory and faculty profiles.
 - Faculty onboarding and deactivation/reactivation by authorized administrators.
 - Faculty self-service updates to permitted profile fields.
@@ -20,18 +20,19 @@ The system maintains faculty profiles and publication metadata so users can disc
 - OpenAlex and Crossref metadata retrieval/enrichment.
 - Independent faculty approval/rejection of publication associations.
 - Faculty removal/restoration of a publication from their own profile.
-- Direct shared metadata editing by faculty associated with a publication.
-- Basic duplicate prevention, with the full deduplication workflow deferred.
+- Direct shared metadata editing by authorized users (admin-controlled for canonical edits in Batch 2).
+- Duplicate detection, persistent duplicate decisions, and `SUPER_ADMIN`-confirmed merging.
 - Search, filtering, and a React frontend.
+- Approved Hybrid Search & LLM Q&A (Steps 1–7): `pgvector` embeddings (`BAAI/bge-small-en-v1.5`, 384 dims) stored in PostgreSQL, weighted PostgreSQL FTS, RRF hybrid retrieval, deterministic query planning, ORM analytics, local Ollama (`llama3.2:latest`) answer generation, request-scoped citation validation, semantic-suggestion isolation, and the `/assistant` React UI.
 
-### Excluded from the initial version
+### Excluded / Deferred
 - Storing PDFs or full research papers.
 - Citation counts, H-index, and citation-metric history.
-- AI semantic search, embeddings, LLM question answering, topic clustering, and advanced research analytics.
+- Dynamic Text-to-SQL, streaming LLM responses, persistent chat history, and general-purpose chatbot capabilities.
 - A general-purpose second backend, direct PostgreSQL access from FastAPI, or a separate NLP database.
 - Redis, Celery, background workers.
-- `pgvector`, `pg_trgm`, fuzzy matching, and automatic publication merging.
-- `PublicationChangeRequest`, `AuditLog`, `LEGACY_IMPORTED`, source-record/provenance-history tables, ingestion-job tables, and other extra workflow tables.
+- `pg_trgm` and automatic fuzzy publication merging.
+- `PublicationChangeRequest`, `AuditLog`, `LEGACY_IMPORTED`, and other unapproved workflow tables.
 
 Do not add excluded capabilities without explicit approval.
 
@@ -39,14 +40,15 @@ Do not add excluded capabilities without explicit approval.
 
 - **Frontend:** React + JavaScript + Vite + Tailwind CSS.
 - **Backend:** Python + Django + Django REST Framework. This is the only canonical backend (alongside the optional, stateless FastAPI NLP helper documented below).
-- **Database:** PostgreSQL 16.
+- **Database:** PostgreSQL 16 with `pgvector` (canonical database). Core 5 domain tables (`departments`, `users`, `faculty_profiles`, `publications`, `publication_authors`) plus approved implementation tables managed solely by Django migrations (`publication_duplicate_decisions` / `0008`–`0009`, `enrichment_retry_states` / `0010`, and `publication_embeddings` / `faculty_embeddings` / `0011`).
+- **Local LLM inference:** Ollama (`llama3.2:latest`) called directly from Django with strict JSON validation, evidence grounding, and citation checks.
 - **Authentication:** email/password + `djangorestframework-simplejwt`.
 - **Containers:** Docker Compose with `db`, `backend`, `nlp`, and `frontend`.
-- **NLP assistance (optional):** Stateless FastAPI helper (`nlp-service`, internal port `8001`) with no PostgreSQL credentials, no canonical DB writes, and strict Django validation/fallback.
+- **NLP assistance (optional):** Stateless FastAPI helper (`nlp-service`, internal port `8001`) with no PostgreSQL credentials, no canonical DB writes, and strict Django validation/fallback (including embedding generation via `BAAI/bge-small-en-v1.5`).
 - **Publication discovery:** Google Scholar is the primary discovery source, using permitted faculty exports/imports or authorized providers only.
 - **Metadata enrichment:** OpenAlex and Crossref are secondary sources.
 
-Django owns all models, migrations, writes, business rules, and authorization; the FastAPI NLP helper is strictly stateless, optional, and has no PostgreSQL credentials or canonical business-logic ownership. Deployment optimization is not a current priority.
+Django owns all models, migrations, writes, business rules, query orchestration, analytics, citation validation, and authorization; the FastAPI NLP helper is strictly stateless, optional, and has no PostgreSQL credentials or canonical business-logic ownership. Deployment optimization is not a current priority.
 
 ## 4. Roles and permissions
 

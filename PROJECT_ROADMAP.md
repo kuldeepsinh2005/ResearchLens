@@ -1,5 +1,7 @@
 # ResearchLens — Project Roadmap
 
+> **Historical Snapshot (2026-12-18, baseline `4a9b3a1`):** This roadmap covers the earlier 3-batch cycle prior to Hybrid Search & LLM Q&A Steps 1–7 (`a3378e7`). No `Step 8` is currently defined or approved. For current implementation progress, see `IMPLEMENTATION_STATUS.md`.
+
 **Last Updated:** 2026-12-18
 
 ---

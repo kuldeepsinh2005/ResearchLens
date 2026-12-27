@@ -6,10 +6,11 @@ trigger: always_on
 
 1. **Single Backend and Schema Owner**
    - Django + Django REST Framework (`core-backend`) is the only canonical backend and schema owner.
-   - Django owns all PostgreSQL models, migrations, writes, business rules, authentication, and authorization.
-   - The initial database has exactly five core tables: `departments`, `users`, `faculty_profiles`, `publications`, and `publication_authors`.
-   - FastAPI is permitted only as a stateless, optional NLP helper service (`nlp-service`, internal port `8001`) called by Django with strict response validation and deterministic fallback. FastAPI must never receive PostgreSQL credentials, access or write the canonical database directly, or own authentication, authorization, or canonical business logic.
-   - Do not introduce a second canonical backend, Redis, Celery, `pgvector`, `pg_trgm`, embeddings, citation metrics, or extra workflow tables without explicit approval.
+   - Django owns all PostgreSQL models, migrations, writes, business rules, query orchestration, ORM analytics, citation validation, authentication, and authorization.
+   - Core five domain tables: `departments`, `users`, `faculty_profiles`, `publications`, and `publication_authors`. Additional approved implementation tables managed solely by Django migrations are `PublicationDuplicateDecision` (`0008`–`0009`), `EnrichmentRetryState` (`0010`), and `PublicationEmbedding`/`FacultyEmbedding` (`0011`, `pgvector`).
+   - FastAPI is permitted only as a stateless, optional NLP helper service (`nlp-service`, internal port `8001`) called by Django with strict response validation and deterministic fallback (including `BAAI/bge-small-en-v1.5` embedding generation). FastAPI must never receive PostgreSQL credentials, access or write the canonical database directly, or own authentication, authorization, or canonical business logic.
+   - Local Ollama (`llama3.2:latest`) is permitted only for grounded answer generation called by Django with strict validation and request-scoped citations.
+   - Do not introduce a second canonical backend, Redis, Celery, `pg_trgm`, Text-to-SQL, citation metrics, or extra unapproved workflow tables without explicit approval.
 
 2. **Authentication and RBAC**
    - Use email/password authentication with `djangorestframework-simplejwt`.

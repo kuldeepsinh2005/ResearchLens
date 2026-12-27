@@ -101,7 +101,7 @@ This log records architectural and implementation decisions for ResearchLens. Ne
 - **Known limitations:** `websearch` AND-semantics return empty FTS results for `"cybersecurity and cryptography"` when a faculty profile lists only `"cryptography"`; duplicate publication records remain separate until explicitly merged.
 - **Scope boundary:** Query planning (Step 6), Ollama Q&A, citation validation, and React assistant UI remain deferred.
 
-## Step 7A Expanded PostgreSQL FTS Audit & Completion Notes
+## Step 5A Expanded PostgreSQL FTS Audit & Completion Notes (`a26b22f`)
 
 - **Audit result:** Publication FTS (`title` A, `keywords` B, `abstract` C, `venue_name` D) and Faculty FTS (`full_name` A, `research_interests` B, `qualifications` C, `designation` D) already used PostgreSQL `english` configuration, `websearch` parsing, `SearchRank`, and strict public visibility filtering.
 - **Minimal gaps fixed:**
@@ -159,6 +159,29 @@ This log records architectural and implementation decisions for ResearchLens. Ne
 - **Deterministic claim consistency checks (`answer_generator.py`):** Separates `raw_listed_authors` from `approved_faculty_associations` in the LLM prompt; flags mismatched scalar counts and unsupported `"approved/verified association"` claims deterministically without adding a second LLM call.
 - **Frontend fallback evidence (`AssistantPage.jsx`):** On HTTP `503` / `status === "error"` from Ollama, displays retrieved public **Publications**, **Faculty**, authoritative **Analytics** (including `shared_publications` titles & match type), and distinct error labels (`Ollama unavailable`, `Ollama timeout`, `Model unavailable`, `Inference failed`) with zero extra retrieval calls.
 
+## Step 7 Follow-up Correction — Query Understanding, Analytics, Entity Resolution, Retrieval & Answer Reliability (`13027ef`)
+
+- **Query planner & analytics expansion:** Added `publications_by_venue_type`, `publications_missing_year`, `publications_missing_venue`, `publications_missing_metadata`, `publications_multiple_faculty_coauthors`, and `department_research_areas`. Added `since YYYY` grouped yearly ranges, hyphenated ranges, and clarification on ambiguous shorthand ranges (`2025–26`), undefined rankings, and incomplete follow-ups.
+- **Deterministic answer integrity:** Added `_build_authoritative_analytics_summary()` in `answer_generator.py` to replace contradicted LLM counts (including qualifier words such as `"99 journal papers"`) and qualify unsupported approved-association claims.
+- **Entity resolution & context lifecycle:** Added prefix honorific stripping (`Dr.`, `Prof.`, etc.) in `relationships.py`, wired `resolve_active_faculty_by_name()` into `faculty_publication_count`, added `match_tier` (`direct` vs `related`), and added `replaceRefs` mode in `AssistantContext.jsx` so stale faculty/publication references do not override follow-ups.
+- **Frontend analytics rendering:** Updated `AssistantPage.jsx` with explicit renderers for every analytics shape (eliminating `undefined: undefined` rendering for `faculty_coauthors`).
+
+## Step 7 Follow-up Correction — Query Planning, Analytics, Evidence Integrity & Visibility (`d00dfa5`)
+
+- **Analytics & trend metrics:** Added `year_comparison`, `most_productive_year`, `journal_share`, `most_common_venue`, `faculty_venue_comparison`, `faculty_topic_comparison`, `half_year_publication_count`, and `faculty_first_publication` (all computed deterministically via Django ORM over public querysets).
+- **Date granularity rule:** `half_year_publication_count` verifies `publication_date` completeness for the requested year before computing half-year counts; when partial (e.g., 5/7 public 2025 records), returns `count=None` and `insufficient_evidence` rather than fabricating zero.
+- **Title resolution, summaries & follow-up precedence:** Enabled UUID-free unique title resolution for `PUBLICATION_EXPLAIN`, routed faculty research summaries to approved publication sets, excluded department terms from faculty name capture, and moved singular pronoun follow-ups ahead of `COMBINED_DISCOVERY`.
+- **Moderation & privacy refusals:** Explicitly refuses pending/rejected/removed/hidden status queries and private credential/email requests as `UNSUPPORTED`, preserving the rule that absence from public querysets does not imply absence from the database.
+
+## Step 7 Follow-up Correction — Year-Range Enforcement, Semantic Evidence Isolation & Test Reliability (`a3378e7`)
+
+- **Strict exclusive year boundaries:** Added `after`/`later than` (`year_from = Y + 1`) and `before`/`earlier than` (`year_to = Y - 1`) parsing with contradictory-range rejection (never silently swapped) and year-phrase cleanup for pure year-filtered listings.
+- **End-to-end DB year enforcement:** Added optional `year`, `year_from`, and `year_to` queryset filters across `search_publications_fts()`, `search_publications_vector()`, and `search_publications_hybrid()`.
+- **Semantic evidence isolation:** Separated factual evidence (`context.publications` and `evidence_ids.publications`) from semantic-only hits (`context.related_suggestions`). Semantic-only suggestions never satisfy `evidence_sufficient`, never enter the Ollama factual evidence payload, and cannot be accepted by citation validation.
+- **UI & regression script:** Added a distinct `"Related suggestions — not direct evidence"` section in `AssistantPage.jsx` and normalized token matching (handling titles/middle initials while checking approved faculty UUIDs) in `test_script.ps1`.
+
 ## Superseded Proposals
 
-Earlier proposals describing FastAPI with direct read-only PostgreSQL access, asymmetric JWT sharing with FastAPI, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pgvector`, `pg_trgm`, and additional ingestion/provenance tables remain superseded and must not be implemented without explicit approval.
+Earlier proposals describing FastAPI with direct read-only PostgreSQL access, asymmetric JWT sharing with FastAPI, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pg_trgm`, and additional ingestion/provenance tables remain superseded and must not be implemented without explicit approval.
+
+> Note: `pgvector`, `PublicationEmbedding`/`FacultyEmbedding` (`0011`), `PublicationDuplicateDecision` (`0008`–`0009`), `EnrichmentRetryState` (`0010`), and local Ollama answer generation (`llama3.2:latest`) are now **approved and implemented** under the current architecture (Django remains the sole canonical backend and schema owner; FastAPI remains stateless with zero PostgreSQL credentials).

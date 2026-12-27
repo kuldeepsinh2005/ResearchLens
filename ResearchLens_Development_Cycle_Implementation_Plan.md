@@ -1,5 +1,7 @@
 # ResearchLens --- Development Cycle Implementation Plan
 
+> **Historical Plan (earlier development cycle):** Captures the pre-LLM Q&A development cycle (faculty seeding through approval). Later Hybrid Search & LLM Q&A Steps 1–7 (`3bb1029`–`a3378e7`) are tracked in `IMPLEMENTATION_STATUS.md` and `DECISIONS.md`.
+
 ## Faculty Seeding, Researcher Identity, Publication Discovery, Deduplication, Author Identification and Approval
 
 **Status:** Proposed implementation baseline\

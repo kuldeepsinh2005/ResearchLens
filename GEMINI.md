@@ -23,31 +23,37 @@ Core principles:
 - Faculty approval and profile visibility are independent for each faculty member.
 - Implement core repository functionality before advanced intelligence or analytics.
 
-## 3. Fixed initial technology architecture
+## 3. Current technology architecture (synchronized to `a3378e7`)
 
 - Frontend: React, JavaScript, Vite, Tailwind CSS.
 - Backend: Python, Django, Django REST Framework.
-- Database: PostgreSQL 16.
+- Database: PostgreSQL 16 with `pgvector`.
 - Authentication: email/password and `djangorestframework-simplejwt`.
 - Containers: Docker Compose (`db`, `backend`, `nlp`, `frontend`).
-- NLP assistance (optional): Stateless FastAPI helper (`nlp-service` on internal port `8001`), called by Django with strict response validation and deterministic fallback; no PostgreSQL credentials or canonical database writes.
+- NLP assistance (optional): Stateless FastAPI helper (`nlp-service` on internal port `8001`), called by Django with strict response validation and deterministic fallback (including `BAAI/bge-small-en-v1.5` 384-dim embeddings); no PostgreSQL credentials or canonical database writes.
+- Local LLM inference: Ollama (`llama3.2:latest`) called directly from Django for grounded answer generation with strict request-scoped citation validation.
 - Publication discovery: Google Scholar as primary discovery source, through permitted exports/imports or authorized providers.
 - Metadata enrichment: OpenAlex and Crossref.
 
-Django remains the sole canonical backend and owns all models, migrations, authentication, authorization, business rules, and PostgreSQL writes. FastAPI must never have PostgreSQL credentials, direct database access, or canonical business-logic ownership. Do not add a second canonical backend, Redis, Celery, `pgvector`, `pg_trgm`, Ollama, embedding services, or additional unapproved containers without explicit user approval. Deployment optimization is not a current priority.
+Django remains the sole canonical backend and owns all models, migrations, authentication, authorization, query planning, ORM analytics, business rules, citation validation, and PostgreSQL writes. FastAPI must never have PostgreSQL credentials, direct database access, or canonical business-logic ownership. Do not add a second canonical backend, Redis, Celery, `pg_trgm`, Text-to-SQL, paid external LLM APIs, or additional unapproved containers without explicit user approval. Deployment optimization is not a current priority.
 
 ## 4. Database boundary
 
-Exactly five core tables:
+Core five domain tables (initial schema in `.agents/rules/database-schema.md`):
 - `departments`
 - `users`
 - `faculty_profiles`
 - `publications`
 - `publication_authors`
 
-Django models and migrations are the sole schema authority. Do not create extra tables for audit logs, change requests, source records, ingestion jobs, duplicate candidates, or verification history without explicit approval.
+Additional approved implementation tables managed solely by Django migrations:
+- `PublicationDuplicateDecision` (`publications` migrations `0008`–`0009`)
+- `EnrichmentRetryState` (`publications` migration `0010`)
+- `PublicationEmbedding` & `FacultyEmbedding` (`publications` migration `0011`, using `pgvector`)
 
-Refer to `.agents/rules/database-schema.md` for fields, constraints, indexes, and workflows. Do not independently redesign the schema.
+Django models and migrations are the sole schema authority. Do not create extra unapproved tables (e.g., audit logs, change requests, ingestion jobs, persistent chat history, or verification history) without explicit approval.
+
+Refer to `.agents/rules/database-schema.md` for the initial five-table logical design, and inspect `core-backend/*/models.py` and migrations for the complete current schema. Do not revert approved tables/embeddings or independently redesign the schema.
 
 ## 5. Roles and authorization
 
