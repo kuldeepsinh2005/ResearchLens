@@ -68,6 +68,7 @@ export default function AssistantPage() {
         content: data?.answer || "",
         publicationIds: pubIds,
         facultyIds: facIds,
+        replaceRefs: data?.status !== "clarification_required",
       });
 
       setTurns((prev) => [...prev, { question: cleaned, response: data }]);
@@ -76,7 +77,18 @@ export default function AssistantPage() {
       // On 503 Ollama failure, backend still returns structured evidence + safe message.
       const fallback = err?.data;
       if (fallback && fallback.answer) {
+        const fbPubIds = fallback?.evidence?.evidence_ids?.publications || [];
+        const fbFacIds = fallback?.evidence?.evidence_ids?.faculty || [];
         recordTurn({ role: "user", content: cleaned });
+        if (fbPubIds.length > 0 || fbFacIds.length > 0) {
+          recordTurn({
+            role: "assistant",
+            content: fallback.answer,
+            publicationIds: fbPubIds,
+            facultyIds: fbFacIds,
+            replaceRefs: true,
+          });
+        }
         setTurns((prev) => [...prev, { question: cleaned, response: fallback }]);
         setQuestion("");
       } else {
@@ -198,27 +210,100 @@ export default function AssistantPage() {
               </div>
 
               {analytics.length > 0 && (
-                <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 space-y-1.5">
+                <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 space-y-2">
                   <div className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
                     Authoritative Repository Statistics
                   </div>
                   {analytics.map((item, aIdx) => (
-                    <div key={aIdx} className="text-sm text-slate-800">
-                      <span className="font-medium">{item.metric}:</span>{" "}
-                      {Array.isArray(item.value) ? (
-                        <span>
-                          {item.value.map((row) => `${row.year}: ${row.count}`).join(" · ")}
-                        </span>
-                      ) : (
-                        <span className="font-semibold">{String(item.value)}</span>
-                      )}
-                      {item.metric === "shared_publications_count" && (
-                        <div className="text-xs text-slate-600 mt-1 space-y-1">
+                    <div key={aIdx} className="text-sm text-slate-800 space-y-1">
+                      <div className="font-medium text-slate-900">
+                        {item.metric.replaceAll("_", " ")}
+                      </div>
+                      {item.metric === "publications_by_year" ? (
+                        Array.isArray(item.value) && item.value.length > 0 ? (
+                          <div className="text-sm">
+                            {item.value.map((row) => `${row.year}: ${row.count}`).join(" · ")}
+                          </div>
+                        ) : (
+                          <div className="text-xs text-slate-500">No matching publications found.</div>
+                        )
+                      ) : item.metric === "publications_by_venue_type" ? (
+                        Array.isArray(item.value) && item.value.length > 0 ? (
+                          <div className="text-sm">
+                            {item.value.map((row) => `${row.venue_type}: ${row.count}`).join(" · ")}
+                          </div>
+                        ) : (
+                          <div className="text-xs text-slate-500">No matching publications found.</div>
+                        )
+                      ) : item.metric === "publications_missing_metadata" && item.value && typeof item.value === "object" ? (
+                        <div className="text-xs text-slate-700">
+                          Missing/invalid year: <strong>{item.value.missing_year_count ?? 0}</strong> ·{" "}
+                          Missing venue: <strong>{item.value.missing_venue_count ?? 0}</strong> ·{" "}
+                          Missing either: <strong>{item.value.missing_either_count ?? 0}</strong>
+                        </div>
+                      ) : item.metric === "publications_multiple_faculty_coauthors" && item.value && typeof item.value === "object" ? (
+                        <div className="text-xs text-slate-700">
+                          Approved associations (≥{item.value.min_faculty ?? 2} faculty):{" "}
+                          <strong>{item.value.approved_count ?? 0}</strong> · Raw author metadata matches:{" "}
+                          <strong>{item.value.raw_count ?? 0}</strong>
+                        </div>
+                      ) : item.metric === "faculty_coauthors" ? (
+                        Array.isArray(item.value) && item.value.length > 0 ? (
+                          <ul className="space-y-1.5 text-xs">
+                            {item.value.map((co) => (
+                              <li key={co.faculty_id} className="rounded border border-slate-200 bg-white px-2.5 py-1.5">
+                                <div>
+                                  <Link to={`/faculty/${co.faculty_id}`} className="font-medium text-indigo-700 hover:underline">
+                                    {co.full_name}
+                                  </Link>{" "}
+                                  — listed in author metadata: <strong>{co.raw_shared_count ?? 0}</strong> ·
+                                  approved for both: <strong>{co.approved_shared_count ?? 0}</strong>
+                                </div>
+                                {Array.isArray(co.shared_titles) && co.shared_titles.length > 0 && (
+                                  <ul className="list-disc list-inside mt-1 text-slate-600 space-y-0.5">
+                                    {co.shared_titles.map((st) => (
+                                      <li key={st.id}>
+                                        <Link to={`/publications/${st.id}`} className="text-indigo-700 hover:underline">
+                                          {st.title}
+                                        </Link>{" "}
+                                        ({st.publication_year}) —{" "}
+                                        <span className="text-slate-500">
+                                          {st.approved_for_both
+                                            ? "approved & listed"
+                                            : "listed in author metadata only"}
+                                        </span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <div className="text-xs text-slate-500">No qualifying co-authors found.</div>
+                        )
+                      ) : item.metric === "department_research_areas" ? (
+                        Array.isArray(item.value) && item.value.length > 0 ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {item.value.map((row) => (
+                              <span
+                                key={row.area}
+                                className="text-xs px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700"
+                              >
+                                {row.area} ({row.publication_count ?? 0} pubs, {row.faculty_count ?? 0} faculty)
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="text-xs text-slate-500">No recorded research areas found.</div>
+                        )
+                      ) : item.metric === "shared_publications_count" ? (
+                        <div className="text-xs text-slate-600 space-y-1">
                           <div>
                             Raw author metadata matches: <strong>{item.raw_shared_count ?? 0}</strong> ·
                             Approved faculty associations: <strong>{item.approved_shared_count ?? 0}</strong>
                           </div>
-                          {(item.shared_publications || []).length > 0 && (
+                          {Array.isArray(item.shared_publications) && item.shared_publications.length > 0 ? (
                             <ul className="list-disc list-inside space-y-0.5">
                               {item.shared_publications.map((sp) => (
                                 <li key={sp.id}>
@@ -236,8 +321,22 @@ export default function AssistantPage() {
                                 </li>
                               ))}
                             </ul>
+                          ) : (
+                            <div className="text-xs text-slate-500">No shared publications found.</div>
                           )}
                         </div>
+                      ) : (
+                        <span className="font-semibold">
+                          {item.value === null || item.value === undefined
+                            ? "—"
+                            : Array.isArray(item.value)
+                            ? item.value.length === 0
+                              ? "No matching records"
+                              : `${item.value.length} item(s)`
+                            : typeof item.value === "object"
+                            ? JSON.stringify(item.value)
+                            : String(item.value)}
+                        </span>
                       )}
                       {item.note && (
                         <div className="text-xs text-slate-500">{item.note}</div>
@@ -312,6 +411,12 @@ export default function AssistantPage() {
                             </Link>
                             {p.publication_year && <span className="text-slate-500 ml-1">({p.publication_year})</span>}
                             {p.venue_name && <span className="text-slate-500 ml-1">· {p.venue_name}</span>}
+                            {p.retrieval?.match_tier === "direct" && (
+                              <span className="text-emerald-700 ml-2">[Direct match]</span>
+                            )}
+                            {p.retrieval?.match_tier === "related" && (
+                              <span className="text-sky-700 ml-2">[Related (semantic)]</span>
+                            )}
                             {!p.abstract_available && (
                               <span className="text-amber-700 ml-2">[abstract unavailable]</span>
                             )}

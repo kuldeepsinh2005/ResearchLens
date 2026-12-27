@@ -10,11 +10,14 @@ import json
 import logging
 import re
 import uuid
+from datetime import date
 from typing import Any
 
 import httpx
 from django.conf import settings
 from rest_framework.exceptions import ValidationError
+
+from .models import VenueType
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +55,12 @@ ALLOWED_METRICS = frozenset(
         "total_faculty",
         "publications_by_year",
         "publications_in_year",
+        "publications_by_venue_type",
+        "publications_missing_year",
+        "publications_missing_venue",
+        "publications_missing_metadata",
+        "publications_multiple_faculty_coauthors",
+        "department_research_areas",
         "faculty_publication_count",
         "publications_by_topic",
         "faculty_by_topic",
@@ -64,18 +73,24 @@ _UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
 _YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2}|2100)\b")
-_YEAR_RANGE_RE = re.compile(r"\b(?:between|from)\s+(19\d{2}|20\d{2})\s+(?:and|to|-)\s+(19\d{2}|20\d{2})\b", re.IGNORECASE)
+_YEAR_RANGE_RE = re.compile(
+    r"\b(?:between|from)\s+(19\d{2}|20\d{2})\s+(?:and|to|-|–)\s+(19\d{2}|20\d{2})\b",
+    re.IGNORECASE,
+)
+_HYPHEN_YEAR_RANGE_RE = re.compile(r"\b(19\d{2}|20\d{2})\s*[-–]\s*(19\d{2}|20\d{2})\b")
+_AMBIGUOUS_SHORT_YEAR_RANGE_RE = re.compile(r"\b(19\d{2}|20\d{2})\s*[-–]\s*(\d{2})\b")
+_SINCE_YEAR_RE = re.compile(r"\bsince\s+(19\d{2}|20\d{2})\b", re.IGNORECASE)
 
 _FACULTY_TERMS_RE = re.compile(
-    r"\b(?:faculty|professor|professors|prof\.?|teacher|teachers|researcher|researchers|who\s+works?|who\s+researches?|experts?\s+in)\b",
+    r"\b(?:faculty|professor|professors|prof\.?|teacher|teachers|researcher|researchers|who\s+works?|who\s+is\s+working|who\s+researches?|experts?\s+in)\b",
     re.IGNORECASE,
 )
 _PUBLICATION_TERMS_RE = re.compile(
-    r"\b(?:paper|papers|publication|publications|article|articles|published|journal|conference|research\s+on|research\s+about|studies?\s+on|work\s+on)\b",
+    r"\b(?:paper|papers|publication|publications|article|articles|published|journal|conference|research\s+on|research\s+about|studies?\s+on|work\s+on|book\s+chapters?|patents?)\b",
     re.IGNORECASE,
 )
 _ANALYTICS_TERMS_RE = re.compile(
-    r"\b(?:how\s+many|count|number\s+of|total\s+number|statistics|stats|breakdown|by\s+year|per\s+year|yearly)\b",
+    r"\b(?:how\s+many|counts?|number\s+of|total\s+number|statistics|stats|breakdown|by\s+year|per\s+year|each\s+year|yearly|by\s+venue\s+type|by\s+publication\s+type)\b",
     re.IGNORECASE,
 )
 _EXPLAIN_TERMS_RE = re.compile(
@@ -87,17 +102,63 @@ _COMPARE_TERMS_RE = re.compile(
     re.IGNORECASE,
 )
 _UNSUPPORTED_TERMS_RE = re.compile(
-    r"\b(?:predict|forecast|stock\s+price|weather|next\s+major\s+breakthrough|who\s+will\s+win|write\s+code\s+for|joke|recipe|capital\s+of|citation\s+count|h-?index|impact\s+factor|download\s+pdf)\b",
+    r"\b(?:predict|forecast|stock\s+price|weather|next\s+major\s+breakthrough|who\s+will\s+win|write\s+code\s+for|joke|recipe|capital\s+of|citations?|citation\s+count|h-?index|impact\s+factor|download\s+pdf)\b",
+    re.IGNORECASE,
+)
+_UNDEFINED_RANKING_RE = re.compile(
+    r"\b(?:who\s+is\s+the\s+best\s+(?:researcher|faculty|professor)|what\s+is\s+the\s+most\s+important\s+(?:paper|publication)|best\s+(?:researcher|faculty|professor|paper))\b",
+    re.IGNORECASE,
+)
+_INCOMPLETE_FOLLOWUP_RE = re.compile(
+    r"^\s*what\s+about\s+(?:19\d{2}|20\d{2}|it|that|them)\s*\??\s*$",
+    re.IGNORECASE,
+)
+_RESEARCH_AREAS_RE = re.compile(
+    r"\b(?:major\s+research\s+areas?|main\s+research\s+areas?|research\s+areas?\s+in\s+(?:the\s+)?(?:ce|department)|what\s+research\s+areas?)\b",
+    re.IGNORECASE,
+)
+_RECENT_PAPERS_RE = re.compile(
+    r"\b(?:show|list|find|get|what\s+are)\s+(?:the\s+)?(?:most\s+)?(?:recent|latest|newest)\s+(?:papers|publications|articles)\b",
+    re.IGNORECASE,
+)
+_SIMILAR_TO_RE = re.compile(
+    r"\b(?:papers?|publications?)\s+similar\s+to\s+[\"']?(.+?)[\"']?\s*\??$",
+    re.IGNORECASE,
+)
+_MISSING_YEAR_RE = re.compile(
+    r"\b(?:missing|no|without)\s+(?:a\s+)?(?:publication\s+)?year\b",
+    re.IGNORECASE,
+)
+_MISSING_VENUE_RE = re.compile(
+    r"\b(?:missing|no|without)\s+(?:a\s+)?venue(?:\s+(?:info|information|name))?\b",
+    re.IGNORECASE,
+)
+_MULTI_FACULTY_COAUTHOR_RE = re.compile(
+    r"\b(?:co-?authored\s+by\s+(?:two|2)\s+or\s+more|multiple\s+(?:ce\s+)?faculty\s+co-?authors?|(?:two|2)\s+or\s+more\s+(?:ce\s+)?faculty)\b",
+    re.IGNORECASE,
+)
+_VENUE_TYPE_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\bjournals?(?:\s+(?:paper|papers|article|articles|publication|publications))?\b", re.IGNORECASE), VenueType.JOURNAL),
+    (re.compile(r"\bconferences?(?:\s+(?:paper|papers|article|articles|publication|publications))?\b", re.IGNORECASE), VenueType.CONFERENCE),
+    (re.compile(r"\bbook\s+chapters?\b", re.IGNORECASE), VenueType.BOOK_CHAPTER),
+    (re.compile(r"\bpatents?\b", re.IGNORECASE), VenueType.PATENT),
+]
+_VENUE_QUERY_RE = re.compile(
+    r"\bpublished\s+in\s+(?:the\s+)?([A-Za-z][A-Za-z0-9&.\- ]{1,40}?)(?:\s+(?:conferences?|journals?|proceedings|venues?))?(?:\s+in\s+\d{4})?\s*\??$",
+    re.IGNORECASE,
+)
+_BY_VENUE_TYPE_RE = re.compile(
+    r"\b(?:by\s+venue\s+type|per\s+venue\s+type|by\s+publication\s+type|venue\s+type\s+breakdown)\b",
     re.IGNORECASE,
 )
 _FACULTY_COUNT_NAME_RE = re.compile(
     r"how\s+many\s+(?:papers|publications)\s+(?:does|did|has)\s+(.+?)\s+"
-    r"(?:have|publish|published)(?:\s+(?:in\s+\d{4}|between\s+\d{4}\s+(?:and|to|-)\s+\d{4}|from\s+\d{4}\s+to\s+\d{4}))?\??$",
+    r"(?:have|publish|published)(?:\s+(?:in\s+\d{4}|between\s+\d{4}\s+(?:and|to|-)\s+\d{4}|from\s+\d{4}\s+to\s+\d{4}|since\s+\d{4}))?\??$",
     re.IGNORECASE,
 )
 _TOPIC_COUNT_RE = re.compile(
     r"how\s+many\s+(?:papers|publications)\s+(?:are\s+)?(?:about|on|related\s+to|associated\s+with|in)\s+(.+?)"
-    r"(?:\s+(?:in\s+\d{4}|between\s+\d{4}\s+(?:and|to|-)\s+\d{4}|from\s+\d{4}\s+to\s+\d{4}))?\??$",
+    r"(?:\s+(?:in\s+\d{4}|between\s+\d{4}\s+(?:and|to|-)\s+\d{4}|from\s+\d{4}\s+to\s+\d{4}|since\s+\d{4}))?\??$",
     re.IGNORECASE,
 )
 _FACULTY_COUNT_TOPIC_RE = re.compile(
@@ -106,19 +167,30 @@ _FACULTY_COUNT_TOPIC_RE = re.compile(
     r"(?:research|researches|researching)(?:\s+(?:on|in|about))?)\s+(.+?)\??$",
     re.IGNORECASE,
 )
+_SINGULAR_FACULTY_PRONOUN_RE = re.compile(
+    r"\b(?:that|this|the\s+same|the\s+other)\s+(?:co-?author|professor|faculty(?:\s+member)?|author)\b",
+    re.IGNORECASE,
+)
 _PRONOUN_FACULTY_PUBS_RE = re.compile(
-    r"(?:\bwhat\s+(?:other\s+)?(?:papers|publications)\s+(?:have|did)\s+they\b|"
-    r"\bwhich\s+(?:other\s+)?(?:papers|publications)\s+(?:have|did)\s+they\b|"
+    r"(?:\bwhat\s+(?:other\s+)?(?:papers|publications)\s+(?:have|did)\s+(?:they|he|she)\b|"
+    r"\bwhich\s+(?:other\s+)?(?:papers|publications)\s+(?:have|did)\s+(?:they|he|she)\b|"
     r"\b(?:about|for)\s+(?:that|this|the\s+same|the\s+other)\s+(?:co-?author|professor|faculty(?:\s+member)?|author)\b|"
-    r"\bshow\s+their\s+(?:other\s+)?(?:papers|publications)\b|"
-    r"\btheir\s+(?:other\s+)?(?:papers|publications|work)\b|"
-    r"\b(?:papers|publications)\s+(?:they\s+)?(?:have\s+)?(?:written|published)\b|"
-    r"\bwhat\s+have\s+they\s+published\b)",
+    r"\bthat\s+(?:co-?author|professor|faculty(?:\s+member)?|author)\b|"
+    r"\bshow\s+(?:their|his|her)\s+(?:other\s+)?(?:papers|publications)\b|"
+    r"\b(?:their|his|her)\s+(?:other\s+)?(?:papers|publications|work)\b|"
+    r"\b(?:papers|publications)\s+(?:they|he|she)\s+(?:have\s+|has\s+)?(?:written|published)\b|"
+    r"\bwhat\s+(?:have\s+they|has\s+(?:he|she))\s+published\b|"
+    r"\bwhat\s+did\s+(.+?)\s+publish\b)",
     re.IGNORECASE,
 )
 _SHARED_COAUTHOR_COUNT_RE = re.compile(
     r"how\s+many\s+(?:papers|publications)\s+(?:have|did)\s+(.+?)\s+and\s+(.+?)\s+"
     r"(?:co-?authored|published|written)\s*(?:together)?",
+    re.IGNORECASE,
+)
+_SHARED_COAUTHOR_LIST_RE = re.compile(
+    r"\b(?:which|what|list|show)\s+(?:papers|publications)\s+(?:did|have)\s+(.+?)\s+and\s+(.+?)\s+"
+    r"(?:co-?author(?:ed)?|publish(?:ed)?\s+together|write\s+together|written\s+together)\b",
     re.IGNORECASE,
 )
 _FACULTY_COAUTHORS_RE = re.compile(
@@ -260,10 +332,43 @@ def _extract_year_filters(text: str) -> dict[str, int]:
         y2 = int(range_match.group(2))
         if MIN_YEAR <= y1 <= MAX_YEAR and MIN_YEAR <= y2 <= MAX_YEAR:
             return {"year_from": min(y1, y2), "year_to": max(y1, y2)}
+    hyphen_match = _HYPHEN_YEAR_RANGE_RE.search(text)
+    if hyphen_match:
+        y1 = int(hyphen_match.group(1))
+        y2 = int(hyphen_match.group(2))
+        if MIN_YEAR <= y1 <= MAX_YEAR and MIN_YEAR <= y2 <= MAX_YEAR:
+            return {"year_from": min(y1, y2), "year_to": max(y1, y2)}
+    since_match = _SINCE_YEAR_RE.search(text)
+    if since_match:
+        y1 = int(since_match.group(1))
+        current_year = date.today().year
+        if MIN_YEAR <= y1 <= current_year:
+            return {"year_from": y1, "year_to": current_year}
     years = [int(y) for y in _YEAR_RE.findall(text) if MIN_YEAR <= int(y) <= MAX_YEAR]
     if len(years) == 1:
         return {"year": years[0]}
     return {}
+
+
+def _extract_venue_type(text: str) -> str | None:
+    """Extract an explicit VenueType choice from question text. Never infers from venue name."""
+    for pattern, venue_type in _VENUE_TYPE_PATTERNS:
+        if pattern.search(text):
+            return venue_type
+    return None
+
+
+def _extract_venue_query(text: str) -> str | None:
+    """Extract an explicit venue name constraint (e.g. 'IEEE') from 'published in ...' phrases."""
+    match = _VENUE_QUERY_RE.search(text)
+    if not match:
+        return None
+    raw = " ".join(match.group(1).split()).strip(" ?.,!;:")
+    # Strip trailing generic type words if still present
+    raw = re.sub(r"\b(?:conferences?|journals?|proceedings|venues?)$", "", raw, flags=re.IGNORECASE).strip()
+    if raw.lower() in {"", "the", "a", "an", "ce", "ddu", "department", "2024", "2025", "2026"}:
+        return None
+    return raw[:100]
 
 
 def _clean_search_query(text: str) -> str:
@@ -305,7 +410,21 @@ def _build_plan(
 
 
 ALLOWED_PLAN_KEYS = frozenset({"intent", "search_query", "filters", "entities"})
-ALLOWED_FILTER_KEYS = frozenset({"year", "year_from", "year_to", "metric", "min_shared"})
+ALLOWED_FILTER_KEYS = frozenset(
+    {
+        "year",
+        "year_from",
+        "year_to",
+        "metric",
+        "min_shared",
+        "venue_type",
+        "venue_query",
+        "sort",
+        "min_faculty",
+        "similar_to",
+        "department_code",
+    }
+)
 ALLOWED_ENTITY_KEYS = frozenset({"publication_ids", "faculty_ids", "faculty_name", "faculty_names"})
 
 
@@ -369,6 +488,36 @@ def validate_and_normalize_plan(raw_plan: Any, original_question: str) -> dict[s
             if isinstance(ms, bool) or not isinstance(ms, int) or not (1 <= ms <= 50):
                 return _reject("Model returned invalid 'min_shared'.")
             safe_filters["min_shared"] = ms
+        if "min_faculty" in raw_filters and raw_filters["min_faculty"] is not None:
+            mf = raw_filters["min_faculty"]
+            if isinstance(mf, bool) or not isinstance(mf, int) or not (2 <= mf <= 50):
+                return _reject("Model returned invalid 'min_faculty'.")
+            safe_filters["min_faculty"] = mf
+        if "venue_type" in raw_filters and raw_filters["venue_type"] is not None:
+            vt = raw_filters["venue_type"]
+            if not isinstance(vt, str) or vt not in VenueType.values:
+                return _reject("Model returned invalid 'venue_type'.")
+            safe_filters["venue_type"] = vt
+        if "venue_query" in raw_filters and raw_filters["venue_query"] is not None:
+            vq = raw_filters["venue_query"]
+            if not isinstance(vq, str) or not vq.strip():
+                return _reject("Model returned invalid 'venue_query'.")
+            safe_filters["venue_query"] = " ".join(vq.split()).strip()[:100]
+        if "sort" in raw_filters and raw_filters["sort"] is not None:
+            sv = raw_filters["sort"]
+            if sv not in {"recent", "relevance"}:
+                return _reject("Model returned invalid 'sort'.")
+            safe_filters["sort"] = sv
+        if "similar_to" in raw_filters and raw_filters["similar_to"] is not None:
+            st = raw_filters["similar_to"]
+            if not isinstance(st, str) or not st.strip():
+                return _reject("Model returned invalid 'similar_to'.")
+            safe_filters["similar_to"] = " ".join(st.split()).strip()[:MAX_QUESTION_LENGTH]
+        if "department_code" in raw_filters and raw_filters["department_code"] is not None:
+            dc = raw_filters["department_code"]
+            if not isinstance(dc, str) or not dc.strip():
+                return _reject("Model returned invalid 'department_code'.")
+            safe_filters["department_code"] = dc.strip().upper()[:20]
 
     # Validate entities strictly (publication_ids / faculty_ids UUID lists and optional faculty_name).
     safe_entities: dict[str, Any] = {}
@@ -485,6 +634,8 @@ def _deterministic_plan(
     ref_fac_ids = ctx.get("referenced_faculty_ids") or []
     pub_ids = _extract_valid_uuids(question)
     year_filters = _extract_year_filters(question)
+    venue_type = _extract_venue_type(question)
+    venue_query = _extract_venue_query(question)
     has_faculty = bool(_FACULTY_TERMS_RE.search(question))
     has_publication = bool(_PUBLICATION_TERMS_RE.search(question))
     has_analytics = bool(_ANALYTICS_TERMS_RE.search(question))
@@ -492,13 +643,72 @@ def _deterministic_plan(
     has_compare = bool(_COMPARE_TERMS_RE.search(question))
     has_unsupported = bool(_UNSUPPORTED_TERMS_RE.search(question))
 
+    # Ambiguous shorthand year range like '2025-26' or '2025–26'
+    if _AMBIGUOUS_SHORT_YEAR_RANGE_RE.search(question) and not _HYPHEN_YEAR_RANGE_RE.search(question):
+        return _build_plan(
+            intent=INTENT_UNSUPPORTED,
+            original_question=question,
+            requires_clarification=True,
+            reason=(
+                "The shorthand year range (e.g., 2025–26) is ambiguous. "
+                "Please clarify whether you mean calendar years (2025 to 2026) or an academic year."
+            ),
+        )
+
+    if _UNDEFINED_RANKING_RE.search(question):
+        return _build_plan(
+            intent=INTENT_UNSUPPORTED,
+            original_question=question,
+            requires_clarification=True,
+            reason=(
+                "Undefined ranking questions cannot be answered objectively. "
+                "Please specify a measurable criterion (for example, number of approved publications or a research topic)."
+            ),
+        )
+
+    if _INCOMPLETE_FOLLOWUP_RE.search(question):
+        return _build_plan(
+            intent=INTENT_UNSUPPORTED,
+            original_question=question,
+            requires_clarification=True,
+            reason=(
+                "This follow-up question is incomplete. Please specify what you would like to know "
+                "(for example, publication count or papers published in that year)."
+            ),
+        )
+
     if has_unsupported:
         return _build_plan(
             intent=INTENT_UNSUPPORTED,
             original_question=question,
             requires_clarification=False,
-            reason="Question requests out-of-scope prediction, external info, or unsupported metric.",
+            reason=(
+                "This metric or request is not supported by ResearchLens. "
+                "Citation counts, h-index, impact factor, predictions, and full-paper PDFs are not available."
+            ),
         )
+
+    if _RESEARCH_AREAS_RE.search(question):
+        return _build_plan(
+            intent=INTENT_ANALYTICS,
+            original_question=question,
+            filters={"metric": "department_research_areas"},
+            requires_analytics=True,
+            reason="Department research-area aggregation query detected.",
+        )
+
+    similar_match = _SIMILAR_TO_RE.search(question)
+    if similar_match:
+        target_title = similar_match.group(1).strip(" ?.,!;:\"'")
+        if target_title:
+            return _build_plan(
+                intent=INTENT_PUBLICATION_DISCOVERY,
+                original_question=question,
+                search_query=target_title,
+                filters={"similar_to": target_title, **year_filters},
+                requires_publication_retrieval=True,
+                reason="Similar publication search detected.",
+            )
 
     if has_compare:
         effective_ids = pub_ids[:2] if pub_ids else ref_pub_ids[-2:]
@@ -526,7 +736,7 @@ def _deterministic_plan(
             reason="Individual publication explanation/summarization request detected.",
         )
 
-    coauthor_pair_match = _SHARED_COAUTHOR_COUNT_RE.search(question)
+    coauthor_pair_match = _SHARED_COAUTHOR_COUNT_RE.search(question) or _SHARED_COAUTHOR_LIST_RE.search(question)
     if coauthor_pair_match:
         name_a = coauthor_pair_match.group(1).strip(" ?.,!;:")
         name_b = coauthor_pair_match.group(2).strip(" ?.,!;:")
@@ -537,7 +747,7 @@ def _deterministic_plan(
             entities={"faculty_names": [name_a, name_b]},
             filters={"metric": "shared_publications_count", **year_filters},
             requires_analytics=True,
-            reason="Shared co-authored publication count query detected.",
+            reason="Shared co-authored publication query detected.",
         )
 
     coauthors_match = _FACULTY_COAUTHORS_RE.search(question)
@@ -554,16 +764,58 @@ def _deterministic_plan(
             reason="Faculty co-author relationship query detected.",
         )
 
+    # Multi-faculty co-authored publications count ("two or more CE faculty")
+    if has_analytics and _MULTI_FACULTY_COAUTHOR_RE.search(question):
+        return _build_plan(
+            intent=INTENT_ANALYTICS,
+            original_question=question,
+            filters={"metric": "publications_multiple_faculty_coauthors", "min_faculty": 2, **year_filters},
+            requires_analytics=True,
+            reason="Multi-faculty co-authored publication count query detected.",
+        )
+
+    # Missing year / missing venue metadata counts
+    if has_analytics and (
+        _MISSING_YEAR_RE.search(question)
+        or _MISSING_VENUE_RE.search(question)
+        or re.search(r"\bno\s+year\s+or\s+venue\b", question, re.IGNORECASE)
+    ):
+        has_my = bool(_MISSING_YEAR_RE.search(question) or re.search(r"\byear\b", question, re.IGNORECASE))
+        has_mv = bool(_MISSING_VENUE_RE.search(question) or re.search(r"\bvenue\b", question, re.IGNORECASE))
+        if has_my and has_mv:
+            metric_name = "publications_missing_metadata"
+        elif has_my:
+            metric_name = "publications_missing_year"
+        else:
+            metric_name = "publications_missing_venue"
+        return _build_plan(
+            intent=INTENT_ANALYTICS,
+            original_question=question,
+            filters={"metric": metric_name, **year_filters},
+            requires_analytics=True,
+            reason="Missing publication metadata count query detected.",
+        )
+
     if has_analytics:
+        if _BY_VENUE_TYPE_RE.search(question):
+            return _build_plan(
+                intent=INTENT_ANALYTICS,
+                original_question=question,
+                filters={"metric": "publications_by_venue_type", **year_filters},
+                requires_analytics=True,
+                reason="Publication count by venue type query detected.",
+            )
+
         fac_match = _FACULTY_COUNT_NAME_RE.search(question)
         if fac_match:
             faculty_name = fac_match.group(1).strip(" ?.,!;:")
+            extra = {"venue_type": venue_type} if venue_type else {}
             return _build_plan(
                 intent=INTENT_ANALYTICS,
                 original_question=question,
                 search_query=faculty_name,
                 entities={"faculty_name": faculty_name},
-                filters={"metric": "faculty_publication_count", **year_filters},
+                filters={"metric": "faculty_publication_count", **year_filters, **extra},
                 requires_analytics=True,
                 reason="Faculty publication count query detected.",
             )
@@ -589,34 +841,58 @@ def _deterministic_plan(
                 reason="Total active public faculty count query detected.",
             )
 
-        if re.search(r"\b(?:by\s+year|per\s+year|yearly|breakdown)\b", question, re.IGNORECASE):
+        extra_venue = {"venue_type": venue_type} if venue_type else {}
+        if venue_query:
+            extra_venue["venue_query"] = venue_query
+
+        if re.search(r"\b(?:by\s+year|per\s+year|each\s+year|yearly|breakdown)\b", question, re.IGNORECASE):
             return _build_plan(
                 intent=INTENT_ANALYTICS,
                 original_question=question,
-                filters={"metric": "publications_by_year", **year_filters},
+                filters={"metric": "publications_by_year", **year_filters, **extra_venue},
                 requires_analytics=True,
                 reason="Publication count by year query detected.",
             )
 
         topic_match = _TOPIC_COUNT_RE.search(question)
-        if topic_match:
+        if topic_match and not venue_type and not venue_query:
             topic = topic_match.group(1).strip(" ?.,!;:")
-            return _build_plan(
-                intent=INTENT_ANALYTICS,
-                original_question=question,
-                search_query=topic,
-                filters={"metric": "publications_by_topic", **year_filters},
-                requires_analytics=True,
-                reason="Publication count by research topic detected.",
-            )
+            # Avoid treating "in 2024" or "in the CE department" as a research topic
+            if topic.lower() not in {"the ce department", "ce department", "department", "the department", "ddu"}:
+                return _build_plan(
+                    intent=INTENT_ANALYTICS,
+                    original_question=question,
+                    search_query=topic,
+                    filters={"metric": "publications_by_topic", **year_filters},
+                    requires_analytics=True,
+                    reason="Publication count by research topic detected.",
+                )
 
         if year_filters:
+            # 'since YYYY' returns grouped yearly counts per spec
+            if _SINCE_YEAR_RE.search(question):
+                return _build_plan(
+                    intent=INTENT_ANALYTICS,
+                    original_question=question,
+                    filters={"metric": "publications_by_year", **year_filters, **extra_venue},
+                    requires_analytics=True,
+                    reason="Grouped yearly publication count since specified year detected.",
+                )
             return _build_plan(
                 intent=INTENT_ANALYTICS,
                 original_question=question,
-                filters={"metric": "publications_in_year", **year_filters},
+                filters={"metric": "publications_in_year", **year_filters, **extra_venue},
                 requires_analytics=True,
                 reason="Publication count for specific year/range detected.",
+            )
+
+        if extra_venue:
+            return _build_plan(
+                intent=INTENT_ANALYTICS,
+                original_question=question,
+                filters={"metric": "total_publications", **extra_venue},
+                requires_analytics=True,
+                reason="Filtered publication count query detected.",
             )
 
         return _build_plan(
@@ -625,6 +901,36 @@ def _deterministic_plan(
             filters={"metric": "total_publications"},
             requires_analytics=True,
             reason="Total publication count query detected.",
+        )
+
+    # Named "What did Dr. X publish?" lookup (must run before generic pronoun check)
+    named_what_did = re.search(r"\bwhat\s+did\s+(.+?)\s+publish\b", question, re.IGNORECASE)
+    if named_what_did:
+        target_name = named_what_did.group(1).strip(" ?.,!;:")
+        if target_name.lower() not in {"they", "he", "she", "it"}:
+            return _build_plan(
+                intent=INTENT_PUBLICATION_DISCOVERY,
+                original_question=question,
+                search_query=target_name,
+                entities={"faculty_name": target_name},
+                filters=year_filters,
+                requires_publication_retrieval=True,
+                reason="Named faculty publication lookup detected.",
+            )
+
+    if _RECENT_PAPERS_RE.search(question):
+        filters_out: dict[str, Any] = {"sort": "recent", **year_filters}
+        if venue_type:
+            filters_out["venue_type"] = venue_type
+        if venue_query:
+            filters_out["venue_query"] = venue_query
+        return _build_plan(
+            intent=INTENT_PUBLICATION_DISCOVERY,
+            original_question=question,
+            search_query="",
+            filters=filters_out,
+            requires_publication_retrieval=True,
+            reason="Recent publications listing requested.",
         )
 
     if has_faculty and has_publication:
@@ -640,12 +946,23 @@ def _deterministic_plan(
 
     if _PRONOUN_FACULTY_PUBS_RE.search(question):
         if ref_fac_ids:
-            # Prefer the single most relevant referenced faculty ID when unambiguous.
+            is_singular = bool(_SINGULAR_FACULTY_PRONOUN_RE.search(question))
+            if is_singular and len(ref_fac_ids) > 1:
+                return _build_plan(
+                    intent=INTENT_UNSUPPORTED,
+                    original_question=question,
+                    requires_publication_retrieval=False,
+                    requires_clarification=True,
+                    reason=(
+                        "Multiple faculty members were referenced in the previous answer. "
+                        "Please specify which faculty member or co-author you mean."
+                    ),
+                )
             return _build_plan(
                 intent=INTENT_PUBLICATION_DISCOVERY,
                 original_question=question,
                 search_query="",
-                entities={"faculty_ids": ref_fac_ids[:1] if "co-author" in question.lower() or "coauthor" in question.lower() or "other author" in question.lower() else ref_fac_ids},
+                entities={"faculty_ids": ref_fac_ids[:1] if is_singular else ref_fac_ids},
                 filters=year_filters,
                 requires_publication_retrieval=True,
                 requires_clarification=False,
@@ -673,12 +990,17 @@ def _deterministic_plan(
         )
 
     if has_publication or pub_ids:
+        pub_filters: dict[str, Any] = {**year_filters}
+        if venue_type:
+            pub_filters["venue_type"] = venue_type
+        if venue_query:
+            pub_filters["venue_query"] = venue_query
         return _build_plan(
             intent=INTENT_PUBLICATION_DISCOVERY,
             original_question=question,
-            search_query=_clean_search_query(question),
+            search_query="" if (venue_query and re.search(r"^\s*(?:list|show|find|get)\s+(?:all\s+)?(?:papers|publications)\s+published\s+in\b", question, re.IGNORECASE)) else _clean_search_query(question),
             entities={"publication_ids": pub_ids} if pub_ids else {},
-            filters=year_filters,
+            filters=pub_filters,
             requires_publication_retrieval=True,
             reason="Publication discovery request detected.",
         )

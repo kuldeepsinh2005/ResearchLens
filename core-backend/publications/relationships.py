@@ -17,14 +17,16 @@ from .models import ApprovalStatus
 from .retrieval import get_active_public_faculty_queryset
 from .services import get_public_publications_queryset
 
+_HONORIFIC_PREFIX_RE = re.compile(r"^(?:dr\.?|prof\.?|mr\.?|ms\.?|mrs\.?)\s+", re.IGNORECASE)
 _HONORIFIC_SUFFIX_RE = re.compile(r"\b(?:sir|ma'?am|madam)\s*$", re.IGNORECASE)
 
 
 def clean_faculty_query_name(raw_name: str | None) -> str:
-    """Strip conversational suffixes like 'Sir'/'Ma'am' while keeping name parts intact."""
+    """Strip conversational suffixes/prefixes like 'Dr.'/'Prof.'/'Sir'/'Ma'am'."""
     if not isinstance(raw_name, str):
         return ""
     cleaned = " ".join(raw_name.split()).strip(" ?.,!;:")
+    cleaned = _HONORIFIC_PREFIX_RE.sub("", cleaned).strip(" ?.,!;:")
     cleaned = _HONORIFIC_SUFFIX_RE.sub("", cleaned).strip(" ?.,!;:")
     return cleaned
 
@@ -268,3 +270,58 @@ def get_publications_for_faculty(
         )
     )
     return results[:limit]
+
+
+def count_publications_with_multiple_faculty(
+    *,
+    min_faculty: int = 2,
+    year_filters: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Count public publications co-authored by >= min_faculty active public faculty.
+
+    Returns separate authoritative counts:
+      - approved_count: calculated via DB ORM aggregation over APPROVED, non-removed
+        associations belonging to active faculty/user/department.
+      - raw_count: distinct public publications where >= min_faculty active public
+        faculty match ordered PublicationAuthor.author_name metadata.
+    """
+    from django.db.models import Count, Q
+
+    qs = _apply_year_filters(get_public_publications_queryset(), year_filters)
+    approved_count = (
+        qs.annotate(
+            approved_fac_cnt=Count(
+                "authors__faculty",
+                filter=Q(
+                    authors__approval_status=ApprovalStatus.APPROVED,
+                    authors__is_removed=False,
+                    authors__faculty__is_active=True,
+                    authors__faculty__user__is_active=True,
+                    authors__faculty__department__is_active=True,
+                ),
+                distinct=True,
+            )
+        )
+        .filter(approved_fac_cnt__gte=min_faculty)
+        .distinct()
+        .count()
+    )
+
+    active_faculty = list(get_active_public_faculty_queryset())
+    raw_count = 0
+    for pub in qs:
+        matched_ids = set()
+        for author in pub.authors.all():
+            for prof in active_faculty:
+                if prof.id in matched_ids:
+                    continue
+                if author_names_match_for_slot(author.author_name, prof.full_name):
+                    matched_ids.add(prof.id)
+        if len(matched_ids) >= min_faculty:
+            raw_count += 1
+
+    return {
+        "min_faculty": min_faculty,
+        "approved_count": approved_count,
+        "raw_count": raw_count,
+    }

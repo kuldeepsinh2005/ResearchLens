@@ -51,20 +51,29 @@ export function AssistantProvider({ children }) {
     }
   }, [userId, clearConversation]);
 
-  const recordTurn = useCallback(({ role, content, publicationIds = [], facultyIds = [] }) => {
-    if ((role === "user" || role === "assistant") && typeof content === "string") {
-      const cleaned = content.replace(/\s+/g, " ").trim().slice(0, MAX_MESSAGE_LENGTH);
-      if (cleaned) {
-        setMessages((prev) => [...prev, { role, content: cleaned }].slice(-MAX_RECENT_MESSAGES));
+  const recordTurn = useCallback(
+    ({ role, content, publicationIds = [], facultyIds = [], replaceRefs = false }) => {
+      if ((role === "user" || role === "assistant") && typeof content === "string") {
+        const cleaned = content.replace(/\s+/g, " ").trim().slice(0, MAX_MESSAGE_LENGTH);
+        if (cleaned) {
+          setMessages((prev) => [...prev, { role, content: cleaned }].slice(-MAX_RECENT_MESSAGES));
+        }
       }
-    }
-    if (publicationIds.length > 0) {
-      setReferencedPublicationIds((prev) => trimUniqueIds([...prev, ...publicationIds]));
-    }
-    if (facultyIds.length > 0) {
-      setReferencedFacultyIds((prev) => trimUniqueIds([...prev, ...facultyIds]));
-    }
-  }, []);
+      if (replaceRefs) {
+        // Replace with the most recent turn's entities so stale references never override follow-ups.
+        setReferencedPublicationIds(trimUniqueIds(publicationIds));
+        setReferencedFacultyIds(trimUniqueIds(facultyIds));
+      } else {
+        if (publicationIds.length > 0) {
+          setReferencedPublicationIds((prev) => trimUniqueIds([...prev, ...publicationIds]));
+        }
+        if (facultyIds.length > 0) {
+          setReferencedFacultyIds((prev) => trimUniqueIds([...prev, ...facultyIds]));
+        }
+      }
+    },
+    []
+  );
 
   const conversationPayload = useMemo(
     () => ({

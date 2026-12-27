@@ -6,9 +6,10 @@ Never exposes raw embedding vectors, private emails, or unapproved associations.
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
-from django.db.models import Count
+from django.db.models import Count, Q
 from rest_framework.exceptions import ValidationError
 
 from .embedding_client import EmbeddingClientError
@@ -23,6 +24,7 @@ from .query_planner import (
     INTENT_UNSUPPORTED,
 )
 from .relationships import (
+    count_publications_with_multiple_faculty,
     find_coauthors_for_faculty,
     get_publications_for_faculty,
     get_shared_publications_between,
@@ -75,6 +77,20 @@ def _evidence_strength_from_item(item: dict[str, Any] | None, *, exact_lookup: b
     return "unknown"
 
 
+def _match_tier_from_item(item: dict[str, Any] | None, *, exact_lookup: bool = False) -> str:
+    """Explicitly separate direct lexical/exact matches from semantic-only related matches."""
+    if exact_lookup:
+        return "direct"
+    if not item:
+        return "unknown"
+    sources = item.get("sources") or []
+    if "fts" in sources:
+        return "direct"
+    if "vector" in sources:
+        return "related"
+    return "weak"
+
+
 def _normalize_publication(pub, *, retrieval_meta: dict[str, Any] | None = None, exact_lookup: bool = False) -> tuple[dict[str, Any], list[str]]:
     missing: list[str] = []
     abstract = (pub.abstract or "").strip() or None
@@ -118,9 +134,10 @@ def _normalize_publication(pub, *, retrieval_meta: dict[str, Any] | None = None,
             "vector_similarity": retrieval_meta.get("vector_similarity"),
             "vector_distance": retrieval_meta.get("vector_distance"),
             "evidence_strength": _evidence_strength_from_item(retrieval_meta),
+            "match_tier": _match_tier_from_item(retrieval_meta),
         }
     elif exact_lookup:
-        retrieval = {"evidence_strength": "exact_id"}
+        retrieval = {"evidence_strength": "exact_id", "match_tier": "direct"}
 
     return (
         {
@@ -128,6 +145,7 @@ def _normalize_publication(pub, *, retrieval_meta: dict[str, Any] | None = None,
             "title": pub.title,
             "publication_year": pub.publication_year,
             "venue_name": pub.venue_name,
+            "venue_type": pub.venue_type,
             "doi": pub.doi,
             "source_url": pub.source_url,
             "abstract": abstract,
@@ -186,27 +204,179 @@ def _execute_analytics(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list
     warnings: list[str] = []
     public_qs = get_public_publications_queryset()
 
-    def _apply_year_filters(qs):
-        applied_years: dict[str, Any] = {}
+    def _apply_common_pub_filters(qs):
+        applied: dict[str, Any] = {}
         if "year" in filters:
             qs = qs.filter(publication_year=filters["year"])
-            applied_years["year"] = filters["year"]
+            applied["year"] = filters["year"]
         if "year_from" in filters:
             qs = qs.filter(publication_year__gte=filters["year_from"])
-            applied_years["year_from"] = filters["year_from"]
+            applied["year_from"] = filters["year_from"]
         if "year_to" in filters:
             qs = qs.filter(publication_year__lte=filters["year_to"])
-            applied_years["year_to"] = filters["year_to"]
-        return qs, applied_years
+            applied["year_to"] = filters["year_to"]
+        if "venue_type" in filters:
+            qs = qs.filter(venue_type=filters["venue_type"])
+            applied["venue_type"] = filters["venue_type"]
+        if "venue_query" in filters:
+            qs = qs.filter(venue_name__icontains=filters["venue_query"])
+            applied["venue_query"] = filters["venue_query"]
+        return qs, applied
 
     if not metric:
         warnings.append("No analytics metric specified.")
         return [], warnings
 
     if metric == "total_publications":
-        count = public_qs.count()
+        qs, applied = _apply_common_pub_filters(public_qs)
+        count = qs.count()
         return (
-            [{"metric": "total_publications", "value": count, "filters": {}, "note": "Distinct publicly visible canonical publications."}],
+            [{"metric": "total_publications", "value": count, "filters": applied, "note": "Distinct publicly visible canonical publications."}],
+            warnings,
+        )
+
+    if metric == "publications_by_venue_type":
+        qs, applied = _apply_common_pub_filters(public_qs)
+        rows = (
+            qs.order_by()
+            .values("venue_type")
+            .annotate(count=Count("id", distinct=True))
+            .order_by("-count", "venue_type")
+        )
+        breakdown = [
+            {"venue_type": r["venue_type"] or "UNSPECIFIED", "count": r["count"]}
+            for r in rows
+        ]
+        return (
+            [{"metric": "publications_by_venue_type", "value": breakdown, "filters": applied, "note": "Distinct publicly visible publications grouped by stored venue_type."}],
+            warnings,
+        )
+
+    if metric == "publications_missing_year":
+        missing_year_qs = public_qs.filter(Q(publication_year__isnull=True) | Q(publication_year__lt=1900))
+        count = missing_year_qs.count()
+        return (
+            [
+                {
+                    "metric": "publications_missing_year",
+                    "value": count,
+                    "filters": {},
+                    "note": "Distinct publicly visible publications with missing or invalid (<1900) publication_year (note: publication_year is a non-nullable integer field in the schema).",
+                }
+            ],
+            warnings,
+        )
+
+    if metric == "publications_missing_venue":
+        missing_venue_qs = public_qs.filter(Q(venue_name__isnull=True) | Q(venue_name__regex=r"^\s*$"))
+        count = missing_venue_qs.count()
+        return (
+            [
+                {
+                    "metric": "publications_missing_venue",
+                    "value": count,
+                    "filters": {},
+                    "note": "Distinct publicly visible publications with null or blank venue_name.",
+                }
+            ],
+            warnings,
+        )
+
+    if metric == "publications_missing_metadata":
+        my_q = Q(publication_year__isnull=True) | Q(publication_year__lt=1900)
+        mv_q = Q(venue_name__isnull=True) | Q(venue_name__regex=r"^\s*$")
+        missing_year_count = public_qs.filter(my_q).count()
+        missing_venue_count = public_qs.filter(mv_q).count()
+        missing_either_count = public_qs.filter(my_q | mv_q).count()
+        return (
+            [
+                {
+                    "metric": "publications_missing_metadata",
+                    "value": {
+                        "missing_year_count": missing_year_count,
+                        "missing_venue_count": missing_venue_count,
+                        "missing_either_count": missing_either_count,
+                    },
+                    "filters": {},
+                    "note": "Distinct publicly visible publications missing publication_year (<1900 or null) and/or blank venue_name.",
+                }
+            ],
+            warnings,
+        )
+
+    if metric == "publications_multiple_faculty_coauthors":
+        min_faculty = int(filters.get("min_faculty", 2) or 2)
+        year_filters = {k: filters[k] for k in ("year", "year_from", "year_to") if k in filters}
+        res = count_publications_with_multiple_faculty(min_faculty=min_faculty, year_filters=year_filters)
+        return (
+            [
+                {
+                    "metric": "publications_multiple_faculty_coauthors",
+                    "value": {
+                        "approved_count": res["approved_count"],
+                        "raw_count": res["raw_count"],
+                        "min_faculty": res["min_faculty"],
+                    },
+                    "filters": {"min_faculty": min_faculty, **year_filters},
+                    "note": (
+                        "Distinct publicly visible publications with at least "
+                        f"{min_faculty} active public faculty co-authors. "
+                        "'approved_count' uses APPROVED non-removed associations; "
+                        "'raw_count' uses conservative ordered author_name matching."
+                    ),
+                }
+            ],
+            warnings,
+        )
+
+    if metric == "department_research_areas":
+        area_counts: Counter[str] = Counter()
+        display_names: dict[str, str] = {}
+        for kw_list in public_qs.values_list("keywords", flat=True):
+            if isinstance(kw_list, list):
+                seen_pub: set[str] = set()
+                for kw in kw_list:
+                    if isinstance(kw, str) and kw.strip():
+                        clean = " ".join(kw.split()).strip()
+                        key = clean.lower()
+                        if key not in seen_pub:
+                            seen_pub.add(key)
+                            area_counts[key] += 1
+                            display_names.setdefault(key, clean)
+        faculty_area_counts: Counter[str] = Counter()
+        for interests in get_active_public_faculty_queryset().values_list("research_interests", flat=True):
+            if isinstance(interests, str) and interests.strip():
+                seen_fac: set[str] = set()
+                for part in interests.replace(";", ",").split(","):
+                    clean = " ".join(part.split()).strip()
+                    if clean:
+                        key = clean.lower()
+                        if key not in seen_fac:
+                            seen_fac.add(key)
+                            faculty_area_counts[key] += 1
+                            display_names.setdefault(key, clean)
+        all_keys = set(area_counts.keys()) | set(faculty_area_counts.keys())
+        ranked = sorted(
+            all_keys,
+            key=lambda k: (-(area_counts[k] + faculty_area_counts[k]), -area_counts[k], display_names[k]),
+        )[:15]
+        areas_out = [
+            {
+                "area": display_names[k],
+                "publication_count": area_counts[k],
+                "faculty_count": faculty_area_counts[k],
+            }
+            for k in ranked
+        ]
+        return (
+            [
+                {
+                    "metric": "department_research_areas",
+                    "value": areas_out,
+                    "filters": {},
+                    "note": "Aggregated from stored publication keywords and active public faculty research_interests.",
+                }
+            ],
             warnings,
         )
 
@@ -236,7 +406,7 @@ def _execute_analytics(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list
         )
 
     if metric == "publications_by_year":
-        filtered_qs, applied = _apply_year_filters(public_qs)
+        filtered_qs, applied = _apply_common_pub_filters(public_qs)
         rows = (
             filtered_qs.order_by()
             .values("publication_year")
@@ -253,7 +423,7 @@ def _execute_analytics(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list
         )
 
     if metric == "publications_in_year":
-        qs, applied = _apply_year_filters(public_qs)
+        qs, applied = _apply_common_pub_filters(public_qs)
         return (
             [{"metric": "publications_in_year", "value": qs.count(), "filters": applied, "note": "Distinct publicly visible canonical publications."}],
             warnings,
@@ -265,26 +435,18 @@ def _execute_analytics(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list
             warnings.append("No faculty name provided for publication count.")
             return [], warnings
 
-        matched = list(
-            get_active_public_faculty_queryset().filter(full_name__icontains=faculty_name)[:2]
-        )
-        if not matched:
-            warnings.append(f"No active public faculty profile matched '{faculty_name}'.")
-            return [], warnings
-        if len(matched) > 1:
-            warnings.append(
-                f"Multiple active faculty profiles matched '{faculty_name}'; please specify full name."
-            )
+        profile, err = resolve_active_faculty_by_name(faculty_name)
+        if err or profile is None:
+            warnings.append(err or f"No active public faculty profile matched '{faculty_name}'.")
             return [], warnings
 
-        profile = matched[0]
         qs = public_qs.filter(
             authors__faculty=profile,
             authors__approval_status=ApprovalStatus.APPROVED,
             authors__is_removed=False,
         )
-        qs, applied_years = _apply_year_filters(qs)
-        applied = {"faculty_id": str(profile.id), "faculty_name": profile.full_name, **applied_years}
+        qs, applied_extra = _apply_common_pub_filters(qs)
+        applied = {"faculty_id": str(profile.id), "faculty_name": profile.full_name, **applied_extra}
         count = qs.distinct().count()
         return (
             [
@@ -490,13 +652,67 @@ def execute_plan_and_build_context(
                 "None of the referenced faculty profiles could be resolved or are publicly available."
             )
 
+    elif intent == INTENT_PUBLICATION_DISCOVERY and (plan.get("entities") or {}).get("faculty_name"):
+        # Named faculty lookup (e.g., "What did Dr. X publish?") — never fall back to unrelated profiles.
+        retrieval_methods.append("named_faculty_publications")
+        target_name = (plan.get("entities") or {})["faculty_name"]
+        prof, err = resolve_active_faculty_by_name(target_name)
+        if err or prof is None:
+            warnings.append(err or f"No active public faculty profile matched '{target_name}'.")
+        else:
+            filters = plan.get("filters") or {}
+            year_filters = {k: filters[k] for k in ("year", "year_from", "year_to") if k in filters}
+            rel_entries = get_publications_for_faculty([prof], year_filters=year_filters, limit=max_publications)
+            for entry in rel_entries:
+                _add_pub(entry["publication"], exact=True)
+                if publications_out and publications_out[-1]["id"] == str(entry["publication"].id):
+                    publications_out[-1]["association_match_type"] = entry["match_type"]
+            norm, miss = _normalize_faculty(prof)
+            faculty_out.append(norm)
+            missing_data.extend(miss)
+
+    elif intent == INTENT_PUBLICATION_DISCOVERY and (
+        (plan.get("filters") or {}).get("sort") == "recent"
+        or ((plan.get("filters") or {}).get("venue_query") and not search_query)
+        or ((plan.get("filters") or {}).get("venue_type") and not search_query)
+    ):
+        # Deterministic DB-filtered / newest-first publication listing.
+        filters = plan.get("filters") or {}
+        qs = get_public_publications_queryset()
+        if "year" in filters:
+            qs = qs.filter(publication_year=filters["year"])
+        if "year_from" in filters:
+            qs = qs.filter(publication_year__gte=filters["year_from"])
+        if "year_to" in filters:
+            qs = qs.filter(publication_year__lte=filters["year_to"])
+        if "venue_type" in filters:
+            qs = qs.filter(venue_type=filters["venue_type"])
+        if "venue_query" in filters:
+            qs = qs.filter(venue_name__icontains=filters["venue_query"])
+        retrieval_methods.append("filtered_db_listing")
+        for pub in qs.order_by("-publication_year", "title", "id")[:max_publications]:
+            _add_pub(pub, exact=True)
+
     elif intent == INTENT_PUBLICATION_DISCOVERY and search_query:
         try:
-            hybrid = search_publications_hybrid(search_query, limit=max_publications)
+            filters = plan.get("filters") or {}
+            v_type = filters.get("venue_type")
+            v_query = filters.get("venue_query")
+            hybrid = search_publications_hybrid(
+                search_query,
+                limit=min(max_publications * 3, 25) if (v_type or v_query) else max_publications,
+            )
             retrieval_methods.append("publication_hybrid")
             warnings.extend(hybrid["warnings"])
             for item in hybrid["results"]:
-                _add_pub(item["publication"], meta=item)
+                pub = item["publication"]
+                if v_type and pub.venue_type != v_type:
+                    continue
+                if v_query and v_query.lower() not in (pub.venue_name or "").lower():
+                    continue
+                _add_pub(pub, meta=item)
+                if len(publications_out) >= max_publications:
+                    break
         except EmbeddingClientError as exc:
             warnings.append(f"Publication retrieval failed ({exc.code}).")
         except Exception:
