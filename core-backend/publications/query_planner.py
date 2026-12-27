@@ -88,6 +88,17 @@ _YEAR_RANGE_RE = re.compile(
 _HYPHEN_YEAR_RANGE_RE = re.compile(r"\b(19\d{2}|20\d{2})\s*[-–]\s*(19\d{2}|20\d{2})\b")
 _AMBIGUOUS_SHORT_YEAR_RANGE_RE = re.compile(r"\b(19\d{2}|20\d{2})\s*[-–]\s*(\d{2})\b")
 _SINCE_YEAR_RE = re.compile(r"\bsince\s+(19\d{2}|20\d{2})\b", re.IGNORECASE)
+_EXCLUSIVE_AFTER_YEAR_RE = re.compile(r"\b(?:after|later\s+than)\s+(19\d{2}|20\d{2})\b", re.IGNORECASE)
+_EXCLUSIVE_BEFORE_YEAR_RE = re.compile(r"\b(?:before|earlier\s+than)\s+(19\d{2}|20\d{2})\b", re.IGNORECASE)
+_YEAR_PHRASE_STRIP_RE = re.compile(
+    r"\b(?:published\s+)?(?:(?:after|later\s+than)\s+\d{4}(?:\s+(?:but|and)\s+(?:before|earlier\s+than)\s+\d{4})?|"
+    r"(?:before|earlier\s+than)\s+\d{4}|"
+    r"(?:between|from)\s+\d{4}\s+(?:and|to|-|–)\s+\d{4}|"
+    r"since\s+\d{4}|"
+    r"in\s+\d{4}|"
+    r"\d{4}\s*[-–]\s*\d{4})\b",
+    re.IGNORECASE,
+)
 
 _FACULTY_TERMS_RE = re.compile(
     r"\b(?:faculty|professor|professors|prof\.?|teacher|teachers|researcher|researchers|who\s+works?|who\s+is\s+working|who\s+researches?|experts?\s+in)\b",
@@ -387,18 +398,31 @@ def _extract_valid_uuids(text: str) -> list[str]:
 
 
 def _extract_year_filters(text: str) -> dict[str, int]:
+    after_match = _EXCLUSIVE_AFTER_YEAR_RE.search(text)
+    before_match = _EXCLUSIVE_BEFORE_YEAR_RE.search(text)
+    if after_match or before_match:
+        out: dict[str, int] = {}
+        if after_match:
+            yf = int(after_match.group(1)) + 1
+            if MIN_YEAR <= yf <= MAX_YEAR:
+                out["year_from"] = yf
+        if before_match:
+            yt = int(before_match.group(1)) - 1
+            if MIN_YEAR <= yt <= MAX_YEAR:
+                out["year_to"] = yt
+        return out
     range_match = _YEAR_RANGE_RE.search(text)
     if range_match:
         y1 = int(range_match.group(1))
         y2 = int(range_match.group(2))
         if MIN_YEAR <= y1 <= MAX_YEAR and MIN_YEAR <= y2 <= MAX_YEAR:
-            return {"year_from": min(y1, y2), "year_to": max(y1, y2)}
+            return {"year_from": y1, "year_to": y2}
     hyphen_match = _HYPHEN_YEAR_RANGE_RE.search(text)
     if hyphen_match:
         y1 = int(hyphen_match.group(1))
         y2 = int(hyphen_match.group(2))
         if MIN_YEAR <= y1 <= MAX_YEAR and MIN_YEAR <= y2 <= MAX_YEAR:
-            return {"year_from": min(y1, y2), "year_to": max(y1, y2)}
+            return {"year_from": y1, "year_to": y2}
     since_match = _SINCE_YEAR_RE.search(text)
     if since_match:
         y1 = int(since_match.group(1))
@@ -734,6 +758,22 @@ def _deterministic_plan(
             reason=(
                 "Private account information, institutional emails, passwords, password hashes, "
                 "and authentication secrets cannot be disclosed by the assistant."
+            ),
+        )
+
+    # Reject contradictory / impossible year ranges rather than silently swapping.
+    if (
+        "year_from" in year_filters
+        and "year_to" in year_filters
+        and year_filters["year_from"] > year_filters["year_to"]
+    ):
+        return _build_plan(
+            intent=INTENT_UNSUPPORTED,
+            original_question=question,
+            requires_clarification=True,
+            reason=(
+                f"The requested year range is invalid or contradictory "
+                f"(lower bound {year_filters['year_from']} is greater than upper bound {year_filters['year_to']})."
             ),
         )
 
@@ -1268,10 +1308,23 @@ def _deterministic_plan(
             pub_filters["venue_type"] = venue_type
         if venue_query:
             pub_filters["venue_query"] = venue_query
+        cleaned_pub_q = _clean_search_query(question)
+        if year_filters:
+            # Strip explicit year-boundary phrasing so pure year-range requests use DB filtering cleanly.
+            stripped_q = _YEAR_PHRASE_STRIP_RE.sub(" ", cleaned_pub_q)
+            stripped_q = re.sub(r"\b(?:and|but|published)\b", " ", stripped_q, flags=re.IGNORECASE)
+            stripped_q = " ".join(stripped_q.split()).strip(" ?.,!;:")
+            cleaned_pub_q = stripped_q
+        if venue_query and re.search(
+            r"^\s*(?:list|show|find|get)\s+(?:all\s+)?(?:papers|publications)\s+published\s+in\b",
+            question,
+            re.IGNORECASE,
+        ):
+            cleaned_pub_q = ""
         return _build_plan(
             intent=INTENT_PUBLICATION_DISCOVERY,
             original_question=question,
-            search_query="" if (venue_query and re.search(r"^\s*(?:list|show|find|get)\s+(?:all\s+)?(?:papers|publications)\s+published\s+in\b", question, re.IGNORECASE)) else _clean_search_query(question),
+            search_query=cleaned_pub_q,
             entities={"publication_ids": pub_ids} if pub_ids else {},
             filters=pub_filters,
             requires_publication_retrieval=True,

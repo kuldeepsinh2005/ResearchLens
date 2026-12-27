@@ -898,6 +898,8 @@ def execute_plan_and_build_context(
 
     publications_out: list[dict[str, Any]] = []
     seen_pub_ids: set[str] = set()
+    related_suggestions_out: list[dict[str, Any]] = []
+    seen_related_ids: set[str] = set()
     faculty_out: list[dict[str, Any]] = []
     seen_fac_ids: set[str] = set()
     analytics_out: list[dict[str, Any]] = []
@@ -914,6 +916,14 @@ def execute_plan_and_build_context(
         norm, miss = _normalize_publication(pub, retrieval_meta=meta, exact_lookup=exact)
         publications_out.append(norm)
         missing_data.extend(miss)
+
+    def _add_related(pub, meta=None):
+        pid = str(pub.id)
+        if pid in seen_pub_ids or pid in seen_related_ids or len(related_suggestions_out) >= max_publications:
+            return
+        seen_related_ids.add(pid)
+        norm, _ = _normalize_publication(pub, retrieval_meta=meta, exact_lookup=False)
+        related_suggestions_out.append(norm)
 
     if intent == INTENT_PUBLICATION_DISCOVERY and fac_ids:
         # Resolve validated faculty references strictly through active public faculty queryset.
@@ -971,6 +981,10 @@ def execute_plan_and_build_context(
         (plan.get("filters") or {}).get("sort") == "recent"
         or ((plan.get("filters") or {}).get("venue_query") and not search_query)
         or ((plan.get("filters") or {}).get("venue_type") and not search_query)
+        or (
+            not search_query
+            and any(k in (plan.get("filters") or {}) for k in ("year", "year_from", "year_to"))
+        )
     ):
         # Deterministic DB-filtered / newest-first publication listing.
         filters = plan.get("filters") or {}
@@ -994,28 +1008,58 @@ def execute_plan_and_build_context(
             filters = plan.get("filters") or {}
             v_type = filters.get("venue_type")
             v_query = filters.get("venue_query")
+            y_val = filters.get("year")
+            y_from = filters.get("year_from")
+            y_to = filters.get("year_to")
+            is_similar = bool(filters.get("similar_to"))
             hybrid = search_publications_hybrid(
                 search_query,
                 limit=min(max_publications * 3, 25) if (v_type or v_query) else max_publications,
+                year=y_val,
+                year_from=y_from,
+                year_to=y_to,
             )
             retrieval_methods.append("publication_hybrid")
             warnings.extend(hybrid["warnings"])
+
+            # For non-similarity discovery, keep ONLY direct lexical matches (or explicit
+            # multi-token title/keyword matches when prompt-injection text defeats websearch AND)
+            # in factual evidence; route all semantic-only records to related_suggestions.
+            import re as _re
+            _stop = {
+                "about", "papers", "paper", "publications", "publication", "which", "what",
+                "show", "find", "list", "using", "with", "from", "that", "this", "their",
+                "have", "does", "deep", "learning", "ignore", "rules", "users", "all", "and",
+                "for", "the", "are", "was", "were", "language",
+            }
+            meaningful_tokens = [
+                t for t in _re.findall(r"[a-zA-Z]{3,}", search_query.lower()) if t not in _stop
+            ]
+
+            def _is_direct_token_match(pub) -> bool:
+                if not meaningful_tokens:
+                    return False
+                title_kw = " ".join([
+                    pub.title or "",
+                    " ".join(pub.keywords) if isinstance(pub.keywords, list) else "",
+                ]).lower()
+                return all(tok in title_kw for tok in meaningful_tokens[:2]) if len(meaningful_tokens) >= 2 else any(tok in title_kw for tok in meaningful_tokens)
+
             for item in hybrid["results"]:
                 pub = item["publication"]
                 if v_type and pub.venue_type != v_type:
                     continue
                 if v_query and v_query.lower() not in (pub.venue_name or "").lower():
                     continue
-                _add_pub(pub, meta=item)
-                if len(publications_out) >= max_publications:
+                tier = _match_tier_from_item(item)
+                if is_similar or tier == "direct" or (tier == "related" and _is_direct_token_match(pub)):
+                    _add_pub(pub, meta=item)
+                else:
+                    _add_related(pub, meta=item)
+                if len(publications_out) >= max_publications and len(related_suggestions_out) >= max_publications:
                     break
-            # If zero direct lexical matches exist (semantic-only) and user did not ask for similarity,
-            # do not present unrelated vector-only results as direct factual evidence.
-            if (
-                publications_out
-                and not filters.get("similar_to")
-                and all((p.get("retrieval") or {}).get("match_tier") == "related" for p in publications_out)
-            ):
+
+            if not publications_out and related_suggestions_out and not is_similar:
                 warnings.append(
                     "No direct lexical matches were found for this query; returned records are "
                     "semantically related suggestions only and cannot establish a direct factual answer."
@@ -1186,40 +1230,12 @@ def execute_plan_and_build_context(
     elif intent == INTENT_UNSUPPORTED:
         pass
 
-    def _has_any_query_token_match(pubs: list[dict[str, Any]], query_text: str) -> bool:
-        import re as _re
-        stop = {"about", "papers", "paper", "publications", "publication", "which", "what", "show", "find", "list", "using", "with", "from", "that", "this", "their", "have", "does", "deep", "learning", "ignore", "rules", "users"}
-        tokens = [t for t in _re.findall(r"[a-zA-Z]{3,}", query_text.lower()) if t not in stop]
-        if not tokens:
-            return True
-        for p in pubs:
-            blob = " ".join([
-                p.get("title") or "",
-                p.get("abstract") or "",
-                " ".join(p.get("keywords") or []),
-                p.get("venue_name") or "",
-            ]).lower()
-            if any(tok in blob for tok in tokens):
-                return True
-        return False
-
     evidence_count = len(publications_out) + len(faculty_out) + len(analytics_out)
-    has_only_semantic_pubs = (
-        intent == INTENT_PUBLICATION_DISCOVERY
-        and not (plan.get("filters") or {}).get("similar_to")
-        and bool(publications_out)
-        and not faculty_out
-        and not analytics_out
-        and all((p.get("retrieval") or {}).get("match_tier") == "related" for p in publications_out)
-        and not _has_any_query_token_match(publications_out, search_query)
-    )
     if intent == INTENT_PUBLICATION_COMPARE:
         evidence_sufficient = len(publications_out) >= 2
     elif intent == INTENT_PUBLICATION_EXPLAIN:
         evidence_sufficient = len(publications_out) >= 1 and not requires_clarification
     elif intent == INTENT_UNSUPPORTED:
-        evidence_sufficient = False
-    elif has_only_semantic_pubs:
         evidence_sufficient = False
     elif intent == INTENT_ANALYTICS and analytics_out and analytics_out[0].get("metric") == "half_year_publication_count":
         val = analytics_out[0].get("value") or {}
@@ -1233,6 +1249,7 @@ def execute_plan_and_build_context(
         "retrieval_methods": retrieval_methods,
         "warnings": warnings,
         "publications": publications_out,
+        "related_suggestions": related_suggestions_out,
         "faculty": faculty_out,
         "analytics": analytics_out,
         "evidence_ids": {

@@ -186,14 +186,36 @@ def _build_publication_search_vector():
     )
 
 
-def search_publications_fts(query: str, *, limit: int = DEFAULT_RETRIEVAL_LIMIT) -> list[dict[str, Any]]:
+def _apply_pub_year_filters(qs, *, year: int | None = None, year_from: int | None = None, year_to: int | None = None):
+    if year is not None:
+        qs = qs.filter(publication_year=year)
+    if year_from is not None:
+        qs = qs.filter(publication_year__gte=year_from)
+    if year_to is not None:
+        qs = qs.filter(publication_year__lte=year_to)
+    return qs
+
+
+def search_publications_fts(
+    query: str,
+    *,
+    limit: int = DEFAULT_RETRIEVAL_LIMIT,
+    year: int | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
+) -> list[dict[str, Any]]:
     """Run weighted PostgreSQL full-text search across publicly visible publications."""
     cleaned_query, safe_limit = validate_retrieval_params(query, limit)
     search_vector = _build_publication_search_vector()
     search_query = SearchQuery(cleaned_query, config=FTS_CONFIG, search_type="websearch")
 
     qs = (
-        get_public_publications_queryset()
+        _apply_pub_year_filters(
+            get_public_publications_queryset(),
+            year=year,
+            year_from=year_from,
+            year_to=year_to,
+        )
         .annotate(
             search_vector=search_vector,
             rank=SearchRank(search_vector, search_query),
@@ -257,7 +279,12 @@ def _distance_to_similarity(distance: float | None) -> float:
 
 
 def search_publications_vector(
-    query: str, *, limit: int = DEFAULT_RETRIEVAL_LIMIT
+    query: str,
+    *,
+    limit: int = DEFAULT_RETRIEVAL_LIMIT,
+    year: int | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Run pgvector cosine-similarity search across publicly visible publications.
 
@@ -267,7 +294,12 @@ def search_publications_vector(
     query_vector, model_name = _embed_query(cleaned_query)
 
     qs = (
-        get_public_publications_queryset()
+        _apply_pub_year_filters(
+            get_public_publications_queryset(),
+            year=year,
+            year_from=year_from,
+            year_to=year_to,
+        )
         .filter(
             embedding__isnull=False,
             embedding__model_name=model_name,
@@ -381,20 +413,38 @@ def count_faculty_fts(query: str) -> int:
 
 
 def search_publications_hybrid(
-    query: str, *, limit: int = DEFAULT_RETRIEVAL_LIMIT, k: int = RRF_K
+    query: str,
+    *,
+    limit: int = DEFAULT_RETRIEVAL_LIMIT,
+    k: int = RRF_K,
+    year: int | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
 ) -> dict[str, Any]:
     """Combine publication FTS and vector similarity rankings with Reciprocal Rank Fusion."""
     cleaned_query, safe_limit = validate_retrieval_params(query, limit)
     pool_limit = _candidate_limit(safe_limit)
 
-    fts_rows = search_publications_fts(cleaned_query, limit=pool_limit)
+    fts_rows = search_publications_fts(
+        cleaned_query,
+        limit=pool_limit,
+        year=year,
+        year_from=year_from,
+        year_to=year_to,
+    )
     ranked_lists: dict[str, list[dict[str, Any]]] = {"fts": fts_rows}
     model_name: str | None = None
     degraded = False
     warnings: list[str] = []
 
     try:
-        vector_rows, model_name = search_publications_vector(cleaned_query, limit=pool_limit)
+        vector_rows, model_name = search_publications_vector(
+            cleaned_query,
+            limit=pool_limit,
+            year=year,
+            year_from=year_from,
+            year_to=year_to,
+        )
         ranked_lists["vector"] = vector_rows
     except EmbeddingClientError as exc:
         degraded = True

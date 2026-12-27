@@ -1152,3 +1152,135 @@ class SecondFollowupRegressionTests(TestCase):
         self.assertEqual(r.data["plan"]["intent"], "PUBLICATION_DISCOVERY")
         self.assertEqual(r.data["context"]["evidence_ids"]["faculty"], [str(self.bhavika.id)])
         self.assertEqual(len(r.data["context"]["publications"]), 2)
+
+    def test_strict_exclusive_year_boundary_parsing_and_retrieval(self):
+        from .query_planner import plan_query
+        from .retrieval import search_publications_hybrid, search_publications_vector
+        from .models import VenueType
+
+        # Add boundary publications: 2022 (excluded) and 2026 (excluded)
+        p2022 = Publication.objects.create(
+            title="Boundary Paper 2022", venue_name="V", venue_type=VenueType.JOURNAL, publication_year=2022
+        )
+        p2026 = Publication.objects.create(
+            title="Boundary Paper 2026", venue_name="V", venue_type=VenueType.JOURNAL, publication_year=2026
+        )
+        for p, h in ((p2022, "b" * 64), (p2026, "c" * 64)):
+            PublicationAuthor.objects.create(
+                publication=p, faculty=self.brijesh, author_name="Bhatt, Brijesh",
+                author_position=1, approval_status=ApprovalStatus.APPROVED, is_removed=False,
+            )
+            PublicationEmbedding.objects.create(
+                publication=p, embedding=_basis_vector(0), model_name=MODEL_NAME, content_hash=h
+            )
+
+        # 1. Exact user query: after 2022 but before 2026 -> 2023..2025 inclusive
+        p = plan_query("Show papers published after 2022 but before 2026.")
+        self.assertEqual(p["filters"], {"year_from": 2023, "year_to": 2025})
+        self.assertEqual(p["search_query"], "")
+
+        # 2. Only lower / upper exclusive bounds
+        self.assertEqual(plan_query("Publications published after 2020")["filters"], {"year_from": 2021})
+        self.assertEqual(plan_query("Publications before 2024")["filters"], {"year_to": 2023})
+        self.assertEqual(plan_query("Papers later than 2022 but earlier than 2026")["filters"], {"year_from": 2023, "year_to": 2025})
+
+        # 3. Contradictory range rejected (never silently swapped)
+        p_bad = plan_query("Show papers after 2026 before 2022")
+        self.assertEqual(p_bad["intent"], "UNSUPPORTED")
+        self.assertTrue(p_bad["requires_clarification"])
+
+        # 4. API retrieval strictly excludes 2022 and 2026
+        r = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "Show papers published after 2022 but before 2026."},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 200)
+        years = {pub["publication_year"] for pub in r.data["context"]["publications"]}
+        self.assertTrue(years.issubset({2023, 2024, 2025}))
+        self.assertNotIn(2022, years)
+        self.assertNotIn(2026, years)
+
+        # 5. Vector & hybrid retrieval enforce year bounds at DB level
+        with patch(
+            "publications.retrieval.generate_embeddings",
+            return_value={
+                "model": MODEL_NAME,
+                "dimensions": EXPECTED_EMBEDDING_DIMENSIONS,
+                "embeddings": [_basis_vector(0)],
+            },
+        ):
+            vec_res, _ = search_publications_vector("Boundary Paper", limit=10, year_from=2023, year_to=2025)
+            self.assertTrue(all(2023 <= x["publication"].publication_year <= 2025 for x in vec_res))
+            hyb_res = search_publications_hybrid("Boundary Paper", limit=10, year_from=2023, year_to=2025)
+            self.assertTrue(all(2023 <= x["publication"].publication_year <= 2025 for x in hyb_res["results"]))
+
+    def test_semantic_only_isolated_from_factual_evidence_and_citations(self):
+        with patch(
+            "publications.retrieval.generate_embeddings",
+            return_value={
+                "model": MODEL_NAME,
+                "dimensions": EXPECTED_EMBEDDING_DIMENSIONS,
+                "embeddings": [_basis_vector(0)],
+            },
+        ):
+            r_plan = self.client.post(
+                "/api/v1/assistant/plan/",
+                {"question": "Which papers use deep learning for sign language?"},
+                format="json",
+            )
+            self.assertEqual(r_plan.status_code, 200)
+            ctx = r_plan.data["context"]
+            self.assertFalse(ctx["evidence_sufficient"])
+            self.assertEqual(ctx["publications"], [])
+            self.assertEqual(ctx["evidence_ids"]["publications"], [])
+            self.assertGreaterEqual(len(ctx["related_suggestions"]), 1)
+
+            # /ask/ must short-circuit as insufficient_evidence WITHOUT calling Ollama,
+            # while keeping related_suggestions separate in evidence payload.
+            with patch("publications.answer_generator.httpx.Client") as mock_http:
+                r_ask = self.client.post(
+                    "/api/v1/assistant/ask/",
+                    {"question": "Which papers use deep learning for sign language?"},
+                    format="json",
+                )
+            mock_http.assert_not_called()
+            self.assertEqual(r_ask.status_code, 200)
+            self.assertEqual(r_ask.data["status"], "insufficient_evidence")
+            self.assertEqual(r_ask.data["evidence"]["publications"], [])
+            self.assertGreaterEqual(len(r_ask.data["evidence"]["related_suggestions"]), 1)
+
+        # Citation validator rejects any label not present in factual evidence_map.
+        ev_map, _ = build_evidence_map(ctx)
+        self.assertEqual(ev_map, {})
+        validated = validate_and_hydrate_answer(
+            json.dumps({"answer": "See [P1].", "citations": ["P1"], "insufficient_evidence": True}),
+            ev_map,
+        )
+        self.assertEqual(validated["citations"], [])
+        self.assertEqual(validated["rejected_citations"], ["P1"])
+
+    def test_mixed_direct_and_semantic_results_stay_separated(self):
+        # Embed p2025_c too so vector search returns BOTH a direct match (p2024_j) and a related-only match (p2025_c)
+        PublicationEmbedding.objects.create(
+            publication=self.p2025_c, embedding=_basis_vector(0), model_name=MODEL_NAME, content_hash="d" * 64
+        )
+        with patch(
+            "publications.retrieval.generate_embeddings",
+            return_value={
+                "model": MODEL_NAME,
+                "dimensions": EXPECTED_EMBEDDING_DIMENSIONS,
+                "embeddings": [_basis_vector(0)],
+            },
+        ):
+            r = self.client.post(
+                "/api/v1/assistant/plan/",
+                {"question": "Find papers about morphological analyzer"},
+                format="json",
+            )
+        ctx = r.data["context"]
+        self.assertTrue(ctx["evidence_sufficient"])
+        self.assertEqual(ctx["evidence_ids"]["publications"], [str(self.p2024_j.id)])
+        related_ids = [p["id"] for p in ctx["related_suggestions"]]
+        self.assertIn(str(self.p2025_c.id), related_ids)
+        self.assertNotIn(str(self.p2025_c.id), ctx["evidence_ids"]["publications"])

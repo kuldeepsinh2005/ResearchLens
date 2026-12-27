@@ -178,6 +178,7 @@ export default function AssistantPage() {
           const badgeClass = STATUS_STYLES[res.status] || STATUS_STYLES.unsupported;
           const analytics = res?.evidence?.analytics || [];
           const pubEvidence = res?.evidence?.publications || [];
+          const relatedSuggestions = res?.evidence?.related_suggestions || [];
           const facEvidence = res?.evidence?.faculty || [];
           const citations = res?.citations || [];
           const warnings = res?.warnings || [];
@@ -540,6 +541,32 @@ export default function AssistantPage() {
                       </ul>
                     </div>
                   )}
+                </div>
+              )}
+
+              {relatedSuggestions.length > 0 && (
+                <div className="space-y-2 border-t border-slate-100 pt-3">
+                  <div className="text-xs font-semibold text-sky-700 uppercase tracking-wide">
+                    Related suggestions — not direct evidence
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    These semantically similar records did not directly match the query terms and were not used as factual evidence or citations.
+                  </p>
+                  <ul className="space-y-1.5">
+                    {relatedSuggestions.map((p) => (
+                      <li
+                        key={p.id}
+                        className="text-xs rounded-md border border-sky-200 bg-sky-50/50 px-3 py-2"
+                      >
+                        <Link to={`/publications/${p.id}`} className="text-indigo-700 hover:underline font-medium">
+                          {p.title}
+                        </Link>
+                        {p.publication_year && <span className="text-slate-500 ml-1">({p.publication_year})</span>}
+                        {p.venue_name && <span className="text-slate-500 ml-1">· {p.venue_name}</span>}
+                        <span className="text-sky-700 ml-2">[Related suggestion]</span>
+                      </li>
+                    ))}
+                  </ul>
                 </div>
               )}
 

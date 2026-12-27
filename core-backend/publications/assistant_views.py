@@ -96,6 +96,7 @@ class AssistantAskView(APIView):
                 },
                 "evidence": {
                     "publications": context["publications"],
+                    "related_suggestions": context.get("related_suggestions", []),
                     "faculty": context["faculty"],
                     "analytics": context["analytics"],
                     "evidence_ids": context["evidence_ids"],
