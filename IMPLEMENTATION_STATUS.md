@@ -3,13 +3,22 @@
 **Last Updated:** 2026-12-27
 **Repository Baseline:** `a3378e7` (`main`)
 
-> Status legend: **Implemented** (code present in repo), **Automated-test verified** (passing automated tests executed), **Manually verified** (specific live scenarios checked), **Partially verified** (automated tests pass, broader live/browser testing pending), **Deferred** (out of scope / not approved).
+> Status distinctions used in this document:
+> - **Implemented:** The feature's implementation exists in the repository.
+> - **Automated-test verified:** The documented automated tests passed (note: Ollama answer-generation tests use mocked Ollama HTTP responses).
+> - **Manually verified:** The specific documented live scenario was tested directly.
+> - **Partially verified:** Implementation and automated tests exist, but broader live/browser validation remains incomplete.
+> - **Deferred:** Out of scope / not approved.
 
 ## Current phase
 
-**Modules 1–7 + Batches 1–4 + Hybrid Search & LLM Q&A Steps 1–7 (including Step 7 Correction and Follow-up Corrections through `a3378e7`) implemented.**
+**Modules 1–7 + Batches 1–4 + Hybrid Search & LLM Q&A Steps 1–7 (including Step 7 Correction and Follow-up Corrections through `a3378e7`) are implemented.**
 
-No `Step 8` or subsequent roadmap milestone is currently defined or approved; the next milestone requires explicit discussion and approval.
+Verification status for Steps 1–7 is tracked separately from implementation completion:
+- **Automated backend verification:** Passing at `a3378e7` (`400` Django tests; mocked Ollama).
+- **Live Assistant UI / Ollama checks:** The two user-provided scenarios in `TESTING_STATUS.md` are **individual live checks**, not comprehensive end-to-end validation.
+- **Outstanding validation:** Comprehensive live Ollama inference and broader browser/UI regression remain incomplete (`PARTIALLY_VERIFIED`).
+- **Next milestone:** No `Step 8` or subsequent roadmap milestone is currently defined or approved; any next milestone requires explicit discussion and approval.
 
 This status reflects the current repository state at commit `a3378e7` (historical foundational modules below retain their original 2026-12-13 completion notes). Update this file whenever implementation work is completed.
 

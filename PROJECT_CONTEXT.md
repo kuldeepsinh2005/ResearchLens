@@ -197,6 +197,8 @@ Core functionality takes priority over advanced analytics or AI. Implement one m
 
 ## 12. Conflict-resolution rule
 
-This specification supersedes older proposals that introduced direct read-only PostgreSQL access in FastAPI, asymmetric JWT sharing between services, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pgvector`, `pg_trgm`, extra provenance/ingestion tables, or LLM/RAG features (while permitting the stateless, DB-free FastAPI NLP helper on port `8001` added in Batch 4).
+This specification supersedes older, genuinely superseded proposals that introduced direct read-only PostgreSQL access in FastAPI, asymmetric JWT sharing between services, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pg_trgm`, or other unapproved provenance/ingestion/workflow tables.
 
-If a future requirement calls for one of these, discuss and approve it before changing the architecture or schema.
+Subsequently approved and implemented capabilities — the stateless, DB-free FastAPI NLP helper on port `8001` (Batch 4), `pgvector`, publication and faculty embeddings (`BAAI/bge-small-en-v1.5`, 384 dims), hybrid semantic/FTS retrieval, and local Ollama-based LLM Q&A (`llama3.2:latest`) with request-scoped citation validation (Steps 1–7 through `a3378e7`) — are **no longer superseded proposals** and are part of the current approved architecture. Django remains the sole canonical backend and schema owner.
+
+If a future requirement calls for any genuinely superseded or excluded capability (e.g., direct PostgreSQL access in FastAPI, Redis/Celery, Text-to-SQL, citation metrics, or additional unapproved tables), discuss and approve it explicitly before changing the architecture or schema.
