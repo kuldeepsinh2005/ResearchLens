@@ -297,6 +297,100 @@ export default function AssistantPage() {
                         ) : (
                           <div className="text-xs text-slate-500">No recorded research areas found.</div>
                         )
+                      ) : item.metric === "year_comparison" && item.value && typeof item.value === "object" ? (
+                        <div className="text-xs text-slate-700">
+                          {item.value.year_a}: <strong>{item.value.count_a ?? 0}</strong> vs{" "}
+                          {item.value.year_b}: <strong>{item.value.count_b ?? 0}</strong> (
+                          {item.value.relation}, diff {item.value.difference >= 0 ? `+${item.value.difference}` : item.value.difference})
+                        </div>
+                      ) : item.metric === "most_productive_year" && item.value && typeof item.value === "object" ? (
+                        <div className="text-xs text-slate-700">
+                          {Array.isArray(item.value.top_years) && item.value.top_years.length > 0 ? (
+                            <>
+                              Year(s): <strong>{item.value.top_years.join(", ")}</strong> —{" "}
+                              <strong>{item.value.top_count ?? 0}</strong> publications
+                            </>
+                          ) : (
+                            "No publicly visible publications found."
+                          )}
+                        </div>
+                      ) : item.metric === "journal_share" && item.value && typeof item.value === "object" ? (
+                        <div className="text-xs text-slate-700">
+                          {item.value.percentage === null || item.value.percentage === undefined ? (
+                            "No publications available to calculate percentage."
+                          ) : (
+                            <>
+                              <strong>{item.value.percentage}%</strong> ({item.value.numerator ?? 0}/
+                              {item.value.denominator ?? 0}) {String(item.value.venue_type || "").toLowerCase()}
+                            </>
+                          )}
+                        </div>
+                      ) : item.metric === "most_common_venue" && item.value && typeof item.value === "object" ? (
+                        <div className="text-xs text-slate-700 space-y-1">
+                          <div>
+                            Top venue(s):{" "}
+                            <strong>
+                              {Array.isArray(item.value.top_venues) && item.value.top_venues.length > 0
+                                ? item.value.top_venues.join(", ")
+                                : "None"}
+                            </strong>{" "}
+                            ({item.value.top_count ?? 0} publications; {item.value.missing_venue_count ?? 0} missing venue)
+                          </div>
+                        </div>
+                      ) : item.metric === "faculty_venue_comparison" && item.value && typeof item.value === "object" ? (
+                        <div className="text-xs text-slate-700 space-y-1">
+                          {["faculty_a", "faculty_b"].map((key) => {
+                            const f = item.value[key] || {};
+                            return (
+                              <div key={key}>
+                                <strong>{f.full_name || "Unknown"}</strong>: Journal <strong>{f.journal ?? 0}</strong> ·
+                                Conference <strong>{f.conference ?? 0}</strong> · Other <strong>{f.other ?? 0}</strong> ·
+                                Total <strong>{f.total ?? 0}</strong>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : item.metric === "faculty_topic_comparison" && item.value && typeof item.value === "object" ? (
+                        <div className="text-xs text-slate-700 space-y-0.5">
+                          <div>
+                            Topic: <strong>{item.value.topic}</strong> —{" "}
+                            <strong>{item.value.faculty_a?.full_name}</strong>: {item.value.faculty_a?.count ?? 0} ·{" "}
+                            <strong>{item.value.faculty_b?.full_name}</strong>: {item.value.faculty_b?.count ?? 0} (leader: {item.value.leader})
+                          </div>
+                        </div>
+                      ) : item.metric === "half_year_publication_count" && item.value && typeof item.value === "object" ? (
+                        <div className="text-xs text-slate-700">
+                          {item.value.count === null || item.value.count === undefined ? (
+                            <span>
+                              Unavailable: only <strong>{item.value.available_with_date ?? 0}</strong> of{" "}
+                              <strong>{item.value.total_in_year ?? 0}</strong> publications in {item.value.year} have an exact date.
+                            </span>
+                          ) : (
+                            <span>
+                              {item.value.half === 1 ? "First" : "Second"} half of {item.value.year}:{" "}
+                              <strong>{item.value.count}</strong>
+                            </span>
+                          )}
+                        </div>
+                      ) : item.metric === "faculty_first_publication" && item.value && typeof item.value === "object" ? (
+                        <div className="text-xs text-slate-700">
+                          {Array.isArray(item.value.faculty) && item.value.faculty.length > 0 ? (
+                            <span>
+                              {item.value.faculty
+                                .map((f) => `${f.full_name} (${f.first_publication_year})`)
+                                .join(" · ")}
+                            </span>
+                          ) : (
+                            `No active faculty had their earliest approved publication in ${item.value.year_from}–${item.value.year_to}.`
+                          )}
+                        </div>
+                      ) : item.metric === "faculty_publication_count" ? (
+                        <span className="font-semibold">
+                          {item.value}
+                          {item.filters?.faculty_name ? ` (${item.filters.faculty_name}` : ""}
+                          {item.filters?.year ? `${item.filters?.faculty_name ? ", " : " ("}${item.filters.year}` : ""}
+                          {(item.filters?.faculty_name || item.filters?.year) ? ")" : ""}
+                        </span>
                       ) : item.metric === "shared_publications_count" ? (
                         <div className="text-xs text-slate-600 space-y-1">
                           <div>

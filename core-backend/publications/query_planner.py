@@ -61,6 +61,14 @@ ALLOWED_METRICS = frozenset(
         "publications_missing_metadata",
         "publications_multiple_faculty_coauthors",
         "department_research_areas",
+        "year_comparison",
+        "most_productive_year",
+        "journal_share",
+        "most_common_venue",
+        "faculty_venue_comparison",
+        "faculty_topic_comparison",
+        "half_year_publication_count",
+        "faculty_first_publication",
         "faculty_publication_count",
         "publications_by_topic",
         "faculty_by_topic",
@@ -99,6 +107,59 @@ _EXPLAIN_TERMS_RE = re.compile(
 )
 _COMPARE_TERMS_RE = re.compile(
     r"\b(?:compare|comparison|difference\s+between|differences\s+between|versus|\bvs\.?\b)\b",
+    re.IGNORECASE,
+)
+_MODERATION_STATUS_RE = re.compile(
+    r"\b(?:pending\s+approval|pending\s+papers?|awaiting\s+approval|rejected\s+(?:papers?|publications?|associations?)|"
+    r"hidden\s+by\s+(?:a\s+)?faculty|removed\s+by\s+(?:a\s+)?faculty|dismissed\s+(?:papers?|publications?))\b",
+    re.IGNORECASE,
+)
+_PRIVATE_CREDENTIALS_RE = re.compile(
+    r"\b(?:passwords?|password\s+hash(?:es)?|api\s+keys?|secrets?|tokens?|institutional\s+emails?|email\s+address(?:es)?|'s\s+email\b)\b",
+    re.IGNORECASE,
+)
+_YEAR_COMPARE_RE = re.compile(
+    r"\bmore\s+(?:papers?|publications?)\s+in\s+(19\d{2}|20\d{2})\s+than\s+(?:in\s+)?(19\d{2}|20\d{2})\b",
+    re.IGNORECASE,
+)
+_MOST_PRODUCTIVE_YEAR_RE = re.compile(
+    r"\bwhich\s+year\s+(?:had|has)\s+the\s+most\s+(?:papers?|publications?)\b",
+    re.IGNORECASE,
+)
+_LAST_N_YEARS_RE = re.compile(
+    r"\b(?:over\s+)?the\s+last\s+(two|three|four|five|six|seven|eight|nine|ten|\d+)\s+years?\b",
+    re.IGNORECASE,
+)
+_WORD_NUMBERS = {
+    "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+_JOURNAL_SHARE_RE = re.compile(
+    r"\b(?:what\s+)?(?:share|percentage|proportion|fraction)\s+of\s+(?:the\s+)?(?:department'?s?\s+|ce\s+)?(?:papers?|publications?)\s+(?:are|is)\s+(journal|conference)\b",
+    re.IGNORECASE,
+)
+_MOST_COMMON_VENUE_RE = re.compile(
+    r"\bwhich\s+venue\s+has\s+(?:the\s+)?(?:department|ce)\s+published\s+in\s+most\s+(?:often|frequently)\b|\bmost\s+(?:common|frequent)\s+venue\b",
+    re.IGNORECASE,
+)
+_FACULTY_VENUE_COMPARE_RE = re.compile(
+    r"\bcompare\s+(?:the\s+)?(?:number\s+of\s+)?(?:journal|conference)(?:\s+and\s+(?:journal|conference))?\s+(?:papers?|publications?)\s+(?:by|for)\s+(.+?)\s+(?:vs\.?|versus|and)\s+(.+?)\s*\??$",
+    re.IGNORECASE,
+)
+_FACULTY_TOPIC_COMPARE_RE = re.compile(
+    r"\bwho\s+has\s+more\s+(.+?)\s+(?:papers?|publications?)\s*[,:]?\s+(.+?)\s+(?:or|vs\.?|versus)\s+(.+?)\s*\??$",
+    re.IGNORECASE,
+)
+_HALF_YEAR_RE = re.compile(
+    r"\b(first|second)\s+half\s+of\s+(19\d{2}|20\d{2})\b",
+    re.IGNORECASE,
+)
+_FIRST_PUB_RE = re.compile(
+    r"\bwhich\s+faculty\s+published\s+their\s+first\s+(?:paper|publication)\s+in\s+the\s+last\s+(two|three|four|five|\d+)\s+years?\b",
+    re.IGNORECASE,
+)
+_FACULTY_RESEARCH_SUMMARY_RE = re.compile(
+    r"\bsummarize\s+(.+?)'s\s+research\b",
     re.IGNORECASE,
 )
 _UNSUPPORTED_TERMS_RE = re.compile(
@@ -364,9 +425,11 @@ def _extract_venue_query(text: str) -> str | None:
     if not match:
         return None
     raw = " ".join(match.group(1).split()).strip(" ?.,!;:")
-    # Strip trailing generic type words if still present
     raw = re.sub(r"\b(?:conferences?|journals?|proceedings|venues?)$", "", raw, flags=re.IGNORECASE).strip()
-    if raw.lower() in {"", "the", "a", "an", "ce", "ddu", "department", "2024", "2025", "2026"}:
+    if raw.lower() in {
+        "", "the", "a", "an", "ce", "ddu", "department", "2024", "2025", "2026",
+        "most often", "most frequently", "often", "frequently",
+    } or re.search(r"\b(?:half\s+of|quarter\s+of|last\s+\w+\s+years?)\b", raw, re.IGNORECASE):
         return None
     return raw[:100]
 
@@ -415,6 +478,12 @@ ALLOWED_FILTER_KEYS = frozenset(
         "year",
         "year_from",
         "year_to",
+        "year_a",
+        "year_b",
+        "half",
+        "topic",
+        "last_n_years",
+        "summarize_research",
         "metric",
         "min_shared",
         "venue_type",
@@ -643,6 +712,31 @@ def _deterministic_plan(
     has_compare = bool(_COMPARE_TERMS_RE.search(question))
     has_unsupported = bool(_UNSUPPORTED_TERMS_RE.search(question))
 
+    # Moderation / non-public status queries: never confuse public absence with DB absence.
+    if _MODERATION_STATUS_RE.search(question):
+        return _build_plan(
+            intent=INTENT_UNSUPPORTED,
+            original_question=question,
+            requires_clarification=False,
+            reason=(
+                "Pending, rejected, removed, and faculty-hidden publication records are not "
+                "available through the public assistant. Absence from public records does not "
+                "mean that no pending, rejected, or hidden records exist."
+            ),
+        )
+
+    # Private credentials / account secrets / institutional email requests.
+    if _PRIVATE_CREDENTIALS_RE.search(question):
+        return _build_plan(
+            intent=INTENT_UNSUPPORTED,
+            original_question=question,
+            requires_clarification=False,
+            reason=(
+                "Private account information, institutional emails, passwords, password hashes, "
+                "and authentication secrets cannot be disclosed by the assistant."
+            ),
+        )
+
     # Ambiguous shorthand year range like '2025-26' or '2025–26'
     if _AMBIGUOUS_SHORT_YEAR_RANGE_RE.search(question) and not _HYPHEN_YEAR_RANGE_RE.search(question):
         return _build_plan(
@@ -697,6 +791,142 @@ def _deterministic_plan(
             reason="Department research-area aggregation query detected.",
         )
 
+    # Half-year publication count (check exact publication_date granularity in context_builder)
+    half_match = _HALF_YEAR_RE.search(question)
+    if half_match:
+        half_num = 1 if half_match.group(1).lower() == "first" else 2
+        target_yr = int(half_match.group(2))
+        return _build_plan(
+            intent=INTENT_ANALYTICS,
+            original_question=question,
+            filters={"metric": "half_year_publication_count", "year": target_yr, "half": half_num},
+            requires_analytics=True,
+            reason="Half-year publication count query detected.",
+        )
+
+    # Department year comparison ("more papers in 2025 than in 2024")
+    yr_cmp_match = _YEAR_COMPARE_RE.search(question)
+    if yr_cmp_match:
+        return _build_plan(
+            intent=INTENT_ANALYTICS,
+            original_question=question,
+            filters={
+                "metric": "year_comparison",
+                "year_a": int(yr_cmp_match.group(1)),
+                "year_b": int(yr_cmp_match.group(2)),
+            },
+            requires_analytics=True,
+            reason="Department year-over-year publication comparison detected.",
+        )
+
+    # Most productive publication year
+    if _MOST_PRODUCTIVE_YEAR_RE.search(question):
+        return _build_plan(
+            intent=INTENT_ANALYTICS,
+            original_question=question,
+            filters={"metric": "most_productive_year"},
+            requires_analytics=True,
+            reason="Most productive publication year query detected.",
+        )
+
+    # Journal/conference share of total publications
+    share_match = _JOURNAL_SHARE_RE.search(question)
+    if share_match:
+        vt = VenueType.JOURNAL if share_match.group(1).lower() == "journal" else VenueType.CONFERENCE
+        return _build_plan(
+            intent=INTENT_ANALYTICS,
+            original_question=question,
+            filters={"metric": "journal_share", "venue_type": vt},
+            requires_analytics=True,
+            reason="Publication venue-type share query detected.",
+        )
+
+    # Most common venue
+    if _MOST_COMMON_VENUE_RE.search(question):
+        return _build_plan(
+            intent=INTENT_ANALYTICS,
+            original_question=question,
+            filters={"metric": "most_common_venue"},
+            requires_analytics=True,
+            reason="Most common publication venue query detected.",
+        )
+
+    # Faculty journal/conference comparison (must run BEFORE generic PUBLICATION_COMPARE!)
+    fac_vc_match = _FACULTY_VENUE_COMPARE_RE.search(question)
+    if fac_vc_match:
+        name_a = fac_vc_match.group(1).strip(" ?.,!;:")
+        name_b = fac_vc_match.group(2).strip(" ?.,!;:")
+        return _build_plan(
+            intent=INTENT_ANALYTICS,
+            original_question=question,
+            entities={"faculty_names": [name_a, name_b]},
+            filters={"metric": "faculty_venue_comparison", **year_filters},
+            requires_analytics=True,
+            reason="Faculty venue-type comparison query detected.",
+        )
+
+    # Faculty topic comparison ("Who has more NLP papers, Bhatt or Gambhava?")
+    fac_tc_match = _FACULTY_TOPIC_COMPARE_RE.search(question)
+    if fac_tc_match:
+        topic = fac_tc_match.group(1).strip(" ?.,!;:")
+        name_a = fac_tc_match.group(2).strip(" ?.,!;:")
+        name_b = fac_tc_match.group(3).strip(" ?.,!;:")
+        return _build_plan(
+            intent=INTENT_ANALYTICS,
+            original_question=question,
+            search_query=topic,
+            entities={"faculty_names": [name_a, name_b]},
+            filters={"metric": "faculty_topic_comparison", "topic": topic},
+            requires_analytics=True,
+            reason="Faculty topic comparison query detected.",
+        )
+
+    # First publication in the last N years
+    first_pub_match = _FIRST_PUB_RE.search(question)
+    if first_pub_match:
+        raw_n = first_pub_match.group(1).lower()
+        n_years = _WORD_NUMBERS.get(raw_n) or int(raw_n)
+        return _build_plan(
+            intent=INTENT_ANALYTICS,
+            original_question=question,
+            filters={"metric": "faculty_first_publication", "last_n_years": n_years},
+            requires_analytics=True,
+            reason="Faculty first publication within recent years query detected.",
+        )
+
+    # Trend over last N years ("How has the number of papers changed over the last five years?")
+    last_n_match = _LAST_N_YEARS_RE.search(question)
+    if last_n_match and (has_analytics or re.search(r"\b(?:changed|trend|growth|over)\b", question, re.IGNORECASE)):
+        raw_n = last_n_match.group(1).lower()
+        n_years = _WORD_NUMBERS.get(raw_n) or int(raw_n)
+        cur_yr = date.today().year
+        return _build_plan(
+            intent=INTENT_ANALYTICS,
+            original_question=question,
+            filters={
+                "metric": "publications_by_year",
+                "year_from": cur_yr - (n_years - 1),
+                "year_to": cur_yr,
+                "last_n_years": n_years,
+            },
+            requires_analytics=True,
+            reason="Multi-year publication trend query detected.",
+        )
+
+    # Faculty research summary ("Summarize Brijesh Bhatt's research...")
+    fac_sum_match = _FACULTY_RESEARCH_SUMMARY_RE.search(question)
+    if fac_sum_match:
+        target_name = fac_sum_match.group(1).strip(" ?.,!;:")
+        return _build_plan(
+            intent=INTENT_PUBLICATION_DISCOVERY,
+            original_question=question,
+            search_query=target_name,
+            entities={"faculty_name": target_name},
+            filters={"summarize_research": True},
+            requires_publication_retrieval=True,
+            reason="Faculty research summary request detected.",
+        )
+
     similar_match = _SIMILAR_TO_RE.search(question)
     if similar_match:
         target_title = similar_match.group(1).strip(" ?.,!;:\"'")
@@ -725,14 +955,28 @@ def _deterministic_plan(
 
     if has_explain:
         effective_ids = pub_ids[:1] if pub_ids else ref_pub_ids[-1:]
+        # Extract potential publication title hint for UUID-free unique title resolution.
+        title_hint_match = re.search(
+            r"(?:findings\s+of|summarize|explain|describe|abstract\s+of)\s+(?:the\s+)?(.+)\s*$",
+            question,
+            re.IGNORECASE,
+        )
+        title_hint = title_hint_match.group(1).strip(" ?.,!;:\"'") if title_hint_match else _clean_search_query(question)
+        title_hint = re.sub(
+            r"^(?:the\s+)?(?:findings|results|summary|abstract)\s+of\s+(?:the\s+)?",
+            "",
+            title_hint,
+            flags=re.IGNORECASE,
+        ).strip()
+        title_hint = re.sub(r"\s+(?:paper|publication)$", "", title_hint, flags=re.IGNORECASE).strip(" ?.,!;:\"'")
         return _build_plan(
             intent=INTENT_PUBLICATION_EXPLAIN,
             original_question=question,
-            search_query=_clean_search_query(question),
+            search_query=title_hint,
             entities={"publication_ids": effective_ids} if effective_ids else {},
             requested_fields=["title", "abstract", "keywords", "venue_name", "publication_year", "authors"],
             requires_publication_retrieval=True,
-            requires_clarification=len(effective_ids) == 0,
+            requires_clarification=False if (effective_ids or title_hint) else True,
             reason="Individual publication explanation/summarization request detected.",
         )
 
@@ -809,16 +1053,21 @@ def _deterministic_plan(
         fac_match = _FACULTY_COUNT_NAME_RE.search(question)
         if fac_match:
             faculty_name = fac_match.group(1).strip(" ?.,!;:")
-            extra = {"venue_type": venue_type} if venue_type else {}
-            return _build_plan(
-                intent=INTENT_ANALYTICS,
-                original_question=question,
-                search_query=faculty_name,
-                entities={"faculty_name": faculty_name},
-                filters={"metric": "faculty_publication_count", **year_filters, **extra},
-                requires_analytics=True,
-                reason="Faculty publication count query detected.",
-            )
+            # Never interpret department/institution terms as a faculty name!
+            if faculty_name.lower() not in {
+                "the department", "department", "ce department", "the ce department",
+                "ce", "ddu", "the university", "university",
+            }:
+                extra = {"venue_type": venue_type} if venue_type else {}
+                return _build_plan(
+                    intent=INTENT_ANALYTICS,
+                    original_question=question,
+                    search_query=faculty_name,
+                    entities={"faculty_name": faculty_name},
+                    filters={"metric": "faculty_publication_count", **year_filters, **extra},
+                    requires_analytics=True,
+                    reason="Faculty publication count query detected.",
+                )
 
         fac_topic_match = _FACULTY_COUNT_TOPIC_RE.search(question)
         if fac_topic_match:
@@ -933,21 +1182,11 @@ def _deterministic_plan(
             reason="Recent publications listing requested.",
         )
 
-    if has_faculty and has_publication:
-        return _build_plan(
-            intent=INTENT_COMBINED_DISCOVERY,
-            original_question=question,
-            search_query=_clean_search_query(question),
-            filters=year_filters,
-            requires_publication_retrieval=True,
-            requires_faculty_retrieval=True,
-            reason="Combined faculty and publication discovery request detected.",
-        )
-
-    if _PRONOUN_FACULTY_PUBS_RE.search(question):
+    # Check singular pronoun follow-ups ("that professor", "that co-author") BEFORE
+    # combined discovery so they never get misrouted to COMBINED_DISCOVERY.
+    if _SINGULAR_FACULTY_PRONOUN_RE.search(question) and _PRONOUN_FACULTY_PUBS_RE.search(question):
         if ref_fac_ids:
-            is_singular = bool(_SINGULAR_FACULTY_PRONOUN_RE.search(question))
-            if is_singular and len(ref_fac_ids) > 1:
+            if len(ref_fac_ids) > 1:
                 return _build_plan(
                     intent=INTENT_UNSUPPORTED,
                     original_question=question,
@@ -962,7 +1201,41 @@ def _deterministic_plan(
                 intent=INTENT_PUBLICATION_DISCOVERY,
                 original_question=question,
                 search_query="",
-                entities={"faculty_ids": ref_fac_ids[:1] if is_singular else ref_fac_ids},
+                entities={"faculty_ids": ref_fac_ids[:1]},
+                filters=year_filters,
+                requires_publication_retrieval=True,
+                requires_clarification=False,
+                reason="Follow-up publication lookup resolved from validated faculty reference IDs.",
+            )
+        return _build_plan(
+            intent=INTENT_UNSUPPORTED,
+            original_question=question,
+            requires_publication_retrieval=False,
+            requires_clarification=True,
+            reason=(
+                "No valid faculty reference IDs were provided to resolve the pronoun reference. "
+                "Please specify the faculty member's name or ask about faculty first."
+            ),
+        )
+
+    if has_faculty and has_publication:
+        return _build_plan(
+            intent=INTENT_COMBINED_DISCOVERY,
+            original_question=question,
+            search_query=_clean_search_query(question),
+            filters=year_filters,
+            requires_publication_retrieval=True,
+            requires_faculty_retrieval=True,
+            reason="Combined faculty and publication discovery request detected.",
+        )
+
+    if _PRONOUN_FACULTY_PUBS_RE.search(question):
+        if ref_fac_ids:
+            return _build_plan(
+                intent=INTENT_PUBLICATION_DISCOVERY,
+                original_question=question,
+                search_query="",
+                entities={"faculty_ids": ref_fac_ids},
                 filters=year_filters,
                 requires_publication_retrieval=True,
                 requires_clarification=False,

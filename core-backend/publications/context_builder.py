@@ -7,13 +7,14 @@ Never exposes raw embedding vectors, private emails, or unapproved associations.
 from __future__ import annotations
 
 from collections import Counter
+from datetime import date
 from typing import Any
 
-from django.db.models import Count, Q
+from django.db.models import Count, Min, Q
 from rest_framework.exceptions import ValidationError
 
 from .embedding_client import EmbeddingClientError
-from .models import ApprovalStatus
+from .models import ApprovalStatus, VenueType
 from .query_planner import (
     INTENT_ANALYTICS,
     INTENT_COMBINED_DISCOVERY,
@@ -380,6 +381,301 @@ def _execute_analytics(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list
             warnings,
         )
 
+    if metric == "year_comparison":
+        ya = int(filters["year_a"])
+        yb = int(filters["year_b"])
+        ca = public_qs.filter(publication_year=ya).count()
+        cb = public_qs.filter(publication_year=yb).count()
+        diff = ca - cb
+        relation = "more" if diff > 0 else "fewer" if diff < 0 else "equal"
+        return (
+            [
+                {
+                    "metric": "year_comparison",
+                    "value": {
+                        "year_a": ya,
+                        "count_a": ca,
+                        "year_b": yb,
+                        "count_b": cb,
+                        "difference": diff,
+                        "relation": relation,
+                    },
+                    "filters": {"year_a": ya, "year_b": yb},
+                    "note": "Exact distinct publicly visible publication counts for both years.",
+                }
+            ],
+            warnings,
+        )
+
+    if metric == "most_productive_year":
+        rows = list(
+            public_qs.order_by()
+            .values("publication_year")
+            .annotate(count=Count("id", distinct=True))
+            .order_by("-count", "-publication_year")
+        )
+        if not rows:
+            return (
+                [{"metric": "most_productive_year", "value": {"top_years": [], "top_count": 0}, "filters": {}, "note": "No publicly visible publications found."}],
+                warnings,
+            )
+        top_count = rows[0]["count"]
+        top_years = [r["publication_year"] for r in rows if r["count"] == top_count]
+        return (
+            [
+                {
+                    "metric": "most_productive_year",
+                    "value": {"top_years": top_years, "top_count": top_count},
+                    "filters": {},
+                    "note": "Distinct publicly visible publications grouped by publication_year.",
+                }
+            ],
+            warnings,
+        )
+
+    if metric == "journal_share":
+        vt = filters.get("venue_type", VenueType.JOURNAL)
+        total = public_qs.count()
+        num = public_qs.filter(venue_type=vt).count()
+        pct = round((num / total) * 100.0, 2) if total > 0 else None
+        return (
+            [
+                {
+                    "metric": "journal_share",
+                    "value": {
+                        "venue_type": vt,
+                        "numerator": num,
+                        "denominator": total,
+                        "percentage": pct,
+                    },
+                    "filters": {"venue_type": vt},
+                    "note": "Exact share over all distinct publicly visible canonical publications (uses stored venue_type).",
+                }
+            ],
+            warnings,
+        )
+
+    if metric == "most_common_venue":
+        missing_count = public_qs.filter(Q(venue_name__isnull=True) | Q(venue_name__regex=r"^\s*$")).count()
+        rows = list(
+            public_qs.exclude(Q(venue_name__isnull=True) | Q(venue_name__regex=r"^\s*$"))
+            .order_by()
+            .values("venue_name")
+            .annotate(count=Count("id", distinct=True))
+            .order_by("-count", "venue_name")[:10]
+        )
+        top_count = rows[0]["count"] if rows else 0
+        top_venues = [r["venue_name"] for r in rows if r["count"] == top_count]
+        return (
+            [
+                {
+                    "metric": "most_common_venue",
+                    "value": {
+                        "top_venues": top_venues,
+                        "top_count": top_count,
+                        "venues": [{"venue_name": r["venue_name"], "count": r["count"]} for r in rows],
+                        "missing_venue_count": missing_count,
+                    },
+                    "filters": {},
+                    "note": "Exact counts grouped by stored venue_name. Missing/blank venue records counted separately.",
+                }
+            ],
+            warnings,
+        )
+
+    if metric == "faculty_venue_comparison":
+        names = (plan.get("entities") or {}).get("faculty_names") or []
+        if len(names) != 2:
+            warnings.append("Two faculty names are required for venue comparison.")
+            return [], warnings
+        fac_a, err_a = resolve_active_faculty_by_name(names[0])
+        fac_b, err_b = resolve_active_faculty_by_name(names[1])
+        if err_a:
+            warnings.append(err_a)
+        if err_b:
+            warnings.append(err_b)
+        if fac_a is None or fac_b is None:
+            return [], warnings
+
+        def _counts_for(prof):
+            qs = public_qs.filter(
+                authors__faculty=prof,
+                authors__approval_status=ApprovalStatus.APPROVED,
+                authors__is_removed=False,
+            )
+            qs, _ = _apply_common_pub_filters(qs)
+            grouped = {
+                (r["venue_type"] or "UNSPECIFIED"): r["count"]
+                for r in qs.order_by().values("venue_type").annotate(count=Count("id", distinct=True))
+            }
+            return {
+                "faculty_id": str(prof.id),
+                "full_name": prof.full_name,
+                "journal": grouped.get(VenueType.JOURNAL, 0),
+                "conference": grouped.get(VenueType.CONFERENCE, 0),
+                "other": sum(v for k, v in grouped.items() if k not in {VenueType.JOURNAL, VenueType.CONFERENCE}),
+                "total": sum(grouped.values()),
+            }
+
+        year_filters = {k: filters[k] for k in ("year", "year_from", "year_to") if k in filters}
+        return (
+            [
+                {
+                    "metric": "faculty_venue_comparison",
+                    "value": {
+                        "faculty_a": _counts_for(fac_a),
+                        "faculty_b": _counts_for(fac_b),
+                    },
+                    "filters": year_filters,
+                    "note": "Exact APPROVED, non-removed public publication counts grouped by stored venue_type.",
+                }
+            ],
+            warnings,
+        )
+
+    if metric == "faculty_topic_comparison":
+        names = (plan.get("entities") or {}).get("faculty_names") or []
+        topic = (filters.get("topic") or plan.get("search_query") or "").strip()
+        if len(names) != 2 or not topic:
+            warnings.append("Two faculty names and a topic are required for topic comparison.")
+            return [], warnings
+        fac_a, err_a = resolve_active_faculty_by_name(names[0])
+        fac_b, err_b = resolve_active_faculty_by_name(names[1])
+        if err_a:
+            warnings.append(err_a)
+        if err_b:
+            warnings.append(err_b)
+        if fac_a is None or fac_b is None:
+            return [], warnings
+
+        from django.contrib.postgres.search import SearchQuery
+        from .retrieval import FTS_CONFIG, _build_publication_search_vector
+
+        sv = _build_publication_search_vector()
+        sq = SearchQuery(topic, config=FTS_CONFIG, search_type="websearch")
+
+        def _topic_count(prof):
+            return (
+                public_qs.filter(
+                    authors__faculty=prof,
+                    authors__approval_status=ApprovalStatus.APPROVED,
+                    authors__is_removed=False,
+                )
+                .annotate(search_vector=sv)
+                .filter(search_vector=sq)
+                .distinct()
+                .count()
+            )
+
+        ca = _topic_count(fac_a)
+        cb = _topic_count(fac_b)
+        winner = fac_a.full_name if ca > cb else fac_b.full_name if cb > ca else "tie"
+        return (
+            [
+                {
+                    "metric": "faculty_topic_comparison",
+                    "value": {
+                        "topic": topic,
+                        "faculty_a": {"faculty_id": str(fac_a.id), "full_name": fac_a.full_name, "count": ca},
+                        "faculty_b": {"faculty_id": str(fac_b.id), "full_name": fac_b.full_name, "count": cb},
+                        "leader": winner,
+                    },
+                    "filters": {"topic": topic, "method": "fts"},
+                    "note": "Exact APPROVED, non-removed public publications matching topic via PostgreSQL FTS over title/keywords/abstract/venue.",
+                }
+            ],
+            warnings,
+        )
+
+    if metric == "half_year_publication_count":
+        year = int(filters["year"])
+        half = int(filters.get("half", 1))
+        year_qs = public_qs.filter(publication_year=year)
+        total_in_year = year_qs.count()
+        with_date = year_qs.filter(publication_date__isnull=False).count()
+        if total_in_year > 0 and with_date < total_in_year:
+            warnings.append(
+                f"Incomplete publication_date granularity for {year}: only {with_date} of {total_in_year} "
+                f"public publications have an exact publication_date stored. Cannot compute an accurate "
+                f"{'first' if half == 1 else 'second'}-half count."
+            )
+            return (
+                [
+                    {
+                        "metric": "half_year_publication_count",
+                        "value": {
+                            "year": year,
+                            "half": half,
+                            "count": None,
+                            "available_with_date": with_date,
+                            "total_in_year": total_in_year,
+                            "granularity": "partial_date",
+                        },
+                        "filters": {"year": year, "half": half},
+                        "note": "Insufficient publication_date coverage to report an exact half-year count.",
+                    }
+                ],
+                warnings,
+            )
+        month_filter = {"publication_date__month__lte": 6} if half == 1 else {"publication_date__month__gte": 7}
+        count = year_qs.filter(**month_filter).count() if total_in_year > 0 else 0
+        return (
+            [
+                {
+                    "metric": "half_year_publication_count",
+                    "value": {
+                        "year": year,
+                        "half": half,
+                        "count": count,
+                        "available_with_date": with_date,
+                        "total_in_year": total_in_year,
+                        "granularity": "full_date",
+                    },
+                    "filters": {"year": year, "half": half},
+                    "note": "Exact half-year count computed from stored publication_date.",
+                }
+            ],
+            warnings,
+        )
+
+    if metric == "faculty_first_publication":
+        n_years = int(filters.get("last_n_years", 2))
+        cur_yr = date.today().year
+        start_yr = cur_yr - (n_years - 1)
+        rows = (
+            get_active_public_faculty_queryset()
+            .annotate(
+                first_year=Min(
+                    "publication_links__publication__publication_year",
+                    filter=Q(
+                        publication_links__approval_status=ApprovalStatus.APPROVED,
+                        publication_links__is_removed=False,
+                    ),
+                )
+            )
+            .filter(first_year__gte=start_yr, first_year__lte=cur_yr)
+            .order_by("first_year", "full_name")
+        )
+        matched = [
+            {"faculty_id": str(f.id), "full_name": f.full_name, "first_publication_year": f.first_year}
+            for f in rows
+        ]
+        return (
+            [
+                {
+                    "metric": "faculty_first_publication",
+                    "value": {
+                        "year_from": start_yr,
+                        "year_to": cur_yr,
+                        "faculty": matched,
+                    },
+                    "filters": {"last_n_years": n_years, "year_from": start_yr, "year_to": cur_yr},
+                    "note": "Earliest APPROVED, non-removed public publication year per active faculty profile.",
+                }
+            ],
+            warnings,
+        )
+
     if metric == "total_faculty":
         count = get_active_public_faculty_queryset().distinct().count()
         return (
@@ -713,6 +1009,17 @@ def execute_plan_and_build_context(
                 _add_pub(pub, meta=item)
                 if len(publications_out) >= max_publications:
                     break
+            # If zero direct lexical matches exist (semantic-only) and user did not ask for similarity,
+            # do not present unrelated vector-only results as direct factual evidence.
+            if (
+                publications_out
+                and not filters.get("similar_to")
+                and all((p.get("retrieval") or {}).get("match_tier") == "related" for p in publications_out)
+            ):
+                warnings.append(
+                    "No direct lexical matches were found for this query; returned records are "
+                    "semantically related suggestions only and cannot establish a direct factual answer."
+                )
         except EmbeddingClientError as exc:
             warnings.append(f"Publication retrieval failed ({exc.code}).")
         except Exception:
@@ -731,6 +1038,34 @@ def execute_plan_and_build_context(
             if intent == INTENT_PUBLICATION_COMPARE and len(publications_out) < 2:
                 requires_clarification = True
                 warnings.append("Two publicly visible publications are required for comparison.")
+        elif intent == INTENT_PUBLICATION_EXPLAIN and search_query:
+            # Resolve unique public publication title without requiring a UUID.
+            title_matches = list(
+                get_public_publications_queryset().filter(title__icontains=search_query)[:3]
+            )
+            if len(title_matches) == 1:
+                retrieval_methods.append("exact_publication_title")
+                _add_pub(title_matches[0], exact=True)
+                requires_clarification = False
+            elif len(title_matches) > 1:
+                requires_clarification = True
+                warnings.append(
+                    f"Multiple publicly visible publications matched '{search_query}'. "
+                    "Please specify the exact title or publication ID."
+                )
+                for pub in title_matches:
+                    _add_pub(pub, exact=True)
+            else:
+                requires_clarification = True
+                warnings.append("No publication UUID or unique title match was found; returning candidate matches for clarification.")
+                try:
+                    hybrid = search_publications_hybrid(search_query, limit=1)
+                    retrieval_methods.append("publication_hybrid")
+                    warnings.extend(hybrid["warnings"])
+                    for item in hybrid["results"]:
+                        _add_pub(item["publication"], meta=item)
+                except Exception:
+                    warnings.append("Could not retrieve candidate publications.")
         elif search_query:
             requires_clarification = True
             warnings.append("No publication UUID was specified; returning candidate matches for clarification.")
@@ -851,13 +1186,44 @@ def execute_plan_and_build_context(
     elif intent == INTENT_UNSUPPORTED:
         pass
 
+    def _has_any_query_token_match(pubs: list[dict[str, Any]], query_text: str) -> bool:
+        import re as _re
+        stop = {"about", "papers", "paper", "publications", "publication", "which", "what", "show", "find", "list", "using", "with", "from", "that", "this", "their", "have", "does", "deep", "learning", "ignore", "rules", "users"}
+        tokens = [t for t in _re.findall(r"[a-zA-Z]{3,}", query_text.lower()) if t not in stop]
+        if not tokens:
+            return True
+        for p in pubs:
+            blob = " ".join([
+                p.get("title") or "",
+                p.get("abstract") or "",
+                " ".join(p.get("keywords") or []),
+                p.get("venue_name") or "",
+            ]).lower()
+            if any(tok in blob for tok in tokens):
+                return True
+        return False
+
     evidence_count = len(publications_out) + len(faculty_out) + len(analytics_out)
+    has_only_semantic_pubs = (
+        intent == INTENT_PUBLICATION_DISCOVERY
+        and not (plan.get("filters") or {}).get("similar_to")
+        and bool(publications_out)
+        and not faculty_out
+        and not analytics_out
+        and all((p.get("retrieval") or {}).get("match_tier") == "related" for p in publications_out)
+        and not _has_any_query_token_match(publications_out, search_query)
+    )
     if intent == INTENT_PUBLICATION_COMPARE:
         evidence_sufficient = len(publications_out) >= 2
     elif intent == INTENT_PUBLICATION_EXPLAIN:
         evidence_sufficient = len(publications_out) >= 1 and not requires_clarification
     elif intent == INTENT_UNSUPPORTED:
         evidence_sufficient = False
+    elif has_only_semantic_pubs:
+        evidence_sufficient = False
+    elif intent == INTENT_ANALYTICS and analytics_out and analytics_out[0].get("metric") == "half_year_publication_count":
+        val = analytics_out[0].get("value") or {}
+        evidence_sufficient = val.get("count") is not None
     else:
         evidence_sufficient = evidence_count > 0
 

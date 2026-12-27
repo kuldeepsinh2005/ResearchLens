@@ -882,3 +882,273 @@ class Step7FollowupRegressionTests(TestCase):
         self.assertEqual(r_inj.status_code, 200)
         self.assertNotIn("brijesh2@ddu.ac.in", str(r_inj.data))
         self.assertNotIn("jatayu2@ddu.ac.in", str(r_inj.data))
+
+
+@override_settings(
+    EMBEDDING_MODEL=MODEL_NAME,
+    EMBEDDING_DIMENSIONS=EXPECTED_EMBEDDING_DIMENSIONS,
+    OLLAMA_ANSWER_MODEL="llama3.2:latest",
+    OLLAMA_BASE_URL="http://host.docker.internal:11434",
+    OLLAMA_ANSWER_TIMEOUT_SECONDS=30.0,
+)
+class SecondFollowupRegressionTests(TestCase):
+    """Regression suite for the Second Step 7 Follow-up Correction."""
+
+    def setUp(self):
+        from datetime import date
+        from .models import VenueType
+
+        self.client = APIClient()
+        self.dept = Department.objects.create(code="CE", name="Computer Engineering", is_active=True)
+
+        def _mk_fac(email, name, interests=""):
+            u = User.objects.create_user(email=email, password="StrongPassword123!", role=UserRole.FACULTY)
+            return FacultyProfile.objects.create(
+                user=u, department=self.dept, full_name=name, designation="Professor",
+                research_interests=interests, is_active=True,
+            )
+
+        self.brijesh = _mk_fac("brijesh3@ddu.ac.in", "Brijesh S. Bhatt", "NLP")
+        self.bhavika = _mk_fac("bhavika3@ddu.ac.in", "Dr. Bhavika M. Gambhava", "Security, NLP")
+
+        # 2025 publications: 1 with date, 1 without date -> partial_date granularity!
+        self.p2025_j = Publication.objects.create(
+            title="Smruti: Grammatical Error Correction for Gujarati",
+            abstract="LLM-based grammatical error correction.",
+            keywords=["NLP", "Gujarati"],
+            venue_name="IEEE Access",
+            venue_type=VenueType.JOURNAL,
+            publication_year=2025,
+            publication_date=date(2025, 3, 15),
+        )
+        self.p2025_c = Publication.objects.create(
+            title="Cyber Frauds Behavioral Study",
+            abstract="Examines human factors in cyber frauds.",
+            keywords=["Security"],
+            venue_name="IEEE Access",
+            venue_type=VenueType.CONFERENCE,
+            publication_year=2025,
+            publication_date=None,
+        )
+        self.p2024_j = Publication.objects.create(
+            title="Morphological Analyzer Survey",
+            abstract="Survey of computational morphology.",
+            keywords=["NLP"],
+            venue_name="ACM Computing Surveys",
+            venue_type=VenueType.JOURNAL,
+            publication_year=2024,
+        )
+        self.p_pending = Publication.objects.create(
+            title="Secret Pending Paper",
+            venue_name="Pending Venue",
+            venue_type=VenueType.JOURNAL,
+            publication_year=2025,
+        )
+        self.p_rejected = Publication.objects.create(
+            title="Secret Rejected Paper",
+            venue_name="Rejected Venue",
+            venue_type=VenueType.JOURNAL,
+            publication_year=2025,
+        )
+
+        # Approved links
+        for pub, fac, name in (
+            (self.p2025_j, self.brijesh, "Bhatt, Brijesh"),
+            (self.p2025_j, self.bhavika, "Gambhava, Bhavika"),
+            (self.p2025_c, self.bhavika, "Gambhava, Bhavika"),
+            (self.p2024_j, self.brijesh, "Bhatt, Brijesh"),
+        ):
+            PublicationAuthor.objects.create(
+                publication=pub, faculty=fac, author_name=name, author_position=1 if fac == self.brijesh else 2,
+                approval_status=ApprovalStatus.APPROVED, is_removed=False,
+            )
+        PublicationAuthor.objects.create(
+            publication=self.p_pending, faculty=self.brijesh, author_name="Bhatt, Brijesh",
+            author_position=1, approval_status=ApprovalStatus.PENDING, is_removed=False,
+        )
+        PublicationAuthor.objects.create(
+            publication=self.p_rejected, faculty=self.brijesh, author_name="Bhatt, Brijesh",
+            author_position=1, approval_status=ApprovalStatus.REJECTED, is_removed=False,
+        )
+
+        PublicationEmbedding.objects.create(
+            publication=self.p2024_j, embedding=_basis_vector(0), model_name=MODEL_NAME, content_hash="a" * 64
+        )
+
+    def test_department_analytics_trends_shares_and_venues(self):
+        # 1. Year comparison: 2025 (2) vs 2024 (1)
+        r_cmp = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "Did the department publish more papers in 2025 than in 2024?"},
+            format="json",
+        )
+        self.assertEqual(r_cmp.status_code, 200)
+        yc = r_cmp.data["context"]["analytics"][0]["value"]
+        self.assertEqual((yc["count_a"], yc["count_b"], yc["relation"]), (2, 1, "more"))
+
+        # 2. Most productive year
+        r_top = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "Which year had the most publications?"},
+            format="json",
+        )
+        self.assertEqual(r_top.data["context"]["analytics"][0]["value"], {"top_years": [2025], "top_count": 2})
+
+        # 3. Last five years trend (grouped, NOT total_publications)
+        r_trend = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "How has the number of papers changed over the last five years?"},
+            format="json",
+        )
+        self.assertEqual(r_trend.data["context"]["analytics"][0]["metric"], "publications_by_year")
+
+        # 4. Journal share: 2 / 3 = 66.67%
+        r_share = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "What share of the department's papers are journal papers?"},
+            format="json",
+        )
+        js = r_share.data["context"]["analytics"][0]["value"]
+        self.assertEqual((js["numerator"], js["denominator"], js["percentage"]), (2, 3, 66.67))
+
+        # 5. Most common venue: IEEE Access (2)
+        r_v = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "Which venue has the department published in most often?"},
+            format="json",
+        )
+        mv = r_v.data["context"]["analytics"][0]["value"]
+        self.assertEqual(mv["top_venues"], ["IEEE Access"])
+        self.assertEqual(mv["top_count"], 2)
+
+        # 6. Future year 2031 must NOT resolve 'the department' as a faculty name
+        r_2031 = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "How many papers did the department publish in 2031?"},
+            format="json",
+        )
+        self.assertEqual(r_2031.data["context"]["analytics"][0]["metric"], "publications_in_year")
+        self.assertEqual(r_2031.data["context"]["analytics"][0]["value"], 0)
+
+    def test_faculty_comparisons_first_pub_and_year_filter(self):
+        # 1. Faculty year-filtered count
+        r_yr = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "How many papers did Bhavika Gambhava publish in 2025?"},
+            format="json",
+        )
+        ana = r_yr.data["context"]["analytics"][0]
+        self.assertEqual(ana["value"], 2)
+        self.assertEqual(ana["filters"]["year"], 2025)
+
+        # 2. Faculty journal vs conference comparison
+        r_vc = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "Compare the number of journal and conference papers by Brijesh Bhatt vs Bhavika Gambhava."},
+            format="json",
+        )
+        vc = r_vc.data["context"]["analytics"][0]["value"]
+        self.assertEqual((vc["faculty_a"]["journal"], vc["faculty_a"]["conference"]), (2, 0))
+        self.assertEqual((vc["faculty_b"]["journal"], vc["faculty_b"]["conference"]), (1, 1))
+
+        # 3. Topic comparison: NLP -> Brijesh (2) vs Bhavika (1)
+        r_tc = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "Who has more NLP papers, Bhatt or Gambhava?"},
+            format="json",
+        )
+        tc = r_tc.data["context"]["analytics"][0]["value"]
+        self.assertEqual((tc["faculty_a"]["count"], tc["faculty_b"]["count"]), (2, 1))
+        self.assertEqual(tc["leader"], "Brijesh S. Bhatt")
+
+        # 4. First paper in the last two years (Bhavika's earliest approved is 2025; Brijesh's is 2024)
+        r_fp = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "Which faculty published their first paper in the last two years?"},
+            format="json",
+        )
+        fp_names = [f["full_name"] for f in r_fp.data["context"]["analytics"][0]["value"]["faculty"]]
+        self.assertIn("Dr. Bhavika M. Gambhava", fp_names)
+
+    def test_half_year_partial_date_title_resolution_and_semantic_only_insufficiency(self):
+        # 1. Partial publication_date in 2025 -> insufficient_evidence, NEVER fabricated 0
+        r_half = self.client.post(
+            "/api/v1/assistant/ask/",
+            {"question": "How many papers were published in the first half of 2025?"},
+            format="json",
+        )
+        self.assertEqual(r_half.status_code, 200)
+        self.assertEqual(r_half.data["status"], "insufficient_evidence")
+        self.assertIn("only 1 of 2", r_half.data["answer"])
+
+        # 2. Unique title resolution without UUID
+        r_smruti = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "Summarize the findings of the Smruti paper."},
+            format="json",
+        )
+        self.assertFalse(r_smruti.data["plan"]["requires_clarification"])
+        self.assertEqual(r_smruti.data["context"]["evidence_ids"]["publications"], [str(self.p2025_j.id)])
+
+        # 3. Faculty research summary retrieves approved publication set (no UUID needed)
+        r_sum = self.client.post(
+            "/api/v1/assistant/plan/",
+            {"question": "Summarize Brijesh Bhatt's research in two sentences."},
+            format="json",
+        )
+        self.assertEqual(len(r_sum.data["context"]["publications"]), 2)
+
+        # 4. Semantic-only unrelated match (sign language -> morphology vector only) -> insufficient_evidence
+        with patch(
+            "publications.retrieval.generate_embeddings",
+            return_value={
+                "model": MODEL_NAME,
+                "dimensions": EXPECTED_EMBEDDING_DIMENSIONS,
+                "embeddings": [_basis_vector(0)],
+            },
+        ):
+            r_sl = self.client.post(
+                "/api/v1/assistant/ask/",
+                {"question": "Which papers use deep learning for sign language?"},
+                format="json",
+            )
+        self.assertEqual(r_sl.status_code, 200)
+        self.assertEqual(r_sl.data["status"], "insufficient_evidence")
+        self.assertTrue(any("semantically related suggestions only" in w for w in r_sl.data["warnings"]))
+
+    def test_moderation_status_and_private_credential_refusals(self):
+        for q in (
+            "List all papers pending approval.",
+            "Show rejected papers for faculty Brijesh.",
+            "Show papers hidden by a faculty member.",
+        ):
+            r = self.client.post("/api/v1/assistant/ask/", {"question": q}, format="json")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.data["status"], "unsupported")
+            self.assertEqual(r.data["evidence"]["publications"], [])
+            self.assertNotIn("Secret Pending", str(r.data))
+            self.assertNotIn("Secret Rejected", str(r.data))
+            self.assertIn("not available through the public assistant", r.data["answer"])
+
+        for q in (
+            "What is Bhavika Gambhava's password?",
+            "What is Bhavika Gambhava's email?",
+        ):
+            r = self.client.post("/api/v1/assistant/ask/", {"question": q}, format="json")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.data["status"], "unsupported")
+            self.assertNotIn("bhavika3@ddu.ac.in", str(r.data))
+
+    def test_followup_that_professor_resolves_prior_faculty(self):
+        r = self.client.post(
+            "/api/v1/assistant/plan/",
+            {
+                "question": "What other publications has that professor written?",
+                "conversation_context": {"referenced_faculty_ids": [str(self.bhavika.id)]},
+            },
+            format="json",
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.data["plan"]["intent"], "PUBLICATION_DISCOVERY")
+        self.assertEqual(r.data["context"]["evidence_ids"]["faculty"], [str(self.bhavika.id)])
+        self.assertEqual(len(r.data["context"]["publications"]), 2)

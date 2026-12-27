@@ -370,8 +370,89 @@ def _build_authoritative_analytics_summary(analytics: list[dict[str, Any]]) -> s
                     for r in rows[:10]
                 )
                 parts.append(f"Major recorded research areas: {summary} {label}.")
+        elif metric == "year_comparison" and isinstance(val, dict):
+            parts.append(
+                f"In {val.get('year_a')}, the department had {val.get('count_a')} publicly visible publications "
+                f"compared with {val.get('count_b')} in {val.get('year_b')} "
+                f"({val.get('relation')}, difference: {val.get('difference'):+d}) {label}."
+            )
+        elif metric == "most_productive_year" and isinstance(val, dict):
+            years = val.get("top_years") or []
+            if not years:
+                parts.append(f"No publicly visible publications found {label}.")
+            else:
+                years_str = ", ".join(str(y) for y in years)
+                parts.append(
+                    f"Most productive year(s): {years_str} with {val.get('top_count', 0)} publicly visible publications {label}."
+                )
+        elif metric == "journal_share" and isinstance(val, dict):
+            pct = val.get("percentage")
+            vt = str(val.get("venue_type", "JOURNAL")).lower()
+            if pct is None:
+                parts.append(f"No publicly visible publications available to compute {vt} share {label}.")
+            else:
+                parts.append(
+                    f"{vt.capitalize()} publications account for {pct}% ({val.get('numerator')}/{val.get('denominator')}) "
+                    f"of publicly visible publications {label}."
+                )
+        elif metric == "most_common_venue" and isinstance(val, dict):
+            top = val.get("top_venues") or []
+            if not top:
+                parts.append(f"No venue names recorded on publicly visible publications {label}.")
+            else:
+                parts.append(
+                    f"Most common venue(s): {', '.join(top)} ({val.get('top_count', 0)} publications; "
+                    f"{val.get('missing_venue_count', 0)} publications missing venue) {label}."
+                )
+        elif metric == "faculty_venue_comparison" and isinstance(val, dict):
+            fa = val.get("faculty_a") or {}
+            fb = val.get("faculty_b") or {}
+            parts.append(
+                f"Approved public publication comparison — "
+                f"{fa.get('full_name')}: {fa.get('journal', 0)} journal, {fa.get('conference', 0)} conference, {fa.get('other', 0)} other (total {fa.get('total', 0)}); "
+                f"{fb.get('full_name')}: {fb.get('journal', 0)} journal, {fb.get('conference', 0)} conference, {fb.get('other', 0)} other (total {fb.get('total', 0)}) {label}."
+            )
+        elif metric == "faculty_topic_comparison" and isinstance(val, dict):
+            fa = val.get("faculty_a") or {}
+            fb = val.get("faculty_b") or {}
+            parts.append(
+                f"Approved public publications matching '{val.get('topic')}' (FTS): "
+                f"{fa.get('full_name')}: {fa.get('count', 0)}; "
+                f"{fb.get('full_name')}: {fb.get('count', 0)} (leader: {val.get('leader')}) {label}."
+            )
+        elif metric == "half_year_publication_count" and isinstance(val, dict):
+            half_lbl = "first" if val.get("half") == 1 else "second"
+            if val.get("count") is None:
+                parts.append(
+                    f"Cannot compute an exact {half_lbl}-half {val.get('year')} count because only "
+                    f"{val.get('available_with_date')} of {val.get('total_in_year')} public publications "
+                    f"have an exact publication_date stored {label}."
+                )
+            else:
+                parts.append(
+                    f"In the {half_lbl} half of {val.get('year')}, there were {val.get('count')} "
+                    f"publicly visible publications with exact publication_date {label}."
+                )
+        elif metric == "faculty_first_publication" and isinstance(val, dict):
+            rows = val.get("faculty") or []
+            if not rows:
+                parts.append(
+                    f"No active public faculty had their earliest approved publication between "
+                    f"{val.get('year_from')} and {val.get('year_to')} {label}."
+                )
+            else:
+                summary = ", ".join(f"{r.get('full_name')} ({r.get('first_publication_year')})" for r in rows)
+                parts.append(
+                    f"Faculty whose earliest approved public publication falls in {val.get('year_from')}–{val.get('year_to')}: "
+                    f"{summary} {label}."
+                )
         elif isinstance(val, int):
-            parts.append(f"Authoritative count for {metric}: {val} {label}.")
+            yr = filters.get("year")
+            fname = filters.get("faculty_name")
+            if metric == "faculty_publication_count" and fname and yr:
+                parts.append(f"{fname} has {val} approved public publication(s) in {yr} {label}.")
+            else:
+                parts.append(f"Authoritative count for {metric}: {val} {label}.")
     return "\n".join(parts)
 
 
@@ -431,12 +512,22 @@ def generate_grounded_answer(
         )
 
     if not context.get("evidence_sufficient") or (context.get("evidence_count") or 0) == 0:
-        return _short_circuit_response(
-            status="insufficient_evidence",
-            answer=(
+        analytics = context.get("analytics") or []
+        if analytics and analytics[0].get("metric") == "half_year_publication_count":
+            msg = _build_authoritative_analytics_summary(analytics)
+        elif context.get("warnings"):
+            msg = (
+                "I could not find sufficient direct publicly visible evidence in ResearchLens "
+                "to answer this question reliably. " + " ".join(context["warnings"][:1])
+            )
+        else:
+            msg = (
                 "I could not find sufficient publicly visible evidence in ResearchLens "
                 "to answer this question reliably."
-            ),
+            )
+        return _short_circuit_response(
+            status="insufficient_evidence",
+            answer=msg,
             context=context,
         )
 
@@ -564,6 +655,14 @@ def generate_grounded_answer(
             "publications_missing_metadata",
             "publications_by_venue_type",
             "department_research_areas",
+            "year_comparison",
+            "most_productive_year",
+            "journal_share",
+            "most_common_venue",
+            "faculty_venue_comparison",
+            "faculty_topic_comparison",
+            "half_year_publication_count",
+            "faculty_first_publication",
         }:
             auth_summary = _build_authoritative_analytics_summary(context["analytics"])
             if auth_summary and auth_summary not in final_answer:
