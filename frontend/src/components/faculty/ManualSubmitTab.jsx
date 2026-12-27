@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { facultyApi, publicationsApi } from "../../api/client.js";
 import { useAuth } from "../../context/AuthContext.jsx";
+import { formatDiscoveryError } from "../../utils/discoveryErrors.js";
 import AlertBanner from "../AlertBanner.jsx";
 
 const VENUE_TYPES = ["", "JOURNAL", "CONFERENCE", "BOOK_CHAPTER", "PATENT", "OTHER"];
@@ -79,6 +80,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
   const [suggestingKeywords, setSuggestingKeywords] = useState(false);
   const [keywordWarning, setKeywordWarning] = useState("");
   const [error, setError] = useState("");
+  const [errorAlert, setErrorAlert] = useState(null);
   const [success, setSuccess] = useState("");
 
   const fetchFacultyDirectory = useCallback(async (qVal, pageNum) => {
@@ -324,7 +326,7 @@ export default function ManualSubmitTab({ onSubmitted }) {
           existing_publication_id: dupId,
         }));
       }
-      if (err.data?.classification) {
+      if (err.data?.classification && err.data.classification !== "EXACT_DOI_MATCH") {
         setDupPreview({
           classification: err.data.classification,
           safe_to_reuse: Boolean(err.data.safe_to_reuse),
@@ -334,7 +336,8 @@ export default function ManualSubmitTab({ onSubmitted }) {
           candidates: Array.isArray(err.data.candidates) ? err.data.candidates : [],
         });
       }
-      setError(err.message || "Manual submission failed.");
+      setErrorAlert(formatDiscoveryError(err, "Unable to submit publication. Please try again."));
+      setError("");
     } finally {
       setSubmitting(false);
     }
@@ -359,7 +362,8 @@ export default function ManualSubmitTab({ onSubmitted }) {
       );
       if (onSubmitted) onSubmitted();
     } catch (err) {
-      setError(err.message || "Failed to link existing publication.");
+      setErrorAlert(formatDiscoveryError(err, "Unable to link publication. Please try again."));
+      setError("");
     } finally {
       setSubmitting(false);
     }
@@ -371,7 +375,15 @@ export default function ManualSubmitTab({ onSubmitted }) {
 
   return (
     <div className="space-y-6">
-      <AlertBanner message={error} onDismiss={() => setError("")} />
+      <AlertBanner
+        type={errorAlert?.type || "error"}
+        title={errorAlert?.title || ""}
+        message={errorAlert?.message || error}
+        onDismiss={() => {
+          setError("");
+          setErrorAlert(null);
+        }}
+      />
       <AlertBanner type="success" message={success} onDismiss={() => setSuccess("")} />
 
       <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">

@@ -1022,6 +1022,7 @@ class OpenAlexClient:
         *,
         openalex_id: str | None = None,
         orcid: str | None = None,
+        publication_year: int | None = None,
         per_page: int = 50,
         max_pages: int = 4,
     ) -> dict[str, Any]:
@@ -1029,10 +1030,16 @@ class OpenAlexClient:
         filters: list[str] = []
         if openalex_id:
             norm_oa = normalize_openalex_id(openalex_id)
-            filters.append(f"author.id:{norm_oa}")
+            expr = f"author.id:{norm_oa}"
+            if publication_year is not None:
+                expr = f"{expr},publication_year:{int(publication_year)}"
+            filters.append(expr)
         if orcid:
             norm_orcid = normalize_orcid(orcid)
-            filters.append(f"author.orcid:{norm_orcid}")
+            expr = f"author.orcid:{norm_orcid}"
+            if publication_year is not None:
+                expr = f"{expr},publication_year:{int(publication_year)}"
+            filters.append(expr)
 
         if not filters:
             return {
@@ -1121,6 +1128,11 @@ class OpenAlexClient:
                         continue
                     candidate = self._normalize_item(item)
                     if not candidate.get("title"):
+                        continue
+                    if (
+                        publication_year is not None
+                        and candidate.get("publication_year") != int(publication_year)
+                    ):
                         continue
                     norm_doi_val = normalize_doi(candidate.get("doi"))
                     if norm_doi_val:

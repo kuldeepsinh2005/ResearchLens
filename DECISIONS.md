@@ -180,6 +180,12 @@ This log records architectural and implementation decisions for ResearchLens. Ne
 - **Semantic evidence isolation:** Separated factual evidence (`context.publications` and `evidence_ids.publications`) from semantic-only hits (`context.related_suggestions`). Semantic-only suggestions never satisfy `evidence_sufficient`, never enter the Ollama factual evidence payload, and cannot be accepted by citation validation.
 - **UI & regression script:** Added a distinct `"Related suggestions — not direct evidence"` section in `AssistantPage.jsx` and normalized token matching (handling titles/middle initials while checking approved faculty UUIDs) in `test_script.ps1`.
 
+## Step 8 — Password Reset, Current-Year Discovery & Discovery Error UI
+
+- **Password reset:** Uses Django's built-in `default_token_generator` (time-limited via `PASSWORD_RESET_TIMEOUT`, automatically single-use upon password hash change), `ScopedRateThrottle` (`password_reset_request`, `password_reset_confirm`), and `POST`-only token validation so reset tokens are not placed in query-string logs. Returns a generic HTTP `200` message on `/password-reset/request/` regardless of account existence or active status. Default `EMAIL_BACKEND` is `console.EmailBackend` for local dev. Zero DB migrations or background workers.
+- **Current-year discovery:** Optional `current_year_only=true` on `POST /api/v1/discovery/faculty-works/` calculates `timezone.localdate().year` dynamically on the backend and filters upstream in OpenAlex (`publication_year:<Y>`) with defensive post-enrichment checks. Default **Discover My Works** remains unchanged.
+- **Discovery error UI:** Frontend maps backend error payloads via `formatDiscoveryError()` into safe, dismissible alerts. Exact DOI duplicates display a message-only warning with no linking action and no raw classification, evidence JSON, UUIDs, or `[object Object]` output. Backend diagnostics remain intact server-side.
+
 ## Superseded Proposals
 
 Earlier proposals describing FastAPI with direct read-only PostgreSQL access, asymmetric JWT sharing with FastAPI, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pg_trgm`, and additional ingestion/provenance tables remain superseded and must not be implemented without explicit approval.

@@ -895,6 +895,7 @@ class FacultyWorksDiscoverySerializer(serializers.Serializer):
     """Input serializer for read-only automatic faculty works discovery preview."""
 
     enrich_incomplete = serializers.BooleanField(required=False, default=True)
+    current_year_only = serializers.BooleanField(required=False, default=False)
 
 
 class FacultyWorksDiscoveryImportSerializer(serializers.Serializer):

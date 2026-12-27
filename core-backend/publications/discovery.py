@@ -680,8 +680,13 @@ def preview_faculty_works_discovery(
     faculty_profile: FacultyProfile,
     *,
     enrich_incomplete: bool = True,
+    current_year_only: bool = False,
 ) -> dict[str, Any]:
     """Read-only Phase 4/5/6 discovery preview for a faculty member's verified identifiers."""
+    from django.utils import timezone
+
+    target_year: int | None = timezone.localdate().year if current_year_only else None
+
     if not faculty_profile.openalex_id and not faculty_profile.orcid:
         return {
             "status": "IDENTIFIER_REQUIRED",
@@ -689,6 +694,7 @@ def preview_faculty_works_discovery(
                 "Configure and verify an OpenAlex ID or ORCID on your profile "
                 "before running automatic publication discovery."
             ),
+            "publication_year_filter": target_year,
             "verified_identifiers": {"openalex_id": None, "orcid": None},
             "summary": {
                 "total": 0,
@@ -780,11 +786,16 @@ def preview_faculty_works_discovery(
     works_result = oa_client.fetch_author_works(
         openalex_id=verified_oa_id,
         orcid=verified_orcid,
+        publication_year=target_year,
     )
     for msg in works_result["warnings"]:
         warnings.append({"provider": MetadataSource.OPENALEX, "message": msg})
 
     candidates = works_result["candidates"]
+    if target_year is not None:
+        candidates = [
+            c for c in candidates if c.get("publication_year") == target_year
+        ]
     if enrich_incomplete and candidates:
         crossref_client = CrossrefClient()
         enriched_count = 0
@@ -798,6 +809,10 @@ def preview_faculty_works_discovery(
                 enriched_count += 1
                 if cr_warn:
                     warnings.append({"provider": MetadataSource.CROSSREF, "message": cr_warn})
+        if target_year is not None:
+            candidates = [
+                c for c in candidates if c.get("publication_year") == target_year
+            ]
 
     active_profiles = get_active_faculty_profiles()
 
@@ -850,6 +865,7 @@ def preview_faculty_works_discovery(
     return {
         "status": works_result["status"],
         "message": None,
+        "publication_year_filter": target_year,
         "verified_identifiers": {
             "openalex_id": verified_oa_id,
             "orcid": verified_orcid,

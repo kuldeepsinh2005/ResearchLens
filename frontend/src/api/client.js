@@ -168,6 +168,15 @@ export const authApi = {
   login: (email, password) =>
     apiRequest("/auth/login/", { method: "POST", body: { email, password } }),
   me: () => apiRequest("/auth/me/", { auth: true }),
+  requestPasswordReset: (email) =>
+    apiRequest("/auth/password-reset/request/", { method: "POST", body: { email } }),
+  validatePasswordReset: (uid, token) =>
+    apiRequest("/auth/password-reset/validate/", { method: "POST", body: { uid, token } }),
+  confirmPasswordReset: ({ uid, token, new_password, confirm_password }) =>
+    apiRequest("/auth/password-reset/confirm/", {
+      method: "POST",
+      body: { uid, token, new_password, confirm_password },
+    }),
 };
 
 export const departmentsApi = {

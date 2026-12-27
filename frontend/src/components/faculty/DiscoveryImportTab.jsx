@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { discoveryApi } from "../../api/client.js";
+import { formatDiscoveryError } from "../../utils/discoveryErrors.js";
 import AlertBanner from "../AlertBanner.jsx";
 
 const DISCOVERY_PAGE_SIZE = 10;
@@ -261,26 +262,39 @@ export default function DiscoveryImportTab({ onImported }) {
   const [autoPositions, setAutoPositions] = useState({});
   const [autoImportRes, setAutoImportRes] = useState(null);
   const [autoLoading, setAutoLoading] = useState(false);
-  const [autoError, setAutoError] = useState("");
+  const [autoMode, setAutoMode] = useState("all"); // "all" | "current_year"
+  const [autoError, setAutoError] = useState(null);
+  const [errorAlert, setErrorAlert] = useState(null);
+
+  const showError = (err, fallback) => {
+    setErrorAlert(formatDiscoveryError(err, fallback));
+    setError("");
+  };
+
+  const showAutoError = (err, fallback) => {
+    setAutoError(formatDiscoveryError(err, fallback));
+  };
 
   // Independent client-side pagination states (10 records per page)
   const [autoPage, setAutoPage] = useState(1);
   const [previewPage, setPreviewPage] = useState(1);
   const [coveragePage, setCoveragePage] = useState(1);
 
-  const handleAutoDiscover = async () => {
-    setAutoError("");
+  const handleAutoDiscover = async ({ currentYearOnly = false } = {}) => {
+    setAutoError(null);
     setAutoImportRes(null);
+    setAutoMode(currentYearOnly ? "current_year" : "all");
     setAutoLoading(true);
     try {
-      const res = await discoveryApi.facultyWorksPreview({});
+      const payload = currentYearOnly ? { current_year_only: true } : {};
+      const res = await discoveryApi.facultyWorksPreview(payload);
       setAutoData(res);
       setAutoSelected({});
       setAutoConfirmedMatches({});
       setAutoPositions({});
       setAutoPage(1);
     } catch (err) {
-      setAutoError(err.message || "Automatic works discovery failed.");
+      showAutoError(err, "Unable to complete discovery. Please try again.");
     } finally {
       setAutoLoading(false);
     }
@@ -292,7 +306,7 @@ export default function DiscoveryImportTab({ onImported }) {
       .filter(([, checked]) => checked)
       .map(([idx]) => Number(idx));
     if (selectedIndices.length === 0) {
-      setAutoError("Select at least one discovered publication to import.");
+      setAutoError({ type: "error", title: "", message: "Select at least one discovered publication to import." });
       return;
     }
 
@@ -303,17 +317,21 @@ export default function DiscoveryImportTab({ onImported }) {
       const origIdx = selectedIndices[newIdx];
       const item = autoData.candidates[origIdx];
       if (isDiscrepantDoiCandidate(item?.deduplication)) {
-        setAutoError(
-          `Review required: "${item.candidate?.title || `Candidate #${origIdx + 1}`}" matches an existing DOI with conflicting metadata and cannot be imported directly.`
-        );
+        setAutoError({
+          type: "error",
+          title: "",
+          message: `Review required: "${item.candidate?.title || `Candidate #${origIdx + 1}`}" matches an existing DOI with conflicting metadata and cannot be imported directly.`,
+        });
         return;
       }
       if (item?.deduplication?.classification === "FUZZY_DUPLICATE_CANDIDATE") {
         const choice = autoConfirmedMatches[origIdx];
         if (!choice) {
-          setAutoError(
-            `Select a matching publication or "Import as new publication" for "${item.candidate?.title || `Candidate #${origIdx + 1}`}".`
-          );
+          setAutoError({
+            type: "error",
+            title: "",
+            message: `Select a matching publication or "Import as new publication" for "${item.candidate?.title || `Candidate #${origIdx + 1}`}".`,
+          });
           return;
         }
         if (choice === "__NEW__") {
@@ -327,7 +345,7 @@ export default function DiscoveryImportTab({ onImported }) {
       }
     }
 
-    setAutoError("");
+    setAutoError(null);
     setAutoLoading(true);
     try {
       const selectedCandidates = selectedIndices.map((i) => autoData.candidates[i].candidate);
@@ -340,7 +358,7 @@ export default function DiscoveryImportTab({ onImported }) {
       setAutoImportRes(res);
       if (onImported) onImported();
     } catch (err) {
-      setAutoError(err.message || "Failed to import selected works.");
+      showAutoError(err, "Failed to import selected works. Please try again.");
     } finally {
       setAutoLoading(false);
     }
@@ -954,10 +972,11 @@ export default function DiscoveryImportTab({ onImported }) {
         confirmed_new_indices: confirmedNewIndices,
         author_positions: cleanPositions,
       });
+      setErrorAlert(null);
       setImportResult(res);
       if (onImported) onImported();
     } catch (err) {
-      setError(err.message || "Import failed.");
+      showError(err, "Import failed. Please try again.");
     } finally {
       setLoading(false);
     }
@@ -1032,7 +1051,15 @@ export default function DiscoveryImportTab({ onImported }) {
 
   return (
     <div className="space-y-6">
-      <AlertBanner message={error} onDismiss={() => setError("")} />
+      <AlertBanner
+        type={errorAlert?.type || "error"}
+        title={errorAlert?.title || ""}
+        message={errorAlert?.message || error}
+        onDismiss={() => {
+          setError("");
+          setErrorAlert(null);
+        }}
+      />
 
       <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1044,17 +1071,38 @@ export default function DiscoveryImportTab({ onImported }) {
               Discover publications using your verified OpenAlex ID or ORCID, review matches, and select works to import.
             </p>
           </div>
-          <button
-            type="button"
-            disabled={autoLoading}
-            onClick={handleAutoDiscover}
-            className="rounded-lg bg-indigo-600 text-white px-4 py-2 text-xs font-medium hover:bg-indigo-700 disabled:opacity-50"
-          >
-            {autoLoading ? "Discovering..." : autoData ? "Retry Discovery" : "Discover My Works"}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={autoLoading}
+              onClick={() => handleAutoDiscover({ currentYearOnly: false })}
+              className="rounded-lg bg-indigo-600 text-white px-4 py-2 text-xs font-medium hover:bg-indigo-700 disabled:opacity-50"
+            >
+              {autoLoading && autoMode === "all"
+                ? "Discovering..."
+                : autoData && autoMode === "all"
+                ? "Retry Discovery"
+                : "Discover My Works"}
+            </button>
+            <button
+              type="button"
+              disabled={autoLoading}
+              onClick={() => handleAutoDiscover({ currentYearOnly: true })}
+              className="rounded-lg border border-indigo-600 bg-white text-indigo-700 px-4 py-2 text-xs font-medium hover:bg-indigo-50 disabled:opacity-50"
+            >
+              {autoLoading && autoMode === "current_year"
+                ? "Discovering Current Year..."
+                : "Discover Current Year's Works"}
+            </button>
+          </div>
         </div>
 
-        <AlertBanner message={autoError} onDismiss={() => setAutoError("")} />
+        <AlertBanner
+          type={autoError?.type || "error"}
+          title={autoError?.title || ""}
+          message={autoError?.message || ""}
+          onDismiss={() => setAutoError(null)}
+        />
 
         {autoData && (
           <div className="space-y-3 text-xs">
@@ -1068,6 +1116,13 @@ export default function DiscoveryImportTab({ onImported }) {
                 <strong>{w.provider}:</strong> {w.message}
               </div>
             ))}
+            {!autoData.message && (autoData.candidates || []).length === 0 && (
+              <div className="p-3 rounded-lg border border-slate-200 bg-slate-50 text-slate-600">
+                {autoData.publication_year_filter
+                  ? `No publications were found for ${autoData.publication_year_filter}.`
+                  : "No matching publications were found."}
+              </div>
+            )}
             {(autoData.candidates || []).length > 0 && (
               <>
                 <div className="flex items-center justify-between">

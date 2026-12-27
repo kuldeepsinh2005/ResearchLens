@@ -730,6 +730,7 @@ class FacultyWorksDiscoveryPreviewView(APIView):
         result = preview_faculty_works_discovery(
             faculty_profile,
             enrich_incomplete=serializer.validated_data["enrich_incomplete"],
+            current_year_only=serializer.validated_data["current_year_only"],
         )
         return Response(result, status=status.HTTP_200_OK)
 

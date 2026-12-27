@@ -8,9 +8,11 @@ import AssistantPage from "./pages/AssistantPage.jsx";
 import FacultyDirectoryPage from "./pages/FacultyDirectoryPage.jsx";
 import FacultyProfilePage from "./pages/FacultyProfilePage.jsx";
 import FacultyWorkspacePage from "./pages/FacultyWorkspacePage.jsx";
+import ForgotPasswordPage from "./pages/ForgotPasswordPage.jsx";
 import LoginPage from "./pages/LoginPage.jsx";
 import PublicationDetailPage from "./pages/PublicationDetailPage.jsx";
 import PublicationsPage from "./pages/PublicationsPage.jsx";
+import ResetPasswordPage from "./pages/ResetPasswordPage.jsx";
 
 export default function App() {
   return (
@@ -25,6 +27,8 @@ export default function App() {
               <Route path="/publications/:id" element={<PublicationDetailPage />} />
               <Route path="/assistant" element={<AssistantPage />} />
               <Route path="/login" element={<LoginPage />} />
+              <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+              <Route path="/reset-password" element={<ResetPasswordPage />} />
               <Route
                 path="/faculty-workspace"
                 element={

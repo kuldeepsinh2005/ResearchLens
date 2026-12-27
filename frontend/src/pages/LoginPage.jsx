@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Navigate, useNavigate } from "react-router-dom";
+import { Link, Navigate, useNavigate } from "react-router-dom";
 import AlertBanner from "../components/AlertBanner.jsx";
 import { useAuth } from "../context/AuthContext.jsx";
 
@@ -89,6 +89,15 @@ export default function LoginPage() {
         >
           {submitting ? "Signing in..." : "Sign in"}
         </button>
+
+        <div className="text-center">
+          <Link
+            to="/forgot-password"
+            className="text-xs font-medium text-indigo-600 hover:text-indigo-700 hover:underline"
+          >
+            Forgot Password?
+          </Link>
+        </div>
       </form>
     </div>
   );
