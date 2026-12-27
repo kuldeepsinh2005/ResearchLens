@@ -127,6 +127,9 @@ REST_FRAMEWORK = {
     ),
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
+    "DEFAULT_THROTTLE_RATES": {
+        "assistant_ask": os.getenv("ASSISTANT_ASK_THROTTLE_RATE", "15/min"),
+    },
 }
 
 SIMPLE_JWT = {

@@ -22,6 +22,12 @@ from .query_planner import (
     INTENT_PUBLICATION_EXPLAIN,
     INTENT_UNSUPPORTED,
 )
+from .relationships import (
+    find_coauthors_for_faculty,
+    get_publications_for_faculty,
+    get_shared_publications_between,
+    resolve_active_faculty_by_name,
+)
 from .retrieval import (
     count_faculty_fts,
     count_publications_fts,
@@ -292,6 +298,102 @@ def _execute_analytics(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list
             warnings,
         )
 
+    if metric == "shared_publications_count":
+        names = (plan.get("entities") or {}).get("faculty_names") or []
+        if len(names) != 2:
+            warnings.append("Two faculty names are required for shared publication count.")
+            return [], warnings
+        fac_a, err_a = resolve_active_faculty_by_name(names[0])
+        fac_b, err_b = resolve_active_faculty_by_name(names[1])
+        if err_a:
+            warnings.append(err_a)
+        if err_b:
+            warnings.append(err_b)
+        if fac_a is None or fac_b is None:
+            return [], warnings
+        year_filters = {k: filters[k] for k in ("year", "year_from", "year_to") if k in filters}
+        shared = get_shared_publications_between(fac_a, fac_b, year_filters=year_filters)
+        titles_detail = [
+            {
+                "id": str(e["publication"].id),
+                "title": e["publication"].title,
+                "publication_year": e["publication"].publication_year,
+                "match_type": e["match_type"],
+            }
+            for e in shared["shared_entries"]
+        ]
+        return (
+            [
+                {
+                    "metric": "shared_publications_count",
+                    "value": shared["raw_shared_count"],
+                    "approved_shared_count": shared["approved_shared_count"],
+                    "raw_shared_count": shared["raw_shared_count"],
+                    "shared_publications": titles_detail,
+                    "filters": {
+                        "faculty_a": fac_a.full_name,
+                        "faculty_b": fac_b.full_name,
+                        **year_filters,
+                    },
+                    "note": (
+                        "Exact DB intersection of distinct publicly visible publications. "
+                        "'raw_shared_count' counts matching ordered author metadata; "
+                        "'approved_shared_count' counts only APPROVED, non-removed associations for both faculty."
+                    ),
+                }
+            ],
+            warnings,
+        )
+
+    if metric == "faculty_coauthors":
+        target_name = (plan.get("entities") or {}).get("faculty_name") or plan.get("search_query") or ""
+        target_fac, err = resolve_active_faculty_by_name(target_name)
+        if err or target_fac is None:
+            warnings.append(err or "Could not resolve target faculty profile.")
+            return [], warnings
+        min_shared = int(filters.get("min_shared", 1) or 1)
+        year_filters = {k: filters[k] for k in ("year", "year_from", "year_to") if k in filters}
+        coauth = find_coauthors_for_faculty(
+            target_fac, min_shared=min_shared, year_filters=year_filters
+        )
+        summary = [
+            {
+                "faculty_id": str(c["faculty"].id),
+                "full_name": c["faculty"].full_name,
+                "raw_shared_count": c["raw_shared_count"],
+                "approved_shared_count": c["approved_shared_count"],
+                "shared_titles": [
+                    {
+                        "id": str(sp["publication"].id),
+                        "title": sp["publication"].title,
+                        "publication_year": sp["publication"].publication_year,
+                        "approved_for_both": sp["approved_for_both"],
+                        "raw_author_for_both": sp["raw_author_for_both"],
+                    }
+                    for sp in c["shared_publications"].values()
+                ],
+            }
+            for c in coauth["coauthors"]
+        ]
+        return (
+            [
+                {
+                    "metric": "faculty_coauthors",
+                    "value": summary,
+                    "filters": {
+                        "faculty_name": target_fac.full_name,
+                        "min_shared": min_shared,
+                        **year_filters,
+                    },
+                    "note": (
+                        "Exact DB co-author relationships across publicly visible publications. "
+                        "Distinguishes raw author metadata matches from APPROVED faculty associations."
+                    ),
+                }
+            ],
+            warnings,
+        )
+
     if metric == "publications_by_topic":
         topic = (plan.get("search_query") or "").strip()
         if not topic:
@@ -369,24 +471,15 @@ def execute_plan_and_build_context(
             else:
                 warnings.append(f"Faculty reference {fid} was not found or is not publicly active.")
         if valid_profiles:
-            qs = (
-                get_public_publications_queryset()
-                .filter(
-                    authors__faculty__in=valid_profiles,
-                    authors__approval_status=ApprovalStatus.APPROVED,
-                    authors__is_removed=False,
-                )
-                .distinct()
-            )
             filters = plan.get("filters") or {}
-            if "year" in filters:
-                qs = qs.filter(publication_year=filters["year"])
-            if "year_from" in filters:
-                qs = qs.filter(publication_year__gte=filters["year_from"])
-            if "year_to" in filters:
-                qs = qs.filter(publication_year__lte=filters["year_to"])
-            for pub in qs[:max_publications]:
-                _add_pub(pub, exact=True)
+            year_filters = {k: filters[k] for k in ("year", "year_from", "year_to") if k in filters}
+            rel_entries = get_publications_for_faculty(
+                valid_profiles, year_filters=year_filters, limit=max_publications
+            )
+            for entry in rel_entries:
+                _add_pub(entry["publication"], exact=True)
+                if publications_out and publications_out[-1]["id"] == str(entry["publication"].id):
+                    publications_out[-1]["association_match_type"] = entry["match_type"]
             for prof in valid_profiles[:max_faculty]:
                 norm, miss = _normalize_faculty(prof)
                 faculty_out.append(norm)
@@ -506,6 +599,38 @@ def execute_plan_and_build_context(
         retrieval_methods.append("orm_analytics")
         analytics_out, a_warnings = _execute_analytics(plan)
         warnings.extend(a_warnings)
+        # Hydrate referenced publications & faculty so follow-ups can resolve UUIDs cleanly.
+        for item in analytics_out:
+            if item["metric"] == "shared_publications_count":
+                shared_ids = [sp["id"] for sp in (item.get("shared_publications") or [])]
+                if shared_ids:
+                    pub_map = {str(p.id): p for p in get_public_publications_queryset().filter(id__in=shared_ids)}
+                    for sp in item.get("shared_publications") or []:
+                        if sp["id"] in pub_map:
+                            _add_pub(pub_map[sp["id"]], exact=True)
+                            if publications_out and publications_out[-1]["id"] == sp["id"]:
+                                publications_out[-1]["association_match_type"] = sp["match_type"]
+            elif item["metric"] == "faculty_coauthors":
+                # Place identified co-authors first so follow-up "that co-author" resolves deterministically.
+                coauthor_ids = [c["faculty_id"] for c in (item.get("value") or [])]
+                if coauthor_ids:
+                    fac_map = {str(p.id): p for p in get_active_public_faculty_queryset().filter(id__in=coauthor_ids)}
+                    for fid in coauthor_ids[:max_faculty]:
+                        if fid in fac_map and fid not in seen_fac_ids:
+                            seen_fac_ids.add(fid)
+                            norm, miss = _normalize_faculty(fac_map[fid])
+                            faculty_out.append(norm)
+                            missing_data.extend(miss)
+                shared_ids = []
+                for c in item.get("value") or []:
+                    for st in c.get("shared_titles") or []:
+                        if st["id"] not in shared_ids:
+                            shared_ids.append(st["id"])
+                if shared_ids:
+                    pub_map = {str(p.id): p for p in get_public_publications_queryset().filter(id__in=shared_ids)}
+                    for sid in shared_ids[:max_publications]:
+                        if sid in pub_map:
+                            _add_pub(pub_map[sid], exact=True)
 
     elif intent == INTENT_UNSUPPORTED:
         pass

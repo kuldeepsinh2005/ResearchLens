@@ -11,6 +11,22 @@ const STATUS_STYLES = {
   error: "bg-rose-50 text-rose-700 border-rose-200",
 };
 
+const ERROR_CODE_LABELS = {
+  service_unavailable: "Ollama unavailable",
+  timeout: "Ollama timeout",
+  model_not_found: "Model unavailable",
+  inference_error: "Inference failed",
+  malformed_response: "Malformed response",
+  invalid_model_output: "Invalid model output",
+};
+
+function getStatusLabel(res) {
+  if (res?.status === "error" && res?.error_code && ERROR_CODE_LABELS[res.error_code]) {
+    return ERROR_CODE_LABELS[res.error_code];
+  }
+  return (res?.status || "ok").replaceAll("_", " ");
+}
+
 const EXAMPLE_QUESTIONS = [
   "Find papers about bot detection",
   "Who works on cryptography?",
@@ -149,8 +165,11 @@ export default function AssistantPage() {
           const res = turn.response;
           const badgeClass = STATUS_STYLES[res.status] || STATUS_STYLES.unsupported;
           const analytics = res?.evidence?.analytics || [];
+          const pubEvidence = res?.evidence?.publications || [];
+          const facEvidence = res?.evidence?.faculty || [];
           const citations = res?.citations || [];
           const warnings = res?.warnings || [];
+          const showFallbackEvidence = res.status === "error" && (pubEvidence.length > 0 || facEvidence.length > 0);
 
           return (
             <div key={idx} className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
@@ -164,7 +183,7 @@ export default function AssistantPage() {
               <div className="border-t border-slate-100 pt-3 space-y-2">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className={`text-xs font-medium px-2 py-0.5 rounded-full border ${badgeClass}`}>
-                    {(res.status || "ok").replaceAll("_", " ")}
+                    {getStatusLabel(res)}
                   </span>
                   {res?.plan?.intent && (
                     <span className="text-xs text-slate-500">Intent: {res.plan.intent}</span>
@@ -192,6 +211,33 @@ export default function AssistantPage() {
                         </span>
                       ) : (
                         <span className="font-semibold">{String(item.value)}</span>
+                      )}
+                      {item.metric === "shared_publications_count" && (
+                        <div className="text-xs text-slate-600 mt-1 space-y-1">
+                          <div>
+                            Raw author metadata matches: <strong>{item.raw_shared_count ?? 0}</strong> ·
+                            Approved faculty associations: <strong>{item.approved_shared_count ?? 0}</strong>
+                          </div>
+                          {(item.shared_publications || []).length > 0 && (
+                            <ul className="list-disc list-inside space-y-0.5">
+                              {item.shared_publications.map((sp) => (
+                                <li key={sp.id}>
+                                  <Link to={`/publications/${sp.id}`} className="text-indigo-700 hover:underline">
+                                    {sp.title}
+                                  </Link>{" "}
+                                  ({sp.publication_year}) —{" "}
+                                  <span className="text-slate-500">
+                                    {sp.match_type === "approved_and_raw"
+                                      ? "approved & listed"
+                                      : sp.match_type === "raw_only"
+                                      ? "listed in author metadata only"
+                                      : "approved association"}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
                       )}
                       {item.note && (
                         <div className="text-xs text-slate-500">{item.note}</div>
@@ -245,6 +291,56 @@ export default function AssistantPage() {
                       </li>
                     ))}
                   </ul>
+                </div>
+              )}
+
+              {showFallbackEvidence && (
+                <div className="space-y-3 border-t border-slate-100 pt-3">
+                  <div className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                    Retrieved Public Evidence (No LLM answer generated)
+                  </div>
+                  {pubEvidence.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-xs font-medium text-slate-500">
+                        Publications ({pubEvidence.length})
+                      </div>
+                      <ul className="space-y-1.5">
+                        {pubEvidence.map((p) => (
+                          <li key={p.id} className="text-xs rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
+                            <Link to={`/publications/${p.id}`} className="text-indigo-700 hover:underline font-medium">
+                              {p.title}
+                            </Link>
+                            {p.publication_year && <span className="text-slate-500 ml-1">({p.publication_year})</span>}
+                            {p.venue_name && <span className="text-slate-500 ml-1">· {p.venue_name}</span>}
+                            {!p.abstract_available && (
+                              <span className="text-amber-700 ml-2">[abstract unavailable]</span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {facEvidence.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-xs font-medium text-slate-500">
+                        Faculty ({facEvidence.length})
+                      </div>
+                      <ul className="space-y-1.5">
+                        {facEvidence.map((f) => (
+                          <li key={f.id} className="text-xs rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
+                            <Link to={`/faculty/${f.id}`} className="text-indigo-700 hover:underline font-medium">
+                              {f.full_name}
+                            </Link>
+                            {f.designation && <span className="text-slate-500 ml-1">— {f.designation}</span>}
+                            {f.department?.name && <span className="text-slate-500 ml-1">({f.department.name})</span>}
+                            {!f.research_interests_available && (
+                              <span className="text-slate-400 ml-2">[no research interests listed]</span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
               )}
 

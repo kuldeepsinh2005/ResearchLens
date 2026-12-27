@@ -55,6 +55,8 @@ ALLOWED_METRICS = frozenset(
         "faculty_publication_count",
         "publications_by_topic",
         "faculty_by_topic",
+        "faculty_coauthors",
+        "shared_publications_count",
     }
 )
 
@@ -105,13 +107,26 @@ _FACULTY_COUNT_TOPIC_RE = re.compile(
     re.IGNORECASE,
 )
 _PRONOUN_FACULTY_PUBS_RE = re.compile(
-    r"(?:\bwhat\s+(?:papers|publications)\s+(?:have|did)\s+they\b|"
-    r"\bshow\s+their\s+(?:papers|publications)\b|"
-    r"\btheir\s+(?:papers|publications|work)\b|"
+    r"(?:\bwhat\s+(?:other\s+)?(?:papers|publications)\s+(?:have|did)\s+they\b|"
+    r"\bwhich\s+(?:other\s+)?(?:papers|publications)\s+(?:have|did)\s+they\b|"
+    r"\b(?:about|for)\s+(?:that|this|the\s+same|the\s+other)\s+(?:co-?author|professor|faculty(?:\s+member)?|author)\b|"
+    r"\bshow\s+their\s+(?:other\s+)?(?:papers|publications)\b|"
+    r"\btheir\s+(?:other\s+)?(?:papers|publications|work)\b|"
     r"\b(?:papers|publications)\s+(?:they\s+)?(?:have\s+)?(?:written|published)\b|"
     r"\bwhat\s+have\s+they\s+published\b)",
     re.IGNORECASE,
 )
+_SHARED_COAUTHOR_COUNT_RE = re.compile(
+    r"how\s+many\s+(?:papers|publications)\s+(?:have|did)\s+(.+?)\s+and\s+(.+?)\s+"
+    r"(?:co-?authored|published|written)\s*(?:together)?",
+    re.IGNORECASE,
+)
+_FACULTY_COAUTHORS_RE = re.compile(
+    r"(?:with\s+whom\s+(?:has|did)\s+(.+?)\s+co-?authored|who\s+(?:has|did)\s+(.+?)\s+co-?authored?\s+with|"
+    r"co-?authors?\s+of\s+(.+?)(?:\?|$))",
+    re.IGNORECASE,
+)
+_MULTIPLE_RE = re.compile(r"\b(?:multiple|more\s+than\s+one|several)\b", re.IGNORECASE)
 _LEADING_FILLER_RE = re.compile(
     r"^(?:please\s+)?(?:find|show|list|get|search|give\s+me|tell\s+me\s+about|what\s+are)\s+"
     r"(?:me\s+)?(?:all\s+)?(?:the\s+)?(?:faculty\s+members?|faculty|professors?|researchers?|papers?|publications?|research|articles?|studies?)?\s*"
@@ -290,8 +305,8 @@ def _build_plan(
 
 
 ALLOWED_PLAN_KEYS = frozenset({"intent", "search_query", "filters", "entities"})
-ALLOWED_FILTER_KEYS = frozenset({"year", "year_from", "year_to", "metric"})
-ALLOWED_ENTITY_KEYS = frozenset({"publication_ids", "faculty_ids", "faculty_name"})
+ALLOWED_FILTER_KEYS = frozenset({"year", "year_from", "year_to", "metric", "min_shared"})
+ALLOWED_ENTITY_KEYS = frozenset({"publication_ids", "faculty_ids", "faculty_name", "faculty_names"})
 
 
 def validate_and_normalize_plan(raw_plan: Any, original_question: str) -> dict[str, Any]:
@@ -349,6 +364,11 @@ def validate_and_normalize_plan(raw_plan: Any, original_question: str) -> dict[s
             if not isinstance(metric, str) or metric not in ALLOWED_METRICS:
                 return _reject("Model returned an unsupported analytics metric.")
             safe_filters["metric"] = metric
+        if "min_shared" in raw_filters and raw_filters["min_shared"] is not None:
+            ms = raw_filters["min_shared"]
+            if isinstance(ms, bool) or not isinstance(ms, int) or not (1 <= ms <= 50):
+                return _reject("Model returned invalid 'min_shared'.")
+            safe_filters["min_shared"] = ms
 
     # Validate entities strictly (publication_ids / faculty_ids UUID lists and optional faculty_name).
     safe_entities: dict[str, Any] = {}
@@ -379,6 +399,15 @@ def validate_and_normalize_plan(raw_plan: Any, original_question: str) -> dict[s
             if not isinstance(raw_fname, str) or not raw_fname.strip():
                 return _reject("Model returned invalid 'faculty_name'.")
             safe_entities["faculty_name"] = " ".join(raw_fname.split()).strip()[:150]
+        raw_fnames = raw_entities.get("faculty_names")
+        if raw_fnames is not None:
+            if not isinstance(raw_fnames, list) or not all(
+                isinstance(n, str) and n.strip() for n in raw_fnames
+            ):
+                return _reject("Model returned invalid 'faculty_names'.")
+            safe_entities["faculty_names"] = [
+                " ".join(n.split()).strip()[:150] for n in raw_fnames[:2]
+            ]
 
     has_year_filters = any(k in safe_filters for k in ("year", "year_from", "year_to"))
 
@@ -400,6 +429,10 @@ def validate_and_normalize_plan(raw_plan: Any, original_question: str) -> dict[s
                 return _reject("Metric 'faculty_by_topic' does not support year filters.")
         if metric == "faculty_publication_count" and not safe_entities.get("faculty_name"):
             return _reject("Metric 'faculty_publication_count' requires a non-empty faculty_name.")
+        if metric == "faculty_coauthors" and not safe_entities.get("faculty_name"):
+            return _reject("Metric 'faculty_coauthors' requires a non-empty faculty_name.")
+        if metric == "shared_publications_count" and len(safe_entities.get("faculty_names") or []) != 2:
+            return _reject("Metric 'shared_publications_count' requires exactly two faculty_names.")
     elif intent == INTENT_PUBLICATION_EXPLAIN:
         if not safe_entities.get("publication_ids"):
             return _reject("Publication explanation intent requires a valid publication UUID.")
@@ -493,6 +526,34 @@ def _deterministic_plan(
             reason="Individual publication explanation/summarization request detected.",
         )
 
+    coauthor_pair_match = _SHARED_COAUTHOR_COUNT_RE.search(question)
+    if coauthor_pair_match:
+        name_a = coauthor_pair_match.group(1).strip(" ?.,!;:")
+        name_b = coauthor_pair_match.group(2).strip(" ?.,!;:")
+        return _build_plan(
+            intent=INTENT_ANALYTICS,
+            original_question=question,
+            search_query=f"{name_a} and {name_b}",
+            entities={"faculty_names": [name_a, name_b]},
+            filters={"metric": "shared_publications_count", **year_filters},
+            requires_analytics=True,
+            reason="Shared co-authored publication count query detected.",
+        )
+
+    coauthors_match = _FACULTY_COAUTHORS_RE.search(question)
+    if coauthors_match:
+        target_name = next((g for g in coauthors_match.groups() if g), "").strip(" ?.,!;:")
+        min_shared = 2 if _MULTIPLE_RE.search(question) else 1
+        return _build_plan(
+            intent=INTENT_ANALYTICS,
+            original_question=question,
+            search_query=target_name,
+            entities={"faculty_name": target_name},
+            filters={"metric": "faculty_coauthors", "min_shared": min_shared, **year_filters},
+            requires_analytics=True,
+            reason="Faculty co-author relationship query detected.",
+        )
+
     if has_analytics:
         fac_match = _FACULTY_COUNT_NAME_RE.search(question)
         if fac_match:
@@ -579,11 +640,12 @@ def _deterministic_plan(
 
     if _PRONOUN_FACULTY_PUBS_RE.search(question):
         if ref_fac_ids:
+            # Prefer the single most relevant referenced faculty ID when unambiguous.
             return _build_plan(
                 intent=INTENT_PUBLICATION_DISCOVERY,
                 original_question=question,
                 search_query="",
-                entities={"faculty_ids": ref_fac_ids},
+                entities={"faculty_ids": ref_fac_ids[:1] if "co-author" in question.lower() or "coauthor" in question.lower() or "other author" in question.lower() else ref_fac_ids},
                 filters=year_filters,
                 requires_publication_retrieval=True,
                 requires_clarification=False,

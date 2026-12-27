@@ -5,6 +5,7 @@ from __future__ import annotations
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from .answer_generator import generate_grounded_answer
@@ -49,9 +50,12 @@ class AssistantAskView(APIView):
     """Run Step 6 planning/retrieval and generate a citation-validated answer via Ollama (Step 7).
 
     Strictly read-only. Does NOT persist conversation history or expose private data.
+    Protected by DRF ScopedRateThrottle ('assistant_ask').
     """
 
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "assistant_ask"
 
     def post(self, request):
         data = request.data if isinstance(request.data, dict) else {}

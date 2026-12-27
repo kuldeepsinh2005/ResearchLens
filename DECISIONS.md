@@ -150,6 +150,15 @@ This log records architectural and implementation decisions for ResearchLens. Ne
 - **Frontend:** Added minimal [AssistantPage.jsx](frontend/src/pages/AssistantPage.jsx) (`/assistant`, linked in `Layout.jsx`) backed by existing in-memory `<AssistantContext>` and `assistantApi` (`frontend/src/api/client.js`). Displays answer, status badge, authoritative analytics, validated clickable citations, warnings, and graceful errors.
 - **Deferred:** Dynamic Text-to-SQL, streaming responses, persistent chat history, Redis/Celery, and full-paper PDF parsing remain explicitly excluded.
 
+## Step 7 Correction — Evidence Integrity, Conversational Retrieval & Reliability Notes
+
+- **Rate limiting:** Added DRF `ScopedRateThrottle` (`assistant_ask`, default `15/min` via `ASSISTANT_ASK_THROTTLE_RATE`) strictly to `POST /api/v1/assistant/ask/` (`AllowAny` preserved). `POST /api/v1/assistant/plan/` remains unthrottled.
+- **Deterministic relationship retrieval (`publications/relationships.py`):** Reuses `author_names_match_for_slot()` and public visibility querysets to keep **raw listed authorship** (`raw_only`) strictly distinct from **approved faculty associations** (`approved_and_raw` / `approved_only`). Never promotes raw authorship to approved associations.
+- **Exact co-author analytics:** Added `faculty_coauthors` and `shared_publications_count` allowlisted metrics computing exact ORM intersections (`approved_shared_count`, `raw_shared_count`, `shared_publications` with `match_type`), preventing fallback to `total_publications`.
+- **Conversational follow-up resolution:** Expanded `_PRONOUN_FACULTY_PUBS_RE` (`that co-author`, `this professor`, `the same faculty member`, `the other author`, `which other papers have they written`) and ordered identified co-authors first in `evidence_ids.faculty` so follow-ups resolve deterministically to the intended faculty ID.
+- **Deterministic claim consistency checks (`answer_generator.py`):** Separates `raw_listed_authors` from `approved_faculty_associations` in the LLM prompt; flags mismatched scalar counts and unsupported `"approved/verified association"` claims deterministically without adding a second LLM call.
+- **Frontend fallback evidence (`AssistantPage.jsx`):** On HTTP `503` / `status === "error"` from Ollama, displays retrieved public **Publications**, **Faculty**, authoritative **Analytics** (including `shared_publications` titles & match type), and distinct error labels (`Ollama unavailable`, `Ollama timeout`, `Model unavailable`, `Inference failed`) with zero extra retrieval calls.
+
 ## Superseded Proposals
 
 Earlier proposals describing FastAPI with direct read-only PostgreSQL access, asymmetric JWT sharing with FastAPI, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pgvector`, `pg_trgm`, and additional ingestion/provenance tables remain superseded and must not be implemented without explicit approval.
