@@ -137,6 +137,19 @@ This log records architectural and implementation decisions for ResearchLens. Ne
   - **Topic-count precedence with year filters:** Checks `_TOPIC_COUNT_RE` (now stripping trailing year clauses) before generic `if year_filters:` so `"How many publications are related to quantum computing between 2020 and 2024?"` classifies as `publications_by_topic` with `year_from=2020, year_to=2024`.
   - **Faculty-topic verb variants:** Expanded `_FACULTY_COUNT_TOPIC_RE` for natural forms (`research NLP`, `specialize in`, `focus on`, `are working in`).
 
+## Step 7 Ollama Answer Generation & Citation Validation Notes
+
+- **Endpoint:** `POST /api/v1/assistant/ask/` (`AllowAny`, strictly read-only). Consumes the exact validated Step 6 `plan` + `context` pipeline without duplicating planning/retrieval. Existing `POST /api/v1/assistant/plan/` remains unchanged.
+- **Ollama integration (`publications/answer_generator.py`):**
+  - Calls local Ollama directly from Django via `httpx.Client` (`OLLAMA_BASE_URL/api/generate`, `format: "json"`, `stream: false`, `temperature: 0.1`).
+  - Default model updated to `llama3.2:latest` (2.0 GB, installed locally on Ollama `0.31.2`). Timeout configurable via `OLLAMA_ANSWER_TIMEOUT_SECONDS` (default `60.0s`).
+  - Short-circuits without calling Ollama on `UNSUPPORTED`, `requires_clarification`, or `insufficient_evidence` / zero-evidence contexts.
+- **Citation validation:** Request-scoped labels (`P1..`, `F1..`, `A1..`) are assigned by Django before calling Ollama. Both the JSON `citations` list and inline `[P#]`/`[F#]`/`[A#]` markers are strictly validated against the current request's `evidence_map` only (never queried directly from DB). Fabricated/unauthorized/malformed IDs are removed and reported in `warnings`/`rejected_citations`. Valid citations are hydrated from authoritative Django evidence objects.
+- **Grounding & security:** Analytics remain strictly database-authoritative (always returned in `evidence.analytics` regardless of LLM phrasing). User queries, `recent_messages`, and retrieved text are explicitly treated as untrusted data. No SQL generation, no DB credentials exposed to Ollama, no DB writes.
+- **Error handling:** Connection failure, timeout, HTTP 404 (`model_not_found`) return HTTP `503` while preserving retrieved `evidence` and `plan`; malformed/empty LLM output returns safe `status="error"` (`invalid_model_output`).
+- **Frontend:** Added minimal [AssistantPage.jsx](frontend/src/pages/AssistantPage.jsx) (`/assistant`, linked in `Layout.jsx`) backed by existing in-memory `<AssistantContext>` and `assistantApi` (`frontend/src/api/client.js`). Displays answer, status badge, authoritative analytics, validated clickable citations, warnings, and graceful errors.
+- **Deferred:** Dynamic Text-to-SQL, streaming responses, persistent chat history, Redis/Celery, and full-paper PDF parsing remain explicitly excluded.
+
 ## Superseded Proposals
 
 Earlier proposals describing FastAPI with direct read-only PostgreSQL access, asymmetric JWT sharing with FastAPI, `LEGACY_IMPORTED`, `PublicationChangeRequest`, `AuditLog`, `pgvector`, `pg_trgm`, and additional ingestion/provenance tables remain superseded and must not be implemented without explicit approval.

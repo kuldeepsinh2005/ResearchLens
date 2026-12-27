@@ -152,7 +152,9 @@ QUERY_PLANNER_LLM_FALLBACK_ENABLED = (
     in {"1", "true", "yes"}
 )
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434").strip().rstrip("/")
-QUERY_PLANNER_OLLAMA_MODEL = os.getenv("QUERY_PLANNER_OLLAMA_MODEL", "llama3.2:3b").strip()
+OLLAMA_ANSWER_MODEL = os.getenv("OLLAMA_ANSWER_MODEL", "llama3.2:latest").strip()
+OLLAMA_ANSWER_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_ANSWER_TIMEOUT_SECONDS", "60.0"))
+QUERY_PLANNER_OLLAMA_MODEL = os.getenv("QUERY_PLANNER_OLLAMA_MODEL", "llama3.2:latest").strip()
 QUERY_PLANNER_TIMEOUT_SECONDS = float(os.getenv("QUERY_PLANNER_TIMEOUT_SECONDS", "5.0"))
 
 LOGGING = {

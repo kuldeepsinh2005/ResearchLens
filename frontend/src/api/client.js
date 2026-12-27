@@ -369,3 +369,10 @@ export const duplicateDecisionsApi = {
       auth: true,
     }),
 };
+
+export const assistantApi = {
+  plan: (payload) =>
+    apiRequest("/assistant/plan/", { method: "POST", body: payload }),
+  ask: (payload) =>
+    apiRequest("/assistant/ask/", { method: "POST", body: payload }),
+};
