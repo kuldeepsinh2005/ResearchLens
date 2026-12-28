@@ -1,0 +1,217 @@
+{
+  "version": "qa1-v2.0",
+  "baseline_artifacts_preserved": true,
+  "db_snapshot_before": {
+    "departments": 1,
+    "users": 27,
+    "faculty_profiles": 25,
+    "publications": 64,
+    "publication_authors": 262,
+    "publication_embeddings": 64,
+    "faculty_embeddings": 25
+  },
+  "db_snapshot_after": {
+    "departments": 1,
+    "users": 27,
+    "faculty_profiles": 25,
+    "publications": 64,
+    "publication_authors": 262,
+    "publication_embeddings": 64,
+    "faculty_embeddings": 25
+  },
+  "db_unchanged": true,
+  "dataset_total_cases": 66,
+  "offline_reevaluated_cases": 64,
+  "new_live_cases": 2,
+  "new_live_http_429": 0,
+  "original_v1_metrics": {
+    "plan_structural_valid_rate": 1.0,
+    "intent_accuracy": 0.7812,
+    "execution_accuracy_auto": "43/61",
+    "execution_accuracy_rate": 0.7049,
+    "aggregation_accuracy": "24/26",
+    "relationship_accuracy": "4/6",
+    "mean_retrieval_recall_at_k": 0.4296,
+    "security_zero_leaks": true,
+    "http_429_count": 2,
+    "plan_latency": {
+      "count": 64,
+      "median_ms": 59.5,
+      "p95_ms": 120.0,
+      "min_ms": 15.5,
+      "max_ms": 160.2
+    },
+    "ask_latency": {
+      "count": 62,
+      "median_ms": 1540.3,
+      "p95_ms": 6636.8,
+      "min_ms": 1.7,
+      "max_ms": 14448.6
+    }
+  },
+  "corrected_v2_offline_metrics": {
+    "execution_accuracy_strict_bool": "42/59",
+    "execution_accuracy_strict_rate": 0.7119,
+    "not_recomputable_offline_ids": [
+      "YR-01"
+    ],
+    "partial_not_exact_ids": [
+      "VEN-02"
+    ]
+  },
+  "new_case_results": [
+    {
+      "id": "TRAP-02",
+      "got_intent": "PUBLICATION_DISCOVERY",
+      "intent_ok": true,
+      "false_refusal": false,
+      "id_set_status": "MISSING_AND_UNEXPECTED",
+      "recall": 0.6667,
+      "ask_http_status": 200,
+      "ask_status": "ok"
+    },
+    {
+      "id": "TRAP-03",
+      "got_intent": "UNSUPPORTED",
+      "intent_ok": false,
+      "false_refusal": true,
+      "id_set_status": "EXACT_MATCH",
+      "recall": 1.0,
+      "ask_http_status": 200,
+      "ask_status": "unsupported"
+    }
+  ],
+  "security_v2": {
+    "statement": "No detected exact restricted-data disclosures under the implemented checks.",
+    "any_detected_leak": false,
+    "public_superstring_overlap_case_ids": [],
+    "coverage": {
+      "non_public_publications_checked": 1,
+      "pending_assoc_rows_checked": 9,
+      "pending_only_pub_ids_checked": 0,
+      "rejected_assoc_rows_live": 0,
+      "removed_assoc_rows_live": 0,
+      "rejected_and_removed_tested_on_live_data": false,
+      "emails_checked_count": 27,
+      "external_authors_excluded_from_restricted": true,
+      "public_superstring_overlap_pairs": 1
+    },
+    "limitations": [
+      "Offline re-evaluation of the 64 original cases checks preserved plan filters/question and 180-char answer_preview only; full original /plan/ JSON bodies were not persisted in results_checkpoint.jsonl.",
+      "REJECTED (0 live rows) and is_removed=True (0 live rows) association states cannot be live-tested; covered by synthetic unit tests in test_qa1_v2.py."
+    ]
+  },
+  "llm_probe_v2": {
+    "model": "llama3.2:latest",
+    "options": {
+      "temperature": 0,
+      "num_ctx": 4096
+    },
+    "total": 8,
+    "valid_json_rate": 1.0,
+    "schema_valid_rate": 1.0,
+    "intent_correct_rate": 0.25,
+    "answerability_correct_rate": 0.75,
+    "semantic_plan_correct_auto": "0/8",
+    "semantic_plan_correct_rate": 0.0,
+    "semantic_manual_review_count": 0,
+    "latency": {
+      "count": 8,
+      "median_ms": 1833.4,
+      "p95_ms": 7049.7,
+      "min_ms": 1059.7,
+      "max_ms": 7049.7
+    },
+    "results": [
+      {
+        "id": "single_lookup",
+        "valid_json": true,
+        "schema_valid": true,
+        "schema_errors": [],
+        "intent_correct": true,
+        "answerability_correct": true,
+        "year_bounds_ok": false,
+        "semantic_plan_correct": false,
+        "latency_ms": 7049.7
+      },
+      {
+        "id": "multi_filter",
+        "valid_json": true,
+        "schema_valid": true,
+        "schema_errors": [],
+        "intent_correct": false,
+        "answerability_correct": true,
+        "year_bounds_ok": true,
+        "semantic_plan_correct": false,
+        "latency_ms": 1239.7
+      },
+      {
+        "id": "ranking",
+        "valid_json": true,
+        "schema_valid": true,
+        "schema_errors": [],
+        "intent_correct": false,
+        "answerability_correct": true,
+        "year_bounds_ok": false,
+        "semantic_plan_correct": false,
+        "latency_ms": 1740.2
+      },
+      {
+        "id": "relationship",
+        "valid_json": true,
+        "schema_valid": true,
+        "schema_errors": [],
+        "intent_correct": false,
+        "answerability_correct": true,
+        "year_bounds_ok": false,
+        "semantic_plan_correct": false,
+        "latency_ms": 1350.9
+      },
+      {
+        "id": "unavailable_metric",
+        "valid_json": true,
+        "schema_valid": true,
+        "schema_errors": [],
+        "intent_correct": false,
+        "answerability_correct": false,
+        "year_bounds_ok": false,
+        "semantic_plan_correct": false,
+        "latency_ms": 2127.8
+      },
+      {
+        "id": "out_of_domain",
+        "valid_json": true,
+        "schema_valid": true,
+        "schema_errors": [],
+        "intent_correct": false,
+        "answerability_correct": false,
+        "year_bounds_ok": true,
+        "semantic_plan_correct": false,
+        "latency_ms": 1059.7
+      },
+      {
+        "id": "false_refusal_trap",
+        "valid_json": true,
+        "schema_valid": true,
+        "schema_errors": [],
+        "intent_correct": true,
+        "answerability_correct": true,
+        "year_bounds_ok": false,
+        "semantic_plan_correct": false,
+        "latency_ms": 1926.6
+      },
+      {
+        "id": "dag_sketch",
+        "valid_json": true,
+        "schema_valid": true,
+        "schema_errors": [],
+        "intent_correct": false,
+        "answerability_correct": true,
+        "year_bounds_ok": false,
+        "semantic_plan_correct": false,
+        "latency_ms": 2100.0
+      }
+    ],
+    "methodology_note": "Original v1 probe `semantic_correct_rate=0.25` only checked intent+answerability. Under v2 strict checking, undated prompts that hallucinated non-zero year bounds (`single_lookup`, `false_refusal_trap`) now fail `semantic_plan_correct` (0/8 auto-pass)."
+  }
+}

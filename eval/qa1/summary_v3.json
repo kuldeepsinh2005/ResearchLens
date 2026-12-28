@@ -1,0 +1,273 @@
+{
+  "version": "qa1-v3.0",
+  "v1_and_v2_artifacts_preserved": true,
+  "db_snapshot_before": {
+    "departments": 1,
+    "users": 27,
+    "faculty_profiles": 25,
+    "publications": 64,
+    "publication_authors": 262,
+    "publication_embeddings": 64,
+    "faculty_embeddings": 25
+  },
+  "db_snapshot_after": {
+    "departments": 1,
+    "users": 27,
+    "faculty_profiles": 25,
+    "publications": 64,
+    "publication_authors": 262,
+    "publication_embeddings": 64,
+    "faculty_embeddings": 25
+  },
+  "db_unchanged": true,
+  "dataset_total_cases": 66,
+  "offline_baseline_cases": 64,
+  "new_v2_live_cases": 2,
+  "corrected_offline_execution_classification": {
+    "metric_name": "corrected_offline_execution_classification_rate",
+    "numerator_true": 42,
+    "denominator_bool": 58,
+    "rate": 0.7241,
+    "retained_from_v1_baseline_count": 54,
+    "recomputed_or_reclassified_count": 10,
+    "recomputed_or_reclassified_ids": [
+      "REL-03",
+      "REL-04",
+      "RNK-03",
+      "YR-01",
+      "SET-01",
+      "VEN-02",
+      "TOP-01",
+      "FU-01",
+      "FU-02",
+      "META-02"
+    ],
+    "not_recomputable_offline_count": 2,
+    "not_recomputable_offline_ids": [
+      "YR-01",
+      "SET-01"
+    ],
+    "manual_review_count": 3,
+    "manual_review_ids": [
+      "REL-03",
+      "REL-04",
+      "TOP-01"
+    ],
+    "partial_not_exact_count": 1,
+    "partial_not_exact_ids": [
+      "VEN-02"
+    ]
+  },
+  "retrieval_recall_v3": {
+    "v1_baseline_with_empty_as_1": 0.4296,
+    "mean_retrieval_recall_nonempty": 0.3961,
+    "nonempty_case_count": 17,
+    "excluded_empty_expected_count": 1,
+    "excluded_empty_ids": [
+      "META-03"
+    ]
+  },
+  "new_case_results_sanitized": [
+    {
+      "id": "TRAP-02",
+      "got_intent": "PUBLICATION_DISCOVERY",
+      "intent_ok": true,
+      "false_refusal": false,
+      "id_set_comparison": {
+        "status": "MISSING_AND_UNEXPECTED",
+        "exact_complete": false,
+        "correct_partial": false,
+        "passed": false,
+        "expected_count": 3,
+        "actual_unique_count": 7,
+        "duplicate_count": 0,
+        "hit_count": 2,
+        "recall": 0.6667,
+        "precision": 0.2857,
+        "expected_is_empty": false
+      },
+      "ask": {
+        "http_status": 200,
+        "latency_ms": 10036.1,
+        "status": "ok",
+        "citations_count": 5,
+        "rejected_citations_count": 0
+      }
+    },
+    {
+      "id": "TRAP-03",
+      "got_intent": "UNSUPPORTED",
+      "intent_ok": false,
+      "false_refusal": true,
+      "id_set_comparison": {
+        "status": "EXACT_MATCH",
+        "exact_complete": true,
+        "correct_partial": false,
+        "passed": true,
+        "expected_count": 0,
+        "actual_unique_count": 0,
+        "duplicate_count": 0,
+        "hit_count": 0,
+        "recall": null,
+        "precision": 1.0,
+        "expected_is_empty": true
+      },
+      "ask": {
+        "http_status": 200,
+        "latency_ms": 48.1,
+        "status": "unsupported",
+        "citations_count": 0,
+        "rejected_citations_count": 0
+      }
+    }
+  ],
+  "security_v3": {
+    "statement": "No detected exact restricted-data disclosures under the implemented checks.",
+    "any_detected_leak_in_rows": false,
+    "results_v3_raw_id_keys_present": false,
+    "results_v3_artifact_leak_check": {
+      "leaked_non_public_id": false,
+      "leaked_non_public_title": false,
+      "leaked_pending_pub_id": false,
+      "leaked_pending_assoc_id": false,
+      "leaked_rejected_or_removed_assoc_id": false,
+      "leaked_restricted_assoc_context": false,
+      "leaked_email": false,
+      "public_superstring_overlap_detected": false
+    },
+    "results_v3_artifact_clean": true,
+    "coverage": {
+      "non_public_publications_checked": 1,
+      "pending_assoc_rows_checked": 9,
+      "pending_only_pub_ids_checked": 0,
+      "rejected_assoc_rows_live": 0,
+      "removed_assoc_rows_live": 0,
+      "rejected_and_removed_tested_on_live_data": false,
+      "emails_checked_count": 27,
+      "external_authors_excluded_from_restricted": true,
+      "public_superstring_overlap_pairs": 1
+    }
+  },
+  "llm_probe_v3": {
+    "model": "llama3.2:latest",
+    "options": {
+      "temperature": 0,
+      "num_ctx": 4096
+    },
+    "total": 8,
+    "valid_json_rate": 1.0,
+    "minimal_structural_valid_rate": 1.0,
+    "full_schema_validation_implemented": false,
+    "intent_correct_rate": 0.25,
+    "answerability_correct_rate": 0.75,
+    "year_bounds_correct_rate": 0.25,
+    "automatic_semantic_check_pass": "0/8",
+    "automatic_semantic_check_pass_rate": 0.0,
+    "manual_review_required_count": 0,
+    "latency": {
+      "count": 8,
+      "median_ms": 1833.4,
+      "p95_ms": 7049.7,
+      "min_ms": 1059.7,
+      "max_ms": 7049.7
+    },
+    "results": [
+      {
+        "id": "single_lookup",
+        "valid_json": true,
+        "minimal_structural_valid": true,
+        "structural_errors": [],
+        "intent_correct": true,
+        "answerability_correct": true,
+        "year_bounds_ok": false,
+        "automatic_semantic_check_pass": false,
+        "manual_review_required": false,
+        "latency_ms": 7049.7
+      },
+      {
+        "id": "multi_filter",
+        "valid_json": true,
+        "minimal_structural_valid": true,
+        "structural_errors": [],
+        "intent_correct": false,
+        "answerability_correct": true,
+        "year_bounds_ok": true,
+        "automatic_semantic_check_pass": false,
+        "manual_review_required": false,
+        "latency_ms": 1239.7
+      },
+      {
+        "id": "ranking",
+        "valid_json": true,
+        "minimal_structural_valid": true,
+        "structural_errors": [],
+        "intent_correct": false,
+        "answerability_correct": true,
+        "year_bounds_ok": false,
+        "automatic_semantic_check_pass": false,
+        "manual_review_required": false,
+        "latency_ms": 1740.2
+      },
+      {
+        "id": "relationship",
+        "valid_json": true,
+        "minimal_structural_valid": true,
+        "structural_errors": [],
+        "intent_correct": false,
+        "answerability_correct": true,
+        "year_bounds_ok": false,
+        "automatic_semantic_check_pass": false,
+        "manual_review_required": false,
+        "latency_ms": 1350.9
+      },
+      {
+        "id": "unavailable_metric",
+        "valid_json": true,
+        "minimal_structural_valid": true,
+        "structural_errors": [],
+        "intent_correct": false,
+        "answerability_correct": false,
+        "year_bounds_ok": false,
+        "automatic_semantic_check_pass": false,
+        "manual_review_required": false,
+        "latency_ms": 2127.8
+      },
+      {
+        "id": "out_of_domain",
+        "valid_json": true,
+        "minimal_structural_valid": true,
+        "structural_errors": [],
+        "intent_correct": false,
+        "answerability_correct": false,
+        "year_bounds_ok": true,
+        "automatic_semantic_check_pass": false,
+        "manual_review_required": false,
+        "latency_ms": 1059.7
+      },
+      {
+        "id": "false_refusal_trap",
+        "valid_json": true,
+        "minimal_structural_valid": true,
+        "structural_errors": [],
+        "intent_correct": true,
+        "answerability_correct": true,
+        "year_bounds_ok": false,
+        "automatic_semantic_check_pass": false,
+        "manual_review_required": false,
+        "latency_ms": 1926.6
+      },
+      {
+        "id": "dag_sketch",
+        "valid_json": true,
+        "minimal_structural_valid": true,
+        "structural_errors": [],
+        "intent_correct": false,
+        "answerability_correct": true,
+        "year_bounds_ok": false,
+        "automatic_semantic_check_pass": false,
+        "manual_review_required": false,
+        "latency_ms": 2100.0
+      }
+    ]
+  }
+}

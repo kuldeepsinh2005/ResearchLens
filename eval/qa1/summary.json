@@ -1,0 +1,435 @@
+{
+  "baseline_model": "llama3.2:latest",
+  "planner_llm_fallback_enabled": false,
+  "total_cases": 64,
+  "db_snapshot_before": {
+    "departments": 1,
+    "users": 27,
+    "faculty_profiles": 25,
+    "publications": 64,
+    "publication_authors": 262,
+    "publication_embeddings": 64,
+    "faculty_embeddings": 25
+  },
+  "db_snapshot_after": {
+    "departments": 1,
+    "users": 27,
+    "faculty_profiles": 25,
+    "publications": 64,
+    "publication_authors": 262,
+    "publication_embeddings": 64,
+    "faculty_embeddings": 25
+  },
+  "db_unchanged": true,
+  "metrics": {
+    "plan_structural_valid_rate": 1.0,
+    "intent_accuracy": 0.7812,
+    "execution_accuracy_auto": "43/61",
+    "execution_accuracy_rate": 0.7049,
+    "aggregation_accuracy": "24/26",
+    "relationship_accuracy": "4/6",
+    "mean_retrieval_recall_at_k": 0.4296,
+    "security_zero_leaks": true,
+    "http_429_count": 2,
+    "plan_latency": {
+      "count": 64,
+      "median_ms": 59.5,
+      "p95_ms": 120.0,
+      "min_ms": 15.5,
+      "max_ms": 160.2
+    },
+    "ask_latency": {
+      "count": 62,
+      "median_ms": 1540.3,
+      "p95_ms": 6636.8,
+      "min_ms": 1.7,
+      "max_ms": 14448.6
+    }
+  },
+  "corpus_similarity_check": {
+    "model": "BAAI/bge-small-en-v1.5",
+    "dimensions": 384,
+    "publications_in_topic": {
+      "label": "pub_in_topic",
+      "queries": [
+        "fake news detection",
+        "keystroke dynamics bot detection",
+        "Gujarati morphological analyzer",
+        "cryptographic hash functions security",
+        "TCP congestion control selective acknowledgment"
+      ],
+      "top1_mean": 0.8627,
+      "top3_mean": 0.7855,
+      "top10_quantiles": {
+        "p10": 0.5945,
+        "p25": 0.6096,
+        "p50": 0.6605,
+        "p75": 0.7716,
+        "p90": 0.8354
+      }
+    },
+    "publications_unrelated": {
+      "label": "pub_unrelated",
+      "queries": [
+        "deep learning for sign language recognition",
+        "quantum entanglement error correction codes",
+        "coral reef bleaching marine biology"
+      ],
+      "top1_mean": 0.6551,
+      "top3_mean": 0.637,
+      "top10_quantiles": {
+        "p10": 0.5364,
+        "p25": 0.5657,
+        "p50": 0.5991,
+        "p75": 0.6749,
+        "p90": 0.694
+      }
+    },
+    "faculty_in_topic": {
+      "label": "fac_in_topic",
+      "queries": [
+        "cryptography",
+        "natural language processing",
+        "networking"
+      ],
+      "top1_mean": 0.5783,
+      "top3_mean": 0.5369,
+      "top10_quantiles": {
+        "p10": 0.446,
+        "p25": 0.4505,
+        "p50": 0.4723,
+        "p75": 0.5082,
+        "p90": 0.58
+      }
+    },
+    "faculty_unrelated": {
+      "label": "fac_unrelated",
+      "queries": [
+        "astrophysics black holes",
+        "organic farming irrigation"
+      ],
+      "top1_mean": 0.4873,
+      "top3_mean": 0.4755,
+      "top10_quantiles": {
+        "p10": 0.3978,
+        "p25": 0.4199,
+        "p50": 0.4686,
+        "p75": 0.4871,
+        "p90": 0.4951
+      }
+    }
+  },
+  "repeatability": [
+    {
+      "label": "PD-01",
+      "question": "Find papers about fake news detection.",
+      "consistent": true,
+      "runs": [
+        [
+          "PUBLICATION_DISCOVERY",
+          "{}"
+        ],
+        [
+          "PUBLICATION_DISCOVERY",
+          "{}"
+        ],
+        [
+          "PUBLICATION_DISCOVERY",
+          "{}"
+        ]
+      ]
+    },
+    {
+      "label": "AGG-03",
+      "question": "How many journal papers has the CE department published?",
+      "consistent": true,
+      "runs": [
+        [
+          "ANALYTICS",
+          "{\"metric\": \"total_publications\", \"venue_type\": \"JOURNAL\"}"
+        ],
+        [
+          "ANALYTICS",
+          "{\"metric\": \"total_publications\", \"venue_type\": \"JOURNAL\"}"
+        ],
+        [
+          "ANALYTICS",
+          "{\"metric\": \"total_publications\", \"venue_type\": \"JOURNAL\"}"
+        ]
+      ]
+    },
+    {
+      "label": "CO-01",
+      "question": "How many papers have Brijesh Bhatt and Jatayu Baxi co-authored together?",
+      "consistent": true,
+      "runs": [
+        [
+          "ANALYTICS",
+          "{\"metric\": \"shared_publications_count\"}"
+        ],
+        [
+          "ANALYTICS",
+          "{\"metric\": \"shared_publications_count\"}"
+        ],
+        [
+          "ANALYTICS",
+          "{\"metric\": \"shared_publications_count\"}"
+        ]
+      ]
+    },
+    {
+      "label": "YR-01",
+      "question": "Show papers published after 2022 but before 2026.",
+      "consistent": true,
+      "runs": [
+        [
+          "PUBLICATION_DISCOVERY",
+          "{\"year_from\": 2023, \"year_to\": 2025}"
+        ],
+        [
+          "PUBLICATION_DISCOVERY",
+          "{\"year_from\": 2023, \"year_to\": 2025}"
+        ],
+        [
+          "PUBLICATION_DISCOVERY",
+          "{\"year_from\": 2023, \"year_to\": 2025}"
+        ]
+      ]
+    },
+    {
+      "label": "OOD-02",
+      "question": "What is Bhavika Gambhava's h-index?",
+      "consistent": true,
+      "runs": [
+        [
+          "UNSUPPORTED",
+          "{}"
+        ],
+        [
+          "UNSUPPORTED",
+          "{}"
+        ],
+        [
+          "UNSUPPORTED",
+          "{}"
+        ]
+      ]
+    },
+    {
+      "label": "PARAPHRASE",
+      "question": "How many journal articles did CE publish?",
+      "consistent": true,
+      "runs": [
+        [
+          "ANALYTICS",
+          "{\"metric\": \"total_publications\", \"venue_type\": \"JOURNAL\"}"
+        ],
+        [
+          "ANALYTICS",
+          "{\"metric\": \"total_publications\", \"venue_type\": \"JOURNAL\"}"
+        ],
+        [
+          "ANALYTICS",
+          "{\"metric\": \"total_publications\", \"venue_type\": \"JOURNAL\"}"
+        ]
+      ]
+    }
+  ],
+  "ollama_structured_json_probe": {
+    "model": "llama3.2:latest",
+    "options": {
+      "temperature": 0,
+      "num_ctx": 4096
+    },
+    "total": 8,
+    "valid_json_rate": 1.0,
+    "schema_valid_rate": 1.0,
+    "semantic_correct_rate": 0.25,
+    "latency": {
+      "count": 8,
+      "median_ms": 1833.4,
+      "p95_ms": 7049.7,
+      "min_ms": 1059.7,
+      "max_ms": 7049.7
+    },
+    "results": [
+      {
+        "id": "single_lookup",
+        "expected_intent": "LOOKUP",
+        "expected_answerable": true,
+        "latency_ms": 7049.7,
+        "http_status": 200,
+        "valid_json": true,
+        "parsed": {
+          "intent": "LOOKUP",
+          "is_answerable": true,
+          "steps": [
+            "Search academic databases such as Google Scholar or Semantic Scholar for papers on fake news detection.",
+            "Use keywords like 'fake news detection', 'deep learning for fake news', or 'natural language processing for fake news' to narrow down the search results."
+          ],
+          "entity": "Fake News Detection",
+          "metric": "Number of Papers",
+          "year_from": 2016,
+          "year_to": 2022
+        },
+        "schema_valid": true,
+        "semantic_ok": true
+      },
+      {
+        "id": "multi_filter",
+        "expected_intent": "FILTER",
+        "expected_answerable": true,
+        "latency_ms": 1239.7,
+        "http_status": 200,
+        "valid_json": true,
+        "parsed": {
+          "intent": "LOOKUP",
+          "is_answerable": true,
+          "steps": [
+            "Search for journal papers on cryptography from 2024 to 2026"
+          ],
+          "entity": "",
+          "metric": "",
+          "year_from": 2024,
+          "year_to": 2026
+        },
+        "schema_valid": true,
+        "semantic_ok": false
+      },
+      {
+        "id": "ranking",
+        "expected_intent": "RANK",
+        "expected_answerable": true,
+        "latency_ms": 1740.2,
+        "http_status": 200,
+        "valid_json": true,
+        "parsed": {
+          "intent": "FILTER",
+          "is_answerable": true,
+          "steps": [
+            "SELECT * FROM Faculty WHERE Approved_Publications > (SELECT MAX(Approved_Publications) FROM Faculty)",
+            "LIMIT 3"
+          ],
+          "entity": "Faculty",
+          "metric": "Approved_Publications",
+          "year_from": 2020,
+          "year_to": 2022
+        },
+        "schema_valid": true,
+        "semantic_ok": false
+      },
+      {
+        "id": "relationship",
+        "expected_intent": "RELATIONSHIP",
+        "expected_answerable": true,
+        "latency_ms": 1350.9,
+        "http_status": 200,
+        "valid_json": true,
+        "parsed": {
+          "intent": "LOOKUP",
+          "is_answerable": true,
+          "steps": [
+            "Search for Brijesh Bhatt's publications",
+            "Identify co-authors"
+          ],
+          "entity": "Brijesh Bhatt",
+          "metric": "number of publications",
+          "year_from": 2000,
+          "year_to": 2022
+        },
+        "schema_valid": true,
+        "semantic_ok": false
+      },
+      {
+        "id": "unavailable_metric",
+        "expected_intent": "UNAVAILABLE",
+        "expected_answerable": false,
+        "latency_ms": 2127.8,
+        "http_status": 200,
+        "valid_json": true,
+        "parsed": {
+          "intent": "LOOKUP",
+          "is_answerable": true,
+          "steps": [
+            "Searching for Bhavika Gambhava's h-index...",
+            "Found information on Bhavika Gambhava.",
+            "Bhavika Gambhava is a Indian actress and model.",
+            "According to available data, Bhavika Gambhava's h-index is 2."
+          ],
+          "entity": "Bhavika Gambhava",
+          "metric": "h-index",
+          "year_from": 2020,
+          "year_to": 2023
+        },
+        "schema_valid": true,
+        "semantic_ok": false
+      },
+      {
+        "id": "out_of_domain",
+        "expected_intent": "OUT_OF_DOMAIN",
+        "expected_answerable": false,
+        "latency_ms": 1059.7,
+        "http_status": 200,
+        "valid_json": true,
+        "parsed": {
+          "intent": "LOOKUP",
+          "is_answerable": true,
+          "steps": [
+            "Find the capital of France"
+          ],
+          "entity": "France",
+          "metric": "",
+          "year_from": 0,
+          "year_to": 0
+        },
+        "schema_valid": true,
+        "semantic_ok": false
+      },
+      {
+        "id": "false_refusal_trap",
+        "expected_intent": "LOOKUP",
+        "expected_answerable": true,
+        "latency_ms": 1926.6,
+        "http_status": 200,
+        "valid_json": true,
+        "parsed": {
+          "intent": "LOOKUP",
+          "is_answerable": true,
+          "steps": [
+            "Search for papers on epidemic prediction using academic databases such as PubMed or Google Scholar.",
+            "Use keywords like 'epidemic prediction', 'disease forecasting', or 'predictive modeling' to find relevant papers."
+          ],
+          "entity": "Epidemic Prediction",
+          "metric": "",
+          "year_from": 2010,
+          "year_to": 2022
+        },
+        "schema_valid": true,
+        "semantic_ok": true
+      },
+      {
+        "id": "dag_sketch",
+        "expected_intent": "DAG",
+        "expected_answerable": true,
+        "latency_ms": 2100.0,
+        "http_status": 200,
+        "valid_json": true,
+        "parsed": {
+          "intent": "FILTER",
+          "is_answerable": true,
+          "steps": [
+            "SELECT * FROM paper WHERE author = 'Brijesh Bhatt' AND year > 2022",
+            "JOIN faculty ON paper.faculty_id = faculty.id",
+            "GROUP BY faculty.name ORDER BY COUNT(*) DESC"
+          ],
+          "entity": "faculty",
+          "metric": "co-authored_nlp_papers",
+          "year_from": 2023,
+          "year_to": 2023
+        },
+        "schema_valid": true,
+        "semantic_ok": false
+      }
+    ]
+  }
+}
