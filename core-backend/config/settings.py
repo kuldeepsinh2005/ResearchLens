@@ -57,6 +57,7 @@ INSTALLED_APPS = [
     "departments",
     "faculty",
     "publications",
+    "assistant",
 ]
 
 AUTH_USER_MODEL = "accounts.User"
