@@ -48,7 +48,7 @@ class TestQA2FinalContractCleanup(SimpleTestCase):
     # --- 2. RelativeDateWindow validation and FILTER integration ---
     def test_relative_date_window_positive_cases(self):
         for target_field in ("publication_year", "publication_date"):
-            for pred_op in ("eq", "neq", "gt", "gte", "lt", "lte", "between"):
+            for pred_op in ("eq", "neq", "gt", "gte", "lt", "lte"):
                 compile_plan(_plan([
                     _n("n1", "scan", [], "EntitySet", entity="Publication"),
                     _n(

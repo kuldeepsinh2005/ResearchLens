@@ -52,6 +52,17 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def _is_finite_number(val: Any) -> bool:
+    """Return True for non-bool ints (always finite) and finite floats without raising OverflowError."""
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    return False
+
+
 def validate_structural(raw_plan: Any) -> tuple[list[str], tuple[str, ...]]:
     """Validate Layer 1 JSON shape, strict types, uniqueness, references, and acyclicity.
 
@@ -144,7 +155,7 @@ def validate_structural(raw_plan: Any) -> tuple[list[str], tuple[str, ...]]:
                     errors.append(f"Node '{nid}': arg '{ak}' must be a strict integer (not bool).")
                 elif ak in _BOOL_ARGS and not isinstance(av, bool):
                     errors.append(f"Node '{nid}': arg '{ak}' must be a boolean.")
-                elif ak in _NUM_ARGS and (isinstance(av, bool) or not isinstance(av, (int, float)) or not math.isfinite(av)):
+                elif ak in _NUM_ARGS and not _is_finite_number(av):
                     errors.append(f"Node '{nid}': arg '{ak}' must be a finite number (not bool/NaN/Inf).")
                 elif ak in _STR_LIST_ARGS:
                     if not isinstance(av, list) or not all(isinstance(s, str) for s in av):

@@ -70,6 +70,8 @@ class RelativeDateWindow:
             raise ValueError(f"Invalid RelativeDateUnit: {self.unit!r}")
         if self.direction not in {"past", "current_calendar_year"}:
             raise ValueError(f"Invalid RelativeDateWindow.direction: {self.direction!r}")
+        if self.direction == "current_calendar_year" and self.amount != 1:
+            raise ValueError("RelativeDateWindow with direction='current_calendar_year' requires amount == 1.")
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,17 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def _is_finite_number(val: Any) -> bool:
+    """Return True for non-bool ints (always finite) and finite floats without raising OverflowError."""
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    return False
+
+
 def _is_valid_date_value(val: Any) -> bool:
     if isinstance(val, date):
         return True
@@ -119,7 +132,7 @@ def _matches_scalar_type(val: Any, dtype: FieldDataType, allowed_enum_values: fr
     if dtype == FieldDataType.INTEGER:
         return _is_strict_int(val)
     if dtype == FieldDataType.FLOAT:
-        return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+        return _is_finite_number(val)
     if dtype == FieldDataType.BOOLEAN:
         return isinstance(val, bool)
     if dtype == FieldDataType.DATE:

@@ -52,6 +52,7 @@ _NUMERIC_TYPES = frozenset({FieldDataType.INTEGER, FieldDataType.FLOAT})
 _ORDERED_TYPES = frozenset({FieldDataType.INTEGER, FieldDataType.FLOAT, FieldDataType.DATE})
 _COUNT_AGG_FNS = frozenset({"count", "count_distinct"})
 _REL_DATE_INCOMPATIBLE_OPS = frozenset({
+    "between",
     "is_null",
     "is_not_null",
     "is_blank",
@@ -517,7 +518,13 @@ def _infer_traversal_depth(
     nodes_by_id: dict[str, dict[str, Any]],
     memo: dict[str, int],
 ) -> int:
-    """Infer cumulative traversal depth across upstream DAG dependencies."""
+    """Infer cumulative traversal depth across upstream DAG dependencies.
+
+    TRAVERSE contributes its configured depth (default 1).
+    JOIN traverses a registered relationship edge between its inputs, so it contributes
+    +1 on top of the maximum upstream branch depth (without blindly summing independent branches).
+    Non-TRAVERSE, non-JOIN ops propagate the maximum upstream depth unchanged.
+    """
     if nid in memo:
         return memo[nid]
     node = nodes_by_id[nid]
@@ -532,6 +539,8 @@ def _infer_traversal_depth(
         raw_depth = args.get("depth")
         step = raw_depth if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) else 1
         total = upstream_max + step
+    elif op == OperationType.JOIN:
+        total = upstream_max + 1
     else:
         total = upstream_max
     memo[nid] = total
@@ -658,9 +667,9 @@ def validate_semantic(
                     field_ref, entity_ctx, capability="filterable", node_id=nid, op_name=op.value, caller_scope=effective_scope
                 )
                 errors.extend(ferrs)
-                rel_valid = False
                 if has_rel:
                     rel_errs: list[str] = []
+                    unit_enum: RelativeDateUnit | None = None
                     if rel_amt is None or rel_unit is None or rel_dir is None:
                         rel_errs.append(
                             f"Node '{nid}' (filter): relative date window requires all three of "
@@ -676,7 +685,12 @@ def validate_semantic(
                         rel_errs.append(
                             f"Node '{nid}' (filter): cannot combine literal 'value' with relative date window arguments."
                         )
-                    if pred_op_raw in _REL_DATE_INCOMPATIBLE_OPS:
+                    if pred_op_raw == "between":
+                        rel_errs.append(
+                            f"Node '{nid}' (filter): predicate_op 'between' is not supported with a single relative "
+                            "date window (two explicit boundaries cannot be represented in Layer 1 IR)."
+                        )
+                    elif pred_op_raw in _REL_DATE_INCOMPATIBLE_OPS:
                         rel_errs.append(
                             f"Node '{nid}' (filter): predicate_op '{pred_op_raw}' is incompatible with relative date window."
                         )
@@ -688,15 +702,18 @@ def validate_semantic(
                                 f"Node '{nid}' (filter): relative date window requires a DATE field or "
                                 f"INTEGER field with granularity='year', got {fspec.entity}.{fspec.logical_name}."
                             )
+                        elif is_year_int and unit_enum is not None and unit_enum != RelativeDateUnit.YEARS:
+                            rel_errs.append(
+                                f"Node '{nid}' (filter): relative_unit '{rel_unit}' is incompatible with "
+                                f"year-granularity field '{fspec.entity}.{fspec.logical_name}'; only 'years' is supported."
+                            )
                     else:
                         rel_errs.append(
                             f"Node '{nid}' (filter): cannot validate relative date window target field."
                         )
                     if rel_errs:
                         errors.extend(rel_errs)
-                    else:
-                        rel_valid = True
-                if fspec and ftype and not rel_valid:
+                if fspec and ftype and not has_rel:
                     errors.extend(
                         validate_predicate_operand(
                             PredicateOperator(pred_op_raw),
@@ -769,6 +786,11 @@ def validate_semantic(
                             errors.append(
                                 f"Node '{nid}' (join): relationship '{rel.name}' ({direction}) expects ({exp_left}, {exp_right}), got ({sorted(left_ctx)}, {sorted(right_ctx)})."
                             )
+                    cum_depth = _infer_traversal_depth(nid, nodes_by_id, depth_memo)
+                    if cum_depth > MAX_TRAVERSAL_DEPTH:
+                        errors.append(
+                            f"Node '{nid}' (join): cumulative traversal depth {cum_depth} exceeds MAX_TRAVERSAL_DEPTH={MAX_TRAVERSAL_DEPTH}."
+                        )
 
         elif op == OperationType.PROJECT:
             flds = args.get("fields")
