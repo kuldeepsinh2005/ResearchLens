@@ -24,8 +24,27 @@ class TestRelationshipRegistry(SimpleTestCase):
         self.assertEqual(raw.association_scope, AssociationScope.BOTH_SEPARATED)
         self.assertIn("NEVER promoted", raw.visibility_constraints[-1])
 
-        # Multi-hop contract
+        # Multi-hop collaboration contracts: internal DDU vs all listed co-authors
         coauth = RELATIONSHIP_REGISTRY["coauthored_with"]
+        self.assertEqual(coauth.source_entity, "FacultyProfile")
+        self.assertEqual(coauth.target_entity, "FacultyProfile")
+        self.assertEqual(coauth.association_scope, AssociationScope.BOTH_SEPARATED)
         self.assertEqual(coauth.max_depth, 2)
-        self.assertEqual(coauth.default_author_scope, "ALL")
+        self.assertEqual(coauth.default_author_scope, "DDU_FACULTY")
         self.assertEqual(coauth.default_rank_by, "RAW_WITH_APPROVED")
+        self.assertEqual(coauth.supported_author_types, frozenset({AuthorType.DDU_FACULTY}))
+
+        listed_coauth = get_relationship("coauthored_with_listed")
+        self.assertIsNotNone(listed_coauth)
+        self.assertEqual(listed_coauth.source_entity, "FacultyProfile")
+        self.assertEqual(listed_coauth.target_entity, "PublicationAuthor")
+        self.assertEqual(listed_coauth.allowed_directions, frozenset({"forward"}))
+        self.assertEqual(listed_coauth.association_scope, AssociationScope.RAW_LISTED_ALL)
+        self.assertEqual(listed_coauth.dedup_key, "source_faculty_id,publication_id,partner_key")
+        self.assertEqual(listed_coauth.max_depth, 2)
+        self.assertEqual(listed_coauth.default_author_scope, "ALL")
+        self.assertEqual(listed_coauth.default_rank_by, "RAW_WITH_APPROVED")
+        self.assertEqual(
+            listed_coauth.supported_author_types,
+            frozenset({AuthorType.DDU_FACULTY, AuthorType.EXTERNAL_AUTHOR}),
+        )

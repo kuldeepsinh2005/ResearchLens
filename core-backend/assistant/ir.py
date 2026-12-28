@@ -217,7 +217,7 @@ class QueryPlan:
     caller_scope: CallerScope
     nodes: tuple[QueryNode, ...]
     topological_order: tuple[str, ...]
-    output_node_id: str
+    output_node_id: str | None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:

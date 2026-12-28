@@ -6,7 +6,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from assistant.config import MAX_OUTPUT_PUBLICATIONS, MAX_TRAVERSAL_DEPTH
-from assistant.expressions import FieldDataType, PredicateOperator, validate_predicate_operand
+from assistant.expressions import (
+    FieldDataType,
+    PredicateOperator,
+    RelativeDateUnit,
+    RelativeDateWindow,
+    validate_predicate_operand,
+)
 from assistant.ir import OPERATION_SPECS
 from assistant.registries import DENIED_ENTITIES, get_entity, get_field, get_relationship, is_denied_field
 from assistant.types import (
@@ -45,6 +51,16 @@ _MODERATION_FIELDS = frozenset({"PublicationAuthor.approval_status", "Publicatio
 _NUMERIC_TYPES = frozenset({FieldDataType.INTEGER, FieldDataType.FLOAT})
 _ORDERED_TYPES = frozenset({FieldDataType.INTEGER, FieldDataType.FLOAT, FieldDataType.DATE})
 _COUNT_AGG_FNS = frozenset({"count", "count_distinct"})
+_REL_DATE_INCOMPATIBLE_OPS = frozenset({
+    "is_null",
+    "is_not_null",
+    "is_blank",
+    "is_not_blank",
+    "contains",
+    "starts_with",
+    "in",
+    "not_in",
+})
 _NUMERIC_AGG_FNS = frozenset({"sum", "average"})
 _ORDERED_AGG_FNS = frozenset({"minimum", "maximum"})
 _BINARY_DERIVED_OPS = frozenset({"addition", "subtraction", "multiplication", "division", "ratio", "percentage_change"})
@@ -182,12 +198,19 @@ def _infer_projected_schema(
             res = f"ENTITIES:{','.join(sorted(ents))}" if ents else None
         else:
             res = None
+    elif op == OperationType.GROUP:
+        gbs = args.get("group_by")
+        res = (
+            tuple(gbs)
+            if isinstance(gbs, list) and gbs and all(isinstance(g, str) and g for g in gbs)
+            else None
+        )
     elif op == OperationType.SET_OPERATION and len(inputs) == 2:
         ls = _infer_projected_schema(inputs[0], nodes_by_id, memo)
         rs = _infer_projected_schema(inputs[1], nodes_by_id, memo)
         res = ls if (ls is not None and ls == rs) else None
     else:
-        res = None  # Transforming ops (traverse, join, group, aggregate, rank, compare, compute) -> unknown
+        res = None  # Transforming ops (traverse, aggregate, rank, compare, compute) -> unknown
 
     memo[nid] = res
     return res
@@ -489,6 +512,32 @@ def _resolve_compute_ref(
     return produced[alias], None
 
 
+def _infer_traversal_depth(
+    nid: str,
+    nodes_by_id: dict[str, dict[str, Any]],
+    memo: dict[str, int],
+) -> int:
+    """Infer cumulative traversal depth across upstream DAG dependencies."""
+    if nid in memo:
+        return memo[nid]
+    node = nodes_by_id[nid]
+    op = OperationType(node["op"])
+    args = node.get("args") or {}
+    inputs = node.get("inputs") or []
+    upstream_max = max(
+        (_infer_traversal_depth(dep, nodes_by_id, memo) for dep in inputs if dep in nodes_by_id),
+        default=0,
+    )
+    if op == OperationType.TRAVERSE:
+        raw_depth = args.get("depth")
+        step = raw_depth if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) else 1
+        total = upstream_max + step
+    else:
+        total = upstream_max
+    memo[nid] = total
+    return total
+
+
 def validate_semantic(
     raw_plan: dict[str, Any],
     topo_order: tuple[str, ...],
@@ -502,6 +551,7 @@ def validate_semantic(
     entity_memo: dict[str, frozenset[str]] = {}
     schema_memo: dict[str, tuple[str, ...] | str | None] = {}
     unit_memo: dict[str, _UnitMetadata] = {}
+    depth_memo: dict[str, int] = {}
 
     for nid in topo_order:
         node = nodes_by_id[nid]
@@ -595,6 +645,10 @@ def validate_semantic(
         elif op == OperationType.FILTER:
             field_ref = args.get("field")
             pred_op_raw = args.get("predicate_op")
+            rel_amt = args.get("relative_amount")
+            rel_unit = args.get("relative_unit")
+            rel_dir = args.get("relative_direction")
+            has_rel = any(x is not None for x in (rel_amt, rel_unit, rel_dir))
             if not field_ref or not pred_op_raw:
                 errors.append(f"Node '{nid}' (filter): requires 'field' and 'predicate_op'.")
             elif pred_op_raw not in _PRED_OPS:
@@ -604,7 +658,45 @@ def validate_semantic(
                     field_ref, entity_ctx, capability="filterable", node_id=nid, op_name=op.value, caller_scope=effective_scope
                 )
                 errors.extend(ferrs)
-                if fspec and ftype:
+                rel_valid = False
+                if has_rel:
+                    rel_errs: list[str] = []
+                    if rel_amt is None or rel_unit is None or rel_dir is None:
+                        rel_errs.append(
+                            f"Node '{nid}' (filter): relative date window requires all three of "
+                            "'relative_amount', 'relative_unit', and 'relative_direction'."
+                        )
+                    else:
+                        try:
+                            unit_enum = RelativeDateUnit(rel_unit)
+                            RelativeDateWindow(amount=rel_amt, unit=unit_enum, direction=rel_dir)
+                        except ValueError as exc:
+                            rel_errs.append(f"Node '{nid}' (filter): invalid relative date window: {exc}")
+                    if args.get("value") is not None:
+                        rel_errs.append(
+                            f"Node '{nid}' (filter): cannot combine literal 'value' with relative date window arguments."
+                        )
+                    if pred_op_raw in _REL_DATE_INCOMPATIBLE_OPS:
+                        rel_errs.append(
+                            f"Node '{nid}' (filter): predicate_op '{pred_op_raw}' is incompatible with relative date window."
+                        )
+                    if fspec and ftype:
+                        is_date = ftype == FieldDataType.DATE
+                        is_year_int = ftype == FieldDataType.INTEGER and fspec.granularity == "year"
+                        if not (is_date or is_year_int):
+                            rel_errs.append(
+                                f"Node '{nid}' (filter): relative date window requires a DATE field or "
+                                f"INTEGER field with granularity='year', got {fspec.entity}.{fspec.logical_name}."
+                            )
+                    else:
+                        rel_errs.append(
+                            f"Node '{nid}' (filter): cannot validate relative date window target field."
+                        )
+                    if rel_errs:
+                        errors.extend(rel_errs)
+                    else:
+                        rel_valid = True
+                if fspec and ftype and not rel_valid:
                     errors.extend(
                         validate_predicate_operand(
                             PredicateOperator(pred_op_raw),
@@ -614,8 +706,6 @@ def validate_semantic(
                             allowed_enum_values=fspec.enum_values,
                         )
                     )
-            if args.get("relative_amount") is not None and args["relative_amount"] <= 0:
-                errors.append(f"Node '{nid}' (filter): 'relative_amount' must be > 0.")
 
         elif op == OperationType.TRAVERSE:
             rel_name = args.get("relationship")
@@ -641,6 +731,11 @@ def validate_semantic(
                 if depth is not None and (depth < 1 or depth > min(rel.max_depth, MAX_TRAVERSAL_DEPTH)):
                     errors.append(
                         f"Node '{nid}' (traverse): depth {depth} out of range 1..{min(rel.max_depth, MAX_TRAVERSAL_DEPTH)}."
+                    )
+                cum_depth = _infer_traversal_depth(nid, nodes_by_id, depth_memo)
+                if cum_depth > MAX_TRAVERSAL_DEPTH:
+                    errors.append(
+                        f"Node '{nid}' (traverse): cumulative traversal depth {cum_depth} exceeds MAX_TRAVERSAL_DEPTH={MAX_TRAVERSAL_DEPTH}."
                     )
                 arole = args.get("author_role")
                 if arole is not None and arole not in _AUTHOR_ROLES:

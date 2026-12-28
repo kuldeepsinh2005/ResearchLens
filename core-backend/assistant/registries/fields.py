@@ -68,7 +68,7 @@ _RAW_FIELDS: tuple[FieldSpec, ...] = (
     FieldSpec("FacultyProfile", "id", "id", FieldDataType.UUID, False, False, True, True, True),
     FieldSpec("FacultyProfile", "department_id", "department_id", FieldDataType.UUID, False, False, True, True, True),
     FieldSpec("FacultyProfile", "full_name", "full_name", FieldDataType.STRING, False, True, True, True, False),
-    FieldSpec("FacultyProfile", "designation", "designation", FieldDataType.STRING, False, True, True, True, False),
+    FieldSpec("FacultyProfile", "designation", "designation", FieldDataType.STRING, False, True, True, True, True),
     FieldSpec(
         "FacultyProfile",
         "qualifications",
@@ -176,7 +176,7 @@ _RAW_FIELDS: tuple[FieldSpec, ...] = (
         True,
         enum_values=VENUE_TYPE_CHOICES,
     ),
-    FieldSpec("Publication", "publisher", "publisher", FieldDataType.STRING, True, True, True, True, False),
+    FieldSpec("Publication", "publisher", "publisher", FieldDataType.STRING, True, True, True, True, True),
     FieldSpec(
         "Publication",
         "keywords",

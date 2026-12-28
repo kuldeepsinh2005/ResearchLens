@@ -36,6 +36,8 @@ STRUCTURAL_ARG_KEYS: frozenset[str] = frozenset({
     "join_mode",
     "comparison_mode",
     "explain_target",
+    "relative_unit",
+    "relative_direction",
     "left_ref",
     "right_ref",
 })

@@ -28,7 +28,7 @@ PLANNER_JSON_SCHEMA: dict[str, Any] = {
             "type": "string",
             "enum": [s.value for s in DomainState],
         },
-        "output_node_id": {"type": "string"},
+        "output_node_id": {"type": ["string", "null"]},
         "nodes": {
             "type": "array",
             "items": {

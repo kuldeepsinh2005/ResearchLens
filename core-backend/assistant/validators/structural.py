@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from assistant.config import MAX_DAG_NODES, MAX_GROUP_BY_FIELDS, MAX_PROJECT_FIELDS
@@ -15,8 +16,31 @@ from assistant.planner_schema import (
 from assistant.types import DomainState, OperationType, ResultType
 
 _VALID_DOMAIN_STATES = frozenset(s.value for s in DomainState)
+_NON_ANSWERABLE_STATES = frozenset(s.value for s in DomainState if s != DomainState.IN_DOMAIN_ANSWERABLE)
 _VALID_OPS = frozenset(o.value for o in OperationType)
 _VALID_RESULT_TYPES = frozenset(t.value for t in ResultType)
+
+OP_ALLOWED_ARG_KEYS: dict[OperationType, frozenset[str]] = {
+    OperationType.SCAN: frozenset({"entity"}),
+    OperationType.RESOLVE_ENTITY: frozenset({"entity", "query"}),
+    OperationType.SEARCH: frozenset({"entity", "query", "search_mode", "topic_match_basis", "match_quality"}),
+    OperationType.FILTER: frozenset({"field", "predicate_op", "value", "relative_amount", "relative_unit", "relative_direction"}),
+    OperationType.TRAVERSE: frozenset({"relationship", "direction", "depth", "author_role"}),
+    OperationType.JOIN: frozenset({"relationship", "join_mode", "direction"}),
+    OperationType.PROJECT: frozenset({"fields"}),
+    OperationType.DISTINCT: frozenset({"fields"}),
+    OperationType.GROUP: frozenset({"group_by", "include_zero_entities"}),
+    OperationType.SET_OPERATION: frozenset({"set_op"}),
+    OperationType.AGGREGATE: frozenset({"count_unit", "metric_unit", "aggregate_fn", "field", "association_scope", "include_zero_entities"}),
+    OperationType.HAVING: frozenset({"field", "predicate_op", "value", "count_unit", "metric_unit", "association_scope"}),
+    OperationType.RANK: frozenset({"ranking_basis", "secondary_sort", "requested_k", "include_ties", "descending", "count_unit", "metric_unit", "association_scope"}),
+    OperationType.COMPARE: frozenset({"comparison_mode"}),
+    OperationType.COMPUTE: frozenset({"derived_op", "left_ref", "right_ref", "constant", "metric_unit"}),
+    OperationType.SORT: frozenset({"field", "descending", "count_unit", "metric_unit", "association_scope"}),
+    OperationType.LIMIT: frozenset({"limit", "count_unit", "metric_unit", "association_scope"}),
+    OperationType.GET_DETAILS: frozenset({"fields", "limit"}),
+    OperationType.EXPLAIN_RESULT: frozenset({"explain_target"}),
+}
 
 _INT_ARGS = frozenset({"depth", "requested_k", "limit", "relative_amount"})
 _BOOL_ARGS = frozenset({"include_zero_entities", "include_ties", "descending"})
@@ -47,10 +71,20 @@ def validate_structural(raw_plan: Any) -> tuple[list[str], tuple[str, ...]]:
 
     if "plan_id" in raw_plan and (not isinstance(raw_plan["plan_id"], str) or not raw_plan["plan_id"].strip()):
         errors.append("'plan_id' must be a non-empty string.")
-    if "domain_state" in raw_plan and raw_plan["domain_state"] not in _VALID_DOMAIN_STATES:
-        errors.append(f"Invalid 'domain_state': {raw_plan.get('domain_state')!r}")
+    domain_state = raw_plan.get("domain_state")
+    if "domain_state" in raw_plan and domain_state not in _VALID_DOMAIN_STATES:
+        errors.append(f"Invalid 'domain_state': {domain_state!r}")
 
     nodes = raw_plan.get("nodes")
+    out_id = raw_plan.get("output_node_id")
+
+    if domain_state in _NON_ANSWERABLE_STATES:
+        if not isinstance(nodes, list) or len(nodes) != 0:
+            errors.append(f"Non-answerable domain_state '{domain_state}' requires empty 'nodes' array.")
+        if out_id is not None:
+            errors.append(f"Non-answerable domain_state '{domain_state}' requires 'output_node_id' to be null.")
+        return (errors, ())
+
     if not isinstance(nodes, list) or len(nodes) == 0:
         errors.append("'nodes' must be a non-empty array.")
         return (errors, ())
@@ -80,8 +114,9 @@ def validate_structural(raw_plan: Any) -> tuple[list[str], tuple[str, ...]]:
             continue
         seen_ids.add(nid)
 
-        if node.get("op") not in _VALID_OPS:
-            errors.append(f"Node '{nid}': invalid op {node.get('op')!r}.")
+        op_str = node.get("op")
+        if op_str not in _VALID_OPS:
+            errors.append(f"Node '{nid}': invalid op {op_str!r}.")
         if node.get("output_type") not in _VALID_RESULT_TYPES:
             errors.append(f"Node '{nid}': invalid output_type {node.get('output_type')!r}.")
 
@@ -99,15 +134,18 @@ def validate_structural(raw_plan: Any) -> tuple[list[str], tuple[str, ...]]:
             unknown_a = set(args.keys()) - NODE_ARG_KEYS
             if unknown_a:
                 errors.append(f"Node '{nid}': unknown args properties: {sorted(unknown_a)}")
+            allowed_for_op = OP_ALLOWED_ARG_KEYS.get(OperationType(op_str)) if op_str in _VALID_OPS else None
             for ak, av in args.items():
                 if av is None:
                     continue
+                if allowed_for_op is not None and ak not in allowed_for_op:
+                    errors.append(f"Node '{nid}': arg '{ak}' is not allowed for op '{op_str}'.")
                 if ak in _INT_ARGS and not _is_strict_int(av):
                     errors.append(f"Node '{nid}': arg '{ak}' must be a strict integer (not bool).")
                 elif ak in _BOOL_ARGS and not isinstance(av, bool):
                     errors.append(f"Node '{nid}': arg '{ak}' must be a boolean.")
-                elif ak in _NUM_ARGS and (isinstance(av, bool) or not isinstance(av, (int, float))):
-                    errors.append(f"Node '{nid}': arg '{ak}' must be a number (not bool).")
+                elif ak in _NUM_ARGS and (isinstance(av, bool) or not isinstance(av, (int, float)) or not math.isfinite(av)):
+                    errors.append(f"Node '{nid}': arg '{ak}' must be a finite number (not bool/NaN/Inf).")
                 elif ak in _STR_LIST_ARGS:
                     if not isinstance(av, list) or not all(isinstance(s, str) for s in av):
                         errors.append(f"Node '{nid}': arg '{ak}' must be a list of strings.")
@@ -121,7 +159,6 @@ def validate_structural(raw_plan: Any) -> tuple[list[str], tuple[str, ...]]:
                     errors.append(f"Node '{nid}': arg '{ak}' must be a string or null.")
 
     # Check output_node_id & dangling references
-    out_id = raw_plan.get("output_node_id")
     if not isinstance(out_id, str) or out_id not in seen_ids:
         errors.append(f"Invalid 'output_node_id': {out_id!r} not found in nodes.")
 

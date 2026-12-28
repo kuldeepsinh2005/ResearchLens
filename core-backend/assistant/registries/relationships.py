@@ -131,9 +131,42 @@ RELATIONSHIP_REGISTRY: dict[str, RelationshipSpec] = {
         max_depth=MAX_TRAVERSAL_DEPTH,
         result_type=ResultType.RELATIONSHIP_SET,
         identity_semantics=(
-            "2-hop collaboration path via public Publication. Uses DEFAULT_AUTHOR_SCOPE='ALL' "
-            "and DEFAULT_RANK_BY='RAW_WITH_APPROVED'."
+            "Internal DDU faculty collaboration only (2-hop path via public Publication). "
+            "Uses default_author_scope='DDU_FACULTY' and DEFAULT_RANK_BY='RAW_WITH_APPROVED'."
         ),
+        supported_author_roles=frozenset({AuthorRole.FIRST, AuthorRole.LAST, AuthorRole.ANY}),
+        supported_author_types=frozenset({AuthorType.DDU_FACULTY}),
+        default_author_scope="DDU_FACULTY",
+        default_rank_by=DEFAULT_RANK_BY,
+    ),
+    "coauthored_with_listed": RelationshipSpec(
+        name="coauthored_with_listed",
+        source_entity="FacultyProfile",
+        target_entity="PublicationAuthor",
+        direction="forward",
+        cardinality="many_to_many",
+        association_scope=AssociationScope.RAW_LISTED_ALL,
+        visibility_constraints=(
+            "Shared public publications only",
+            "Active public source FacultyProfile (is_active=True, user.is_active=True, department.is_active=True)",
+            "External authors (faculty_id IS NULL) remain visible via PublicationAuthor rows",
+            "Raw listed authorship is NEVER promoted to an APPROVED faculty association",
+        ),
+        dedup_key="source_faculty_id,publication_id,partner_key",
+        allowed_directions=frozenset({"forward"}),
+        max_depth=MAX_TRAVERSAL_DEPTH,
+        result_type=ResultType.RELATIONSHIP_SET,
+        identity_semantics=(
+            "All listed co-author collaboration (DDU faculty and external authors). "
+            "DDU and external authors remain distinguishable. External authors are represented "
+            "by PublicationAuthor records and grouped conservatively by normalized full name; "
+            "ambiguous initial-only names are never silently merged. Raw listed authorship is "
+            "never promoted to approved faculty association."
+        ),
+        supported_author_roles=frozenset({AuthorRole.FIRST, AuthorRole.LAST, AuthorRole.ANY}),
+        supported_author_types=frozenset({AuthorType.DDU_FACULTY, AuthorType.EXTERNAL_AUTHOR}),
+        default_author_scope=DEFAULT_AUTHOR_SCOPE,
+        default_rank_by=DEFAULT_RANK_BY,
     ),
 }
 

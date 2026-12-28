@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
+import math
 from typing import Any
+import uuid
 
 from .config import MAX_IN_LIST_ITEMS
 from .types import DerivedOperator
@@ -117,12 +119,20 @@ def _matches_scalar_type(val: Any, dtype: FieldDataType, allowed_enum_values: fr
     if dtype == FieldDataType.INTEGER:
         return _is_strict_int(val)
     if dtype == FieldDataType.FLOAT:
-        return isinstance(val, (int, float)) and not isinstance(val, bool)
+        return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
     if dtype == FieldDataType.BOOLEAN:
         return isinstance(val, bool)
     if dtype == FieldDataType.DATE:
         return _is_valid_date_value(val)
-    if dtype in {FieldDataType.STRING, FieldDataType.TEXT, FieldDataType.UUID}:
+    if dtype == FieldDataType.UUID:
+        if not isinstance(val, str):
+            return False
+        try:
+            uuid.UUID(val)
+            return True
+        except ValueError:
+            return False
+    if dtype in {FieldDataType.STRING, FieldDataType.TEXT}:
         return isinstance(val, str)
     if dtype == FieldDataType.ENUM:
         return isinstance(val, str) and (not allowed_enum_values or val in allowed_enum_values)
@@ -135,7 +145,7 @@ def blank_semantics_description(dtype: FieldDataType, nullable: bool) -> str:
     """Explicit contract separating `is_null` from `is_blank` by field type."""
     if dtype == FieldDataType.STRING_LIST:
         return "is_blank: empty list [] (or null if nullable); distinct from is_null."
-    if dtype in {FieldDataType.STRING, FieldDataType.TEXT, FieldDataType.ENUM}:
+    if dtype in {FieldDataType.STRING, FieldDataType.TEXT}:
         return (
             "is_blank: empty or whitespace-only string (or null if nullable); "
             "is_null checks SQL NULL strictly."

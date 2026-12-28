@@ -11,9 +11,10 @@
 1. **Layer 1 — Planner-facing JSON Contract (`assistant/planner_schema.py`)**
    - Flat, shallow, Ollama/llama.cpp-friendly schema (`additionalProperties: false` on every object).
    - Avoids `oneOf`, `not`, `if/then/else`, recursive schemas, and JSON Schema numeric/length keywords (`minimum`, `maximum`, `minLength`).
-   - Optional arguments are explicitly nullable (`["<type>", "null"]`).
+   - Optional arguments are explicitly nullable (`["<type>", "null"]`). `output_node_id` is nullable (`["string", "null"]`) to support zero-node plans for non-answerable `DomainState` values.
 2. **Layer 2 — Internal Typed Query IR (`assistant/ir.py`, `assistant/compiler.py`)**
    - Immutable `QueryPlan` containing topologically ordered `QueryNode` instances compiled strictly after structural, security, and semantic validation pass.
+   - Non-answerable `DomainState` values (`OUT_OF_DOMAIN`, `IN_DOMAIN_UNAVAILABLE_DATA`, `IN_DOMAIN_RESTRICTED_NON_PUBLIC`, `IN_DOMAIN_RESTRICTED_SENSITIVE`) require `nodes=[]` and `output_node_id=None`.
 
 ## 2. Operation & Result-Type Contracts (`assistant/types.py`, `assistant/ir.py`)
 
@@ -31,8 +32,9 @@
 
 ## 3. Expressions (`assistant/expressions.py`)
 
-- Predicates: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in` (`<= 50` items), `not_in` (`<= 50` items), `between` (ordered 2-element list, no bools), `contains`, `starts_with`, `is_null`, `is_not_null`, plus explicit blank semantics `is_blank` / `is_not_blank`.
-- Relative date windows (`RelativeDateWindow`) are declarative and resolve later via `django.utils.timezone.localdate()` (`TIME_ZONE = "Asia/Kolkata"`).
+- Predicates: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in` (`<= 50` items), `not_in` (`<= 50` items), `between` (ordered 2-element list, no bools), `contains`, `starts_with`, `is_null`, `is_not_null`, plus explicit blank semantics `is_blank` / `is_not_blank` (strings, text, and string lists only; `ENUM` does not support `is_blank` / `is_not_blank`).
+- Scalar type checks require finite numeric values (`math.isfinite()`) for `FLOAT` and numeric `COMPUTE` constants (rejecting `bool`, `NaN`, `Infinity`, `-Infinity`) and valid UUID syntax via `uuid.UUID()` for `UUID` fields.
+- Relative date windows (`RelativeDateWindow`) are declarative and resolve later via `django.utils.timezone.localdate()` (`TIME_ZONE = "Asia/Kolkata"`). In `FILTER`, supplying any of `relative_amount`, `relative_unit`, or `relative_direction` requires all three, rejects simultaneous non-null literal `value`, validates through `RelativeDateWindow`/`RelativeDateUnit`, allows only `DATE` or `INTEGER` fields with `granularity="year"`, and rejects incompatible operators (`is_null`, `is_not_null`, `is_blank`, `is_not_blank`, `contains`, `starts_with`, `in`, `not_in`).
 
 ## 4. Domain, Field & Relationship Registries (`assistant/registries/`)
 
@@ -40,7 +42,8 @@
 - **Explicitly denied entities:** `User`, `Group`, `Permission`, `Session`, `PublicationDuplicateDecision`, `EnrichmentRetryState`, `PublicationEmbedding`, `FacultyEmbedding`.
 - **Verified schema nullability:** `Publication.publication_year` is non-nullable (`IntegerField`); `Publication.publication_date` is nullable (`DateField`).
 - **Denied fields:** private `User` fields (incl. `email`, `password`, `groups`, `user_permissions`), `FacultyProfile.institutional_email`, `Publication.last_updated_by` / `normalized_doi` / `normalized_title`, `PublicationAuthor.unclaimed_faculty_ids` / `updated_by`, and raw embedding vectors.
-- **Authorship paths:** `listed_authors`, `approved_faculty`, `raw_matched_faculty` (strictly separated; never promote raw matches to approved associations), plus `faculty_department` and 2-hop `coauthored_with`.
+- **Authorship paths:** `listed_authors`, `approved_faculty`, `raw_matched_faculty` (strictly separated; never promote raw matches to approved associations), `faculty_department`, internal DDU collaboration `coauthored_with` (`FacultyProfile -> FacultyProfile`, `default_author_scope="DDU_FACULTY"`), and all-listed co-author collaboration `coauthored_with_listed` (`FacultyProfile -> PublicationAuthor`, `RAW_LISTED_ALL`, `DDU_FACULTY` + `EXTERNAL_AUTHOR`, `default_author_scope="ALL"`, conservative normalized full-name grouping without silently merging ambiguous initial-only names).
+- **Aggregation capabilities:** `Publication.publisher` and `FacultyProfile.designation` are `aggregatable=True` (categorical `STRING` fields; `sum`/`average` remain rejected). `Publication.keywords` (JSON list) and `FacultyProfile.research_interests` (sparse comma-separated free text) remain `aggregatable=False` to avoid misleading direct `GROUP BY` buckets.
 - **Defaults (`assistant/config.py`):** `DEFAULT_AUTHOR_SCOPE = "ALL"`, `DEFAULT_RANK_BY = "RAW_WITH_APPROVED"`.
 
 ## 5. Complexity & Planned Runtime Budgets (`assistant/config.py`)
@@ -130,7 +133,15 @@
    - `left_ref`/`right_ref` are also checked by `security.py` against SQL/ORM/call syntax.
 9. **COMPARE provenance resolution (QA2-16, QA2-FINAL-03/09)**: `_resolve_unit_metadata()` resolves `count_unit`, `metric_unit`, and `association_scope` **independently** across pass-through ops (`rank`, `sort`, `limit`, `having`), preserving inherited components and rejecting conflicts, missing units, count-vs-metric comparisons, and mismatched/missing required scopes. End-to-end 8-node chain `SCAN -> AGGREGATE A -> HAVING -> LIMIT -> SORT -> RANK -> COMPARE <- AGGREGATE B` verified via `compile_plan()`.
 
-## 11. Deferred to Later Milestones
+## 11. Final Contract Cleanup (Post-`3181526`)
+
+1. **GROUP schema propagation**: `_infer_projected_schema()` returns `tuple(group_by)` for valid non-empty `GROUP` lists (allowing `SORT` on grouped fields while rejecting discarded non-grouped fields).
+2. **Per-operation allowed args (`OP_ALLOWED_ARG_KEYS`)**: `validators/structural.py` rejects non-null arguments not belonging to the node's operation while preserving explicit `null` unused keys for flat Ollama JSON Schema compatibility.
+3. **Cumulative traversal depth**: `_infer_traversal_depth()` sums `TRAVERSE` depths across upstream DAG dependencies (propagated unchanged through non-`TRAVERSE` nodes) and rejects cumulative depth `> MAX_TRAVERSAL_DEPTH` (`2`).
+4. **Non-answerable empty plans**: `OUT_OF_DOMAIN`, `IN_DOMAIN_UNAVAILABLE_DATA`, `IN_DOMAIN_RESTRICTED_NON_PUBLIC`, and `IN_DOMAIN_RESTRICTED_SENSITIVE` require `nodes=[]` and `output_node_id=None`.
+5. **RelativeDateWindow, finite floats, UUIDs, blank semantics, relationship & field cleanup**: Enforced as documented in Sections 3 and 4.
+
+## 12. Deferred to Later Milestones
 
 - **QA-3:** Entity resolution, Django ORM query execution, runtime timeouts/budgets, hybrid retrieval threshold calibration.
 - **QA-4:** Domain gate agent, LLM planner, adaptive orchestration, conversational replanning, v2 APIs.
