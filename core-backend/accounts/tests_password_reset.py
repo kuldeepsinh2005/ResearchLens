@@ -208,3 +208,60 @@ class PasswordResetFlowTests(TestCase):
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r3.status_code, 429)
         cache.clear()
+
+    def test_recipient_uses_user_email_not_institutional_email_and_smtp_failure_safe(self):
+        import smtplib
+        from departments.models import Department
+        from faculty.models import FacultyProfile
+
+        dept = Department.objects.create(code="CE", name="Computer Engineering", is_active=True)
+        FacultyProfile.objects.create(
+            user=self.user,
+            department=dept,
+            full_name="Reset Test Faculty",
+            designation="Professor",
+            institutional_email="different.inst@ddu.ac.in",
+            is_active=True,
+        )
+
+        # 1. Requesting institutional_email that is NOT a User.email sends ZERO emails.
+        mail.outbox.clear()
+        r_inst = self.client.post(
+            "/api/v1/auth/password-reset/request/",
+            {"email": "different.inst@ddu.ac.in"},
+            format="json",
+        )
+        self.assertEqual(r_inst.status_code, 200)
+        self.assertEqual(r_inst.data["detail"], GENERIC_PASSWORD_RESET_MESSAGE)
+        self.assertEqual(len(mail.outbox), 0)
+
+        # 2. Requesting User.email sends strictly to User.email, NOT institutional_email.
+        r_user = self.client.post(
+            "/api/v1/auth/password-reset/request/",
+            {"email": self.user.email},
+            format="json",
+        )
+        self.assertEqual(r_user.status_code, 200)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, [self.user.email])
+        self.assertNotIn("different.inst@ddu.ac.in", mail.outbox[0].to)
+
+        # 3. SMTP failure returns identical generic HTTP 200 and logs no tokens or passwords.
+        with (
+            patch(
+                "accounts.views.send_mail",
+                side_effect=smtplib.SMTPException("SMTP temporarily unavailable"),
+            ),
+            self.assertLogs("accounts.views", level="ERROR") as log_cm,
+        ):
+            r_fail = self.client.post(
+                "/api/v1/auth/password-reset/request/",
+                {"email": self.user.email},
+                format="json",
+            )
+        self.assertEqual(r_fail.status_code, 200)
+        self.assertEqual(r_fail.data["detail"], GENERIC_PASSWORD_RESET_MESSAGE)
+        joined_logs = "\n".join(log_cm.output)
+        self.assertNotIn("InitialStrongPassword#1", joined_logs)
+        self.assertNotIn("reset-password?uid=", joined_logs)
+        self.assertNotIn("token=", joined_logs)
