@@ -83,7 +83,7 @@
 | `having` | `field` (or produced alias), `predicate_op` | `value` | `GroupedResult`, `AggregateResult` | `GroupedResult` | Resolves exact upstream alias & derived type (`INTEGER`/`FLOAT`/`DATE`) |
 | `rank` | `ranking_basis` | `secondary_sort`, `requested_k`, `include_ties` | `GroupedResult`, `AggregateResult`, `RecordSet`, `EntitySet` | `RankedResult` | `sortable` or produced alias; `requested_k >= 1` |
 | `compare` | `comparison_mode` | — | 2× (`AggregateResult` / `ScalarResult` / `GroupedResult` / `RankedResult`) | `ComparisonResult` | Compatible units & association scopes |
-| `compute` | `derived_op`, `left_ref` | `right_ref`, `constant`, `metric_unit` | 1–2× (`AggregateResult` / `ScalarResult` / `GroupedResult` / `ComparisonResult`) | `ScalarResult` | `metric_unit` only (never `count_unit`); binary ops require `right_ref` or `constant` |
+| `compute` | `derived_op`, `left_ref` | `right_ref`, `constant`, `metric_unit` | 1–2× (`AggregateResult` / `ScalarResult` / `GroupedResult`) | `ScalarResult` | `metric_unit` only; binary ops require **exactly one** of `right_ref` or numeric non-bool `constant`; `ComparisonResult` excluded |
 | `sort` | `field` (or produced alias) | `descending` | `EntitySet`, `RecordSet`, `RelationshipSet`, `GroupedResult`, `RankedResult` | `RecordSet` | `sortable` or produced alias; visibility enforced |
 | `limit` | `limit` | — | `EntitySet`, `RecordSet`, `RelationshipSet`, `RankedResult`, `GroupedResult` | `RecordSet` | Strict integer `>= 1` |
 | `get_details` | — | `fields`, `limit` | `EntitySet`, `RecordSet`, `RelationshipSet`, `RankedResult`, `ResolutionResult` | `RecordSet` | Per-field `projectable` + visibility; `limit` in `1..20` |
@@ -102,7 +102,11 @@
 1. **Compute operand exclusivity**: Binary derived ops (`addition`, `subtraction`, `multiplication`, `division`, `ratio`, `percentage_change`) require **EXACTLY ONE** of `right_ref` or numeric non-bool `constant` (never both or neither).
 2. **Typed compute input support**: References resolve against direct upstream `aggregate`, `group`, `rank`, and `compute` outputs. `ComparisonResult` currently exposes no static typed alias and is rejected if referenced by `compute`.
 3. **Set-operation schema propagation**: `_infer_projected_schema()` propagates projected schemas through `filter`, `sort`, `limit`, and unprojected `distinct`. Transforming ops (`traverse`, `join`, etc.) yield unknown schema (`None`) and fail closed on `set_operation`.
-4. **Metric-unit compatibility**: `sum`/`average` over numeric fields reject `PERCENTAGE`/`RATIO` (use `SCALAR_VALUE` or `DURATION_YEARS`, or derive via `compute`). Finer physical-unit metadata is not modeled on `FieldSpec` and is not inferred from field names.
+4. **Metric-unit compatibility**: `sum`/`average`/`minimum`/`maximum` over `Publication.publication_year` (calendar year, not duration) and `Publication.publication_date` reject `PERCENTAGE`, `RATIO`, and `DURATION_YEARS` (use `SCALAR_VALUE`, or derive ratios/percentages via `compute`).
+5. **RANK output type preservation (QA2-12)**: `rank` derives its `value` alias type strictly from `ranking_basis` (preserving `INTEGER`, `DATE`, `FLOAT`, etc.; omitting `value` if unresolved).
+6. **DISTINCT & SORT schema validation (QA2-13)**: Explicit `DISTINCT` fields and non-alias `SORT` fields must exist in the upstream propagated schema (fails closed on unknown upstream schemas).
+7. **COMPUTE input & semantic unit contract (QA2-11, QA2-15)**: `ComparisonResult` is excluded from `OPERATION_SPECS[COMPUTE].accepted_inputs`. Binary ops require **exactly one** of `right_ref` or non-bool numeric `constant`. `addition`, `subtraction`, and `percentage_change` require matching known units and association scopes across both upstream nodes. `left_ref`/`right_ref` are also checked by `security.py` against SQL/ORM/call syntax.
+8. **COMPARE provenance resolution (QA2-16)**: `_resolve_unit_metadata()` resolves `count_unit`, `metric_unit`, and `association_scope` **independently** across pass-through ops (`rank`, `sort`, `limit`, `having`), preserving inherited components and rejecting conflicts, missing units on either or both sides, count-vs-metric comparisons, and mismatched scopes.
 
 ## 11. Deferred to Later Milestones
 

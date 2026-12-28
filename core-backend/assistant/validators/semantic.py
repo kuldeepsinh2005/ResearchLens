@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from assistant.config import MAX_OUTPUT_PUBLICATIONS, MAX_TRAVERSAL_DEPTH
@@ -47,8 +48,30 @@ _COUNT_AGG_FNS = frozenset({"count", "count_distinct"})
 _NUMERIC_AGG_FNS = frozenset({"sum", "average"})
 _ORDERED_AGG_FNS = frozenset({"minimum", "maximum"})
 _BINARY_DERIVED_OPS = frozenset({"addition", "subtraction", "multiplication", "division", "ratio", "percentage_change"})
+_SAME_UNIT_DERIVED_OPS = frozenset({"addition", "subtraction", "percentage_change"})
 _SCHEMA_PRESERVING_OPS = frozenset({OperationType.FILTER, OperationType.SORT, OperationType.LIMIT})
-_YEAR_OR_COUNT_ONLY_DISALLOWED_METRIC_UNITS = frozenset({"PERCENTAGE", "RATIO"})
+_PASS_THROUGH_PROVENANCE_OPS = frozenset({
+    OperationType.RANK,
+    OperationType.SORT,
+    OperationType.LIMIT,
+    OperationType.HAVING,
+})
+_DISALLOWED_SCALAR_OR_DATE_METRIC_UNITS = frozenset({"PERCENTAGE", "RATIO", "DURATION_YEARS"})
+_CALENDAR_YEAR_FIELDS = frozenset({"Publication.publication_year"})
+
+
+@dataclass(frozen=True)
+class _UnitMetadata:
+    """Resolved per-component unit/scope provenance across pass-through ops."""
+
+    count_unit: str | None = None
+    metric_unit: str | None = None
+    association_scope: str | None = None
+    conflicts: tuple[str, ...] = ()
+
+    @property
+    def has_unit(self) -> bool:
+        return self.count_unit is not None or self.metric_unit is not None
 
 
 def _infer_projected_schema(
@@ -69,12 +92,17 @@ def _infer_projected_schema(
         res: tuple[str, ...] | str | None = tuple(flds) if isinstance(flds, list) and flds else None
     elif op == OperationType.DISTINCT:
         flds = args.get("fields")
-        if isinstance(flds, list) and flds:
-            res = tuple(flds)
-        elif inputs and inputs[0] in nodes_by_id:
-            res = _infer_projected_schema(inputs[0], nodes_by_id, memo)
-        else:
+        up_schema = _infer_projected_schema(inputs[0], nodes_by_id, memo) if inputs and inputs[0] in nodes_by_id else None
+        if up_schema is None:
             res = None
+        elif isinstance(flds, list) and flds:
+            # QA2-13: Fail closed if explicit DISTINCT field was projected away upstream.
+            if isinstance(up_schema, tuple) and any(f not in up_schema for f in flds):
+                res = None
+            else:
+                res = tuple(flds)
+        else:
+            res = up_schema
     elif op in {OperationType.SCAN, OperationType.SEARCH}:
         ent = args.get("entity")
         res = f"ENTITY:{ent}" if isinstance(ent, str) and ent else None
@@ -190,8 +218,22 @@ def _upstream_produced_metrics(
         return produced
 
     if dep_op == OperationType.RANK:
+        # QA2-12: Derive rank 'value' output type strictly from actual ranking_basis (no hardcoded FLOAT).
         produced["rank"] = FieldDataType.INTEGER
-        produced["value"] = FieldDataType.FLOAT
+        rb = dep_args.get("ranking_basis")
+        dep_inputs = dep_node.get("inputs") or []
+        if isinstance(rb, str) and rb.strip():
+            up_metrics = (
+                _upstream_produced_metrics(nodes_by_id[dep_inputs[0]], nodes_by_id, memo)
+                if dep_inputs and dep_inputs[0] in nodes_by_id
+                else {}
+            )
+            if rb in up_metrics:
+                produced["value"] = up_metrics[rb]
+            else:
+                fspec, ftype, err = _resolve_field_in_context(rb, dep_ctx)
+                if not err and fspec and ftype:
+                    produced["value"] = ftype
         return produced
 
     if dep_op == OperationType.COMPUTE:
@@ -280,6 +322,72 @@ def validate_field_access(
     return fspec, ftype, []
 
 
+def _resolve_unit_metadata(
+    nid: str,
+    nodes_by_id: dict[str, dict[str, Any]],
+    memo: dict[str, _UnitMetadata] | None = None,
+) -> _UnitMetadata:
+    """QA2-16: Independently resolve (count_unit, metric_unit, association_scope) & detect conflicts.
+
+    Never drops inherited upstream components when a downstream pass-through node
+    supplies only partial metadata, and never silently overwrites conflicting values.
+    """
+    if memo is None:
+        memo = {}
+    if nid in memo:
+        return memo[nid]
+
+    node = nodes_by_id.get(nid)
+    if not node:
+        return _UnitMetadata()
+
+    op = OperationType(node["op"])
+    args = node.get("args") or {}
+    inputs = node.get("inputs") or []
+
+    local_cu = args.get("count_unit") if isinstance(args.get("count_unit"), str) else None
+    local_mu = args.get("metric_unit") if isinstance(args.get("metric_unit"), str) else None
+    local_asc = args.get("association_scope") if isinstance(args.get("association_scope"), str) else None
+
+    conflicts: list[str] = []
+    if local_cu and local_mu:
+        conflicts.append(f"Node '{nid}' specifies both count_unit '{local_cu}' and metric_unit '{local_mu}'.")
+
+    if op in _PASS_THROUGH_PROVENANCE_OPS and inputs and inputs[0] in nodes_by_id:
+        up = _resolve_unit_metadata(inputs[0], nodes_by_id, memo)
+        conflicts.extend(up.conflicts)
+        base_cu, base_mu, base_asc = up.count_unit, up.metric_unit, up.association_scope
+    else:
+        base_cu, base_mu, base_asc = None, None, None
+
+    if base_cu and local_cu and base_cu != local_cu:
+        conflicts.append(f"Conflicting count_unit on '{nid}': upstream '{base_cu}' vs local '{local_cu}'.")
+    if base_mu and local_mu and base_mu != local_mu:
+        conflicts.append(f"Conflicting metric_unit on '{nid}': upstream '{base_mu}' vs local '{local_mu}'.")
+    if base_asc and local_asc and base_asc != local_asc:
+        conflicts.append(f"Conflicting association_scope on '{nid}': upstream '{base_asc}' vs local '{local_asc}'.")
+    if (base_cu and local_mu) or (base_mu and local_cu):
+        conflicts.append(f"Conflicting unit kinds on '{nid}': cannot mix count_unit and metric_unit.")
+
+    resolved = _UnitMetadata(
+        count_unit=local_cu if local_cu is not None else base_cu,
+        metric_unit=local_mu if local_mu is not None else base_mu,
+        association_scope=local_asc if local_asc is not None else base_asc,
+        conflicts=tuple(conflicts),
+    )
+    memo[nid] = resolved
+    return resolved
+
+
+def _infer_unit_metadata(
+    nid: str,
+    nodes_by_id: dict[str, dict[str, Any]],
+) -> tuple[str | None, str | None, str | None]:
+    """Compatibility wrapper returning (count_unit, metric_unit, association_scope)."""
+    meta = _resolve_unit_metadata(nid, nodes_by_id)
+    return meta.count_unit, meta.metric_unit, meta.association_scope
+
+
 def _resolve_compute_ref(
     ref: str,
     allowed_inputs: list[str],
@@ -313,6 +421,7 @@ def validate_semantic(
     nodes_by_id = {n["id"]: n for n in raw_plan["nodes"]}
     entity_memo: dict[str, frozenset[str]] = {}
     schema_memo: dict[str, tuple[str, ...] | str | None] = {}
+    unit_memo: dict[str, _UnitMetadata] = {}
 
     for nid in topo_order:
         node = nodes_by_id[nid]
@@ -499,7 +608,14 @@ def validate_semantic(
 
         elif op == OperationType.DISTINCT:
             if args.get("fields"):
+                up_schema = _infer_projected_schema(inputs[0], nodes_by_id, schema_memo) if inputs else None
+                if up_schema is None:
+                    errors.append(f"Node '{nid}' (distinct): cannot validate explicit fields against unknown upstream schema (fail-closed).")
                 for ref in args["fields"]:
+                    if isinstance(up_schema, tuple) and ref not in up_schema:
+                        errors.append(
+                            f"Node '{nid}' (distinct): field '{ref}' is not present in upstream projected schema {list(up_schema)}."
+                        )
                     _, _, ferrs = validate_field_access(
                         ref, entity_ctx, capability="projectable", node_id=nid, op_name=op.value, caller_scope=effective_scope
                     )
@@ -570,12 +686,17 @@ def validate_semantic(
             if args.get("association_scope") is not None and args["association_scope"] not in _ASSOC_SCOPES:
                 errors.append(f"Node '{nid}' (aggregate): invalid association_scope '{args['association_scope']}'.")
             fref = args.get("field")
+            fspec = None
             ftype = None
             if fref is not None:
-                _, ftype, ferrs = validate_field_access(
+                fspec, ftype, ferrs = validate_field_access(
                     fref, entity_ctx, capability="aggregatable", node_id=nid, op_name=op.value, caller_scope=effective_scope
                 )
                 errors.extend(ferrs)
+            is_calendar_year = bool(
+                fspec is not None and f"{fspec.entity}.{fspec.logical_name}" in _CALENDAR_YEAR_FIELDS
+            )
+            is_date_field = ftype == FieldDataType.DATE
             if afn == "count_distinct" and fref is None:
                 errors.append(f"Node '{nid}' (aggregate): 'count_distinct' requires an explicit 'field'.")
             elif afn in _NUMERIC_AGG_FNS:
@@ -585,11 +706,14 @@ def validate_semantic(
                     errors.append(
                         f"Node '{nid}' (aggregate): '{afn}' requires numeric field (integer/float), got '{ftype.value}'."
                     )
-                elif mu in _YEAR_OR_COUNT_ONLY_DISALLOWED_METRIC_UNITS:
-                    errors.append(
-                        f"Node '{nid}' (aggregate): '{afn}' over a numeric field cannot use metric_unit='{mu}'; "
-                        "use SCALAR_VALUE or compute a derived ratio/percentage."
-                    )
+                elif mu in _DISALLOWED_SCALAR_OR_DATE_METRIC_UNITS:
+                    if mu == "DURATION_YEARS" and not is_calendar_year:
+                        pass
+                    else:
+                        errors.append(
+                            f"Node '{nid}' (aggregate): '{afn}' over '{fref}' cannot use metric_unit='{mu}'; "
+                            "calendar years are not durations—use SCALAR_VALUE or compute a derived ratio/percentage."
+                        )
             elif afn in _ORDERED_AGG_FNS:
                 if fref is None:
                     errors.append(f"Node '{nid}' (aggregate): '{afn}' requires an ordered 'field'.")
@@ -597,6 +721,14 @@ def validate_semantic(
                     errors.append(
                         f"Node '{nid}' (aggregate): '{afn}' requires ordered field (integer/float/date), got '{ftype.value}'."
                     )
+                elif mu in _DISALLOWED_SCALAR_OR_DATE_METRIC_UNITS:
+                    if mu == "DURATION_YEARS" and not (is_calendar_year or is_date_field):
+                        pass
+                    else:
+                        errors.append(
+                            f"Node '{nid}' (aggregate): '{afn}' over '{fref}' cannot use metric_unit='{mu}'; "
+                            "calendar years and dates are not durations—use SCALAR_VALUE or derive via compute."
+                        )
 
         elif op == OperationType.HAVING:
             field_ref = args.get("field")
@@ -668,24 +800,37 @@ def validate_semantic(
             if not cm or cm not in _COMPARISON_MODES:
                 errors.append(f"Node '{nid}' (compare): requires valid comparison_mode in {sorted(_COMPARISON_MODES)}.")
             if len(inputs) == 2:
-                la = nodes_by_id[inputs[0]]["args"]
-                ra = nodes_by_id[inputs[1]]["args"]
-                if la.get("count_unit") and ra.get("count_unit") and la["count_unit"] != ra["count_unit"]:
-                    errors.append(
-                        f"Node '{nid}' (compare): incompatible count_unit values '{la['count_unit']}' vs '{ra['count_unit']}'."
-                    )
-                if la.get("metric_unit") and ra.get("metric_unit") and la["metric_unit"] != ra["metric_unit"]:
-                    errors.append(
-                        f"Node '{nid}' (compare): incompatible metric_unit values '{la['metric_unit']}' vs '{ra['metric_unit']}'."
-                    )
-                if (
-                    la.get("association_scope")
-                    and ra.get("association_scope")
-                    and la["association_scope"] != ra["association_scope"]
-                ):
-                    errors.append(
-                        f"Node '{nid}' (compare): incompatible association_scope '{la['association_scope']}' vs '{ra['association_scope']}'."
-                    )
+                # QA2-16: Full independent per-component provenance resolution + conflict detection.
+                left_meta = _resolve_unit_metadata(inputs[0], nodes_by_id, unit_memo)
+                right_meta = _resolve_unit_metadata(inputs[1], nodes_by_id, unit_memo)
+                for c in left_meta.conflicts:
+                    errors.append(f"Node '{nid}' (compare): left input provenance conflict: {c}")
+                for c in right_meta.conflicts:
+                    errors.append(f"Node '{nid}' (compare): right input provenance conflict: {c}")
+                if not left_meta.conflicts and not right_meta.conflicts:
+                    if not left_meta.has_unit or not right_meta.has_unit:
+                        errors.append(
+                            f"Node '{nid}' (compare): both inputs must have known unit metadata (missing provenance fails closed)."
+                        )
+                    elif (left_meta.count_unit and right_meta.metric_unit) or (left_meta.metric_unit and right_meta.count_unit):
+                        errors.append(
+                            f"Node '{nid}' (compare): cannot compare a count_unit measure against a metric_unit measure."
+                        )
+                    elif left_meta.count_unit and right_meta.count_unit and left_meta.count_unit != right_meta.count_unit:
+                        errors.append(
+                            f"Node '{nid}' (compare): incompatible count_unit values '{left_meta.count_unit}' vs '{right_meta.count_unit}'."
+                        )
+                    elif left_meta.metric_unit and right_meta.metric_unit and left_meta.metric_unit != right_meta.metric_unit:
+                        errors.append(
+                            f"Node '{nid}' (compare): incompatible metric_unit values '{left_meta.metric_unit}' vs '{right_meta.metric_unit}'."
+                        )
+                    if (
+                        (left_meta.association_scope is not None or right_meta.association_scope is not None)
+                        and left_meta.association_scope != right_meta.association_scope
+                    ):
+                        errors.append(
+                            f"Node '{nid}' (compare): incompatible or missing association_scope '{left_meta.association_scope}' vs '{right_meta.association_scope}'."
+                        )
 
         elif op == OperationType.COMPUTE:
             dop = args.get("derived_op")
@@ -722,6 +867,37 @@ def validate_semantic(
                 errors.append(
                     f"Node '{nid}' (compute): binary op '{dop}' requires EXACTLY ONE of 'right_ref' or 'constant'."
                 )
+            # QA2-11: Semantic unit compatibility across two node-ref operands.
+            if left_ref and right_ref:
+                l_id = left_ref.split(".", 1)[0]
+                r_id = right_ref.split(".", 1)[0]
+                if l_id in nodes_by_id and r_id in nodes_by_id:
+                    lm = _resolve_unit_metadata(l_id, nodes_by_id, unit_memo)
+                    rm = _resolve_unit_metadata(r_id, nodes_by_id, unit_memo)
+                    for c in lm.conflicts + rm.conflicts:
+                        errors.append(f"Node '{nid}' (compute): operand provenance conflict: {c}")
+                    if not lm.conflicts and not rm.conflicts:
+                        if not lm.has_unit or not rm.has_unit:
+                            errors.append(
+                                f"Node '{nid}' (compute): cannot combine operands with unknown unit metadata."
+                            )
+                        elif dop in _SAME_UNIT_DERIVED_OPS:
+                            if (lm.count_unit and rm.metric_unit) or (lm.metric_unit and rm.count_unit):
+                                errors.append(
+                                    f"Node '{nid}' (compute): '{dop}' cannot combine count_unit and metric_unit."
+                                )
+                            elif lm.count_unit != rm.count_unit or lm.metric_unit != rm.metric_unit:
+                                errors.append(
+                                    f"Node '{nid}' (compute): '{dop}' requires matching units, got "
+                                    f"({lm.count_unit or lm.metric_unit}) vs ({rm.count_unit or rm.metric_unit})."
+                                )
+                            elif (
+                                (lm.association_scope is not None or rm.association_scope is not None)
+                                and lm.association_scope != rm.association_scope
+                            ):
+                                errors.append(
+                                    f"Node '{nid}' (compute): '{dop}' requires matching association_scope."
+                                )
 
         elif op == OperationType.SORT:
             fref = args.get("field")
@@ -729,6 +905,12 @@ def validate_semantic(
             if not fref:
                 errors.append(f"Node '{nid}' (sort): requires 'field' or produced metric alias.")
             else:
+                if fref not in upstream_metrics and inputs:
+                    up_schema = _infer_projected_schema(inputs[0], nodes_by_id, schema_memo)
+                    if isinstance(up_schema, tuple) and fref not in up_schema:
+                        errors.append(
+                            f"Node '{nid}' (sort): field '{fref}' is not present in upstream projected schema {list(up_schema)}."
+                        )
                 _, _, ferrs = validate_field_access(
                     fref,
                     entity_ctx,

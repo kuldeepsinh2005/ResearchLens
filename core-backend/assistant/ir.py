@@ -150,7 +150,7 @@ OPERATION_SPECS: dict[OperationType, OperationSpec] = {
     ),
     OperationType.COMPUTE: OperationSpec(
         OperationType.COMPUTE,
-        frozenset({ResultType.AGGREGATE_RESULT, ResultType.SCALAR_RESULT, ResultType.GROUPED_RESULT, ResultType.COMPARISON_RESULT}),
+        frozenset({ResultType.AGGREGATE_RESULT, ResultType.SCALAR_RESULT, ResultType.GROUPED_RESULT}),
         ResultType.SCALAR_RESULT,
         1,
         2,
