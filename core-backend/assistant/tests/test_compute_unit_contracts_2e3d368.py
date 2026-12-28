@@ -351,3 +351,106 @@ class TestComputeUnitContracts(SimpleTestCase):
                 _n("n3", "having", ["n2"], "GroupedResult", field="count", predicate_op="gte", value=1, association_scope="RAW_LISTED_ALL"),
                 _n("n4", "compute", ["n3"], "ScalarResult", derived_op="multiplication", left_ref="n3.count", constant=2, metric_unit="UNIQUE_PUBLICATIONS"),
             ]))
+
+    # --- F. Multiplication MetricUnit & symmetry compatibility (post-c376316) ---
+    def test_multiplication_metric_unit_preservation_positive_cases(self):
+        scan = _n("n1", "scan", [], "EntitySet", entity="Publication")
+        dur = _n("n2", "aggregate", ["n1"], "AggregateResult", metric_unit="DURATION_YEARS")
+        scl = _n("n3", "aggregate", ["n1"], "AggregateResult", metric_unit="SCALAR_VALUE", aggregate_fn="average", field="publication_year")
+        scl2 = _n("n3", "aggregate", ["n1"], "AggregateResult", metric_unit="SCALAR_VALUE", aggregate_fn="maximum", field="publication_year")
+        cnt = _n("n2", "aggregate", ["n1"], "AggregateResult", count_unit="FACULTY_ASSOCIATIONS", association_scope="APPROVED_FACULTY")
+
+        # DURATION_YEARS * SCALAR_VALUE -> DURATION_YEARS (both orders)
+        compile_plan(_plan([
+            scan, dur, scl,
+            _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref="n2.duration_years", right_ref="n3.average", metric_unit="DURATION_YEARS"),
+        ]))
+        compile_plan(_plan([
+            scan, dur, scl,
+            _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref="n3.average", right_ref="n2.duration_years", metric_unit="DURATION_YEARS"),
+        ]))
+
+        # SCALAR_VALUE * SCALAR_VALUE -> SCALAR_VALUE
+        compile_plan(_plan([
+            scan, scl2,
+            _n("n2", "aggregate", ["n1"], "AggregateResult", metric_unit="SCALAR_VALUE", aggregate_fn="average", field="publication_year"),
+            _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref="n2.average", right_ref="n3.maximum", metric_unit="SCALAR_VALUE"),
+        ]))
+
+        # CountUnit * SCALAR_VALUE -> CountUnit (both orders; dimensionless scalar requires no scope)
+        compile_plan(_plan([
+            scan, cnt, scl,
+            _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref="n2.count", right_ref="n3.average", metric_unit="FACULTY_ASSOCIATIONS"),
+        ]))
+        compile_plan(_plan([
+            scan, cnt, scl,
+            _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref="n3.average", right_ref="n2.count", metric_unit="FACULTY_ASSOCIATIONS"),
+        ]))
+
+    def test_multiplication_metric_unit_preservation_negative_cases(self):
+        scan = _n("n1", "scan", [], "EntitySet", entity="Publication")
+        dur = _n("n2", "aggregate", ["n1"], "AggregateResult", metric_unit="DURATION_YEARS")
+        dur2 = _n("n3", "aggregate", ["n1"], "AggregateResult", metric_unit="DURATION_YEARS")
+        scl = _n("n3", "aggregate", ["n1"], "AggregateResult", metric_unit="SCALAR_VALUE", aggregate_fn="average", field="publication_year")
+
+        # DURATION_YEARS * SCALAR_VALUE -> SCALAR_VALUE -> REJECT
+        with self.assertRaises(QueryPlanValidationError):
+            compile_plan(_plan([
+                scan, dur, scl,
+                _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref="n2.duration_years", right_ref="n3.average", metric_unit="SCALAR_VALUE"),
+            ]))
+        # SCALAR_VALUE * DURATION_YEARS -> RATIO -> REJECT
+        with self.assertRaises(QueryPlanValidationError):
+            compile_plan(_plan([
+                scan, dur, scl,
+                _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref="n3.average", right_ref="n2.duration_years", metric_unit="RATIO"),
+            ]))
+        # SCALAR_VALUE * DURATION_YEARS -> SCALAR_VALUE -> REJECT (symmetric check)
+        with self.assertRaises(QueryPlanValidationError):
+            compile_plan(_plan([
+                scan, dur, scl,
+                _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref="n3.average", right_ref="n2.duration_years", metric_unit="SCALAR_VALUE"),
+            ]))
+        # DURATION_YEARS * SCALAR_VALUE -> unsupported output MetricUnit (PERCENTAGE) -> REJECT
+        with self.assertRaises(QueryPlanValidationError):
+            compile_plan(_plan([
+                scan, dur, scl,
+                _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref="n2.duration_years", right_ref="n3.average", metric_unit="PERCENTAGE"),
+            ]))
+        # SCALAR_VALUE * SCALAR_VALUE -> unsupported non-dimensionless output (DURATION_YEARS) -> REJECT
+        with self.assertRaises(QueryPlanValidationError):
+            compile_plan(_plan([
+                scan,
+                _n("n2", "aggregate", ["n1"], "AggregateResult", metric_unit="SCALAR_VALUE", aggregate_fn="average", field="publication_year"),
+                _n("n3", "aggregate", ["n1"], "AggregateResult", metric_unit="SCALAR_VALUE", aggregate_fn="maximum", field="publication_year"),
+                _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref="n2.average", right_ref="n3.maximum", metric_unit="DURATION_YEARS"),
+            ]))
+        # Two non-dimensionless MetricUnits (DURATION_YEARS * DURATION_YEARS) -> REJECT
+        with self.assertRaises(QueryPlanValidationError):
+            compile_plan(_plan([
+                scan, dur, dur2,
+                _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref="n2.duration_years", right_ref="n3.duration_years", metric_unit="DURATION_YEARS"),
+            ]))
+        # Missing mandatory association scope on CountUnit (both operand orders) -> REJECT
+        cnt_unscoped = _n("n2", "aggregate", ["n1"], "AggregateResult", count_unit="FACULTY_ASSOCIATIONS")
+        for l_ref, r_ref in (("n2.count", "n3.average"), ("n3.average", "n2.count")):
+            with self.assertRaises(QueryPlanValidationError, msg=f"unscoped/{l_ref}*{r_ref}"):
+                compile_plan(_plan([
+                    scan, cnt_unscoped, scl,
+                    _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref=l_ref, right_ref=r_ref, metric_unit="FACULTY_ASSOCIATIONS"),
+                ]))
+        # Conflicting non-null association scopes on MetricUnit * MetricUnit (both orders) -> REJECT
+        dur_app = _n("n2", "aggregate", ["n1"], "AggregateResult", metric_unit="DURATION_YEARS", association_scope="APPROVED_FACULTY")
+        scl_raw = _n("n3", "aggregate", ["n1"], "AggregateResult", metric_unit="SCALAR_VALUE", aggregate_fn="average", field="publication_year", association_scope="RAW_LISTED_ALL")
+        for l_ref, r_ref in (("n2.duration_years", "n3.average"), ("n3.average", "n2.duration_years")):
+            with self.assertRaises(QueryPlanValidationError, msg=f"conflict/{l_ref}*{r_ref}"):
+                compile_plan(_plan([
+                    scan, dur_app, scl_raw,
+                    _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref=l_ref, right_ref=r_ref, metric_unit="DURATION_YEARS"),
+                ]))
+        # Missing output metric_unit on DURATION_YEARS * SCALAR_VALUE -> REJECT
+        with self.assertRaises(QueryPlanValidationError):
+            compile_plan(_plan([
+                scan, dur, scl,
+                _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref="n2.duration_years", right_ref="n3.average"),
+            ]))

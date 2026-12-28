@@ -1023,12 +1023,14 @@ def validate_semantic(
                                         f"Node '{nid}' (compute): '{dop}' requires output metric_unit='{op_unit}', got '{out_mu}'."
                                     )
                         elif dop == "multiplication":
+                            l_dim = lm.metric_unit in _DIMENSIONLESS_METRIC_UNITS
+                            r_dim = rm.metric_unit in _DIMENSIONLESS_METRIC_UNITS
                             if lm.count_unit and rm.count_unit:
                                 errors.append(
                                     f"Node '{nid}' (compute): 'multiplication' cannot multiply two count_unit measures "
                                     f"('{lm.count_unit}' * '{rm.count_unit}'); use a scalar constant or dimensionless factor."
                                 )
-                            elif not (lm.metric_unit in _DIMENSIONLESS_METRIC_UNITS or rm.metric_unit in _DIMENSIONLESS_METRIC_UNITS):
+                            elif not (l_dim or r_dim):
                                 errors.append(
                                     f"Node '{nid}' (compute): 'multiplication' requires at least one dimensionless metric_unit operand."
                                 )
@@ -1051,10 +1053,28 @@ def validate_semantic(
                                             f"Node '{nid}' (compute): 'multiplication' of count_unit '{count_meta.count_unit}' "
                                             f"by dimensionless scalar requires metric_unit='{count_meta.count_unit}', got '{out_mu}'."
                                         )
-                                elif has_valid_out_mu and out_mu not in _DIMENSIONLESS_METRIC_UNITS:
-                                    errors.append(
-                                        f"Node '{nid}' (compute): dimensionless 'multiplication' requires metric_unit in {sorted(_DIMENSIONLESS_METRIC_UNITS)}, got '{out_mu}'."
-                                    )
+                                else:
+                                    if (
+                                        lm.association_scope is not None
+                                        and rm.association_scope is not None
+                                        and lm.association_scope != rm.association_scope
+                                    ):
+                                        errors.append(
+                                            f"Node '{nid}' (compute): conflicting association_scope '{lm.association_scope}' vs '{rm.association_scope}'."
+                                        )
+                                    if l_dim and r_dim:
+                                        if has_valid_out_mu and out_mu not in _DIMENSIONLESS_METRIC_UNITS:
+                                            errors.append(
+                                                f"Node '{nid}' (compute): dimensionless 'multiplication' requires metric_unit in {sorted(_DIMENSIONLESS_METRIC_UNITS)}, got '{out_mu}'."
+                                            )
+                                    else:
+                                        # Non-dimensionless MetricUnit X * dimensionless MetricUnit -> preserve X.
+                                        nondim_meta = lm if not l_dim else rm
+                                        if has_valid_out_mu and out_mu != nondim_meta.metric_unit:
+                                            errors.append(
+                                                f"Node '{nid}' (compute): 'multiplication' of metric_unit '{nondim_meta.metric_unit}' "
+                                                f"by dimensionless operand requires metric_unit='{nondim_meta.metric_unit}', got '{out_mu}'."
+                                            )
                         elif dop == "division":
                             same_count = bool(lm.count_unit and rm.count_unit and lm.count_unit == rm.count_unit)
                             same_metric = bool(lm.metric_unit and rm.metric_unit and lm.metric_unit == rm.metric_unit)

@@ -110,7 +110,11 @@
    - **Two node references (`left_ref` + `right_ref`):**
      - `addition` / `subtraction`: matching known units (never count vs metric) + `_validate_scope_pair()`; `metric_unit` must equal the operand unit.
      - `percentage_change`: matching known units (never count vs metric) + `_validate_scope_pair()`; `metric_unit` must be `PERCENTAGE`.
-     - `multiplication`: rejects multiplying two `count_unit` measures; requires at least one dimensionless `metric_unit` (`SCALAR_VALUE`, `RATIO`, `PERCENTAGE`); validates mandatory scope on the count operand (`_validate_single_scope()`) without forcing scope on dimensionless scalars, while rejecting conflicting non-null scopes; `metric_unit` must equal the count unit (or be dimensionless when both operands are dimensionless).
+     - `multiplication` (symmetric, all unlisted pairs fail closed):
+       - `CountUnit` X × dimensionless `MetricUnit` (or reversed) → `metric_unit` equals X; validates mandatory scope on the count operand (`_validate_single_scope()`) without forcing scope on dimensionless scalars, while rejecting conflicting non-null scopes.
+       - Dimensionless `MetricUnit` × dimensionless `MetricUnit` (`SCALAR_VALUE`, `RATIO`, `PERCENTAGE`) → `metric_unit` must be in `_DIMENSIONLESS_METRIC_UNITS`; rejects conflicting non-null scopes.
+       - Non-dimensionless `MetricUnit` X × dimensionless `MetricUnit` (or reversed) → `metric_unit` must equal X; does not require scope on dimensionless scalars, while rejecting conflicting non-null scopes.
+       - Two `CountUnit`s, `CountUnit` × non-dimensionless `MetricUnit`, or two non-dimensionless `MetricUnit`s → **rejected (fail closed)**.
      - `division` (complete matrix, all unlisted pairs fail closed):
        - Same `CountUnit` / same `CountUnit` → `metric_unit` in `{RATIO, PERCENTAGE}`; `_validate_scope_pair()`.
        - Same `MetricUnit` / same `MetricUnit` → `metric_unit` in `{RATIO, PERCENTAGE}`; `_validate_scope_pair()`.
