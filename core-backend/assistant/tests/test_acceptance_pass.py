@@ -28,8 +28,11 @@ class TestQA2FinalAcceptance(SimpleTestCase):
         ]
         # right_ref only -> OK
         compile_plan(_plan(base + [_n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="ratio", left_ref="n2.count", right_ref="n3.count", metric_unit="RATIO")]))
-        # constant only -> OK
-        compile_plan(_plan(base[:2] + [_n("n4", "compute", ["n2"], "ScalarResult", derived_op="ratio", left_ref="n2.count", constant=10, metric_unit="RATIO")]))
+        # constant only -> OK (for supported constant-based op; constant-based ratio is explicitly rejected)
+        compile_plan(_plan(base[:2] + [_n("n4", "compute", ["n2"], "ScalarResult", derived_op="division", left_ref="n2.count", constant=10, metric_unit="UNIQUE_PUBLICATIONS")]))
+        # constant-based ratio -> REJECT (QA2-FINAL-12)
+        with self.assertRaises(QueryPlanValidationError):
+            compile_plan(_plan(base[:2] + [_n("n4", "compute", ["n2"], "ScalarResult", derived_op="ratio", left_ref="n2.count", constant=10, metric_unit="RATIO")]))
         # BOTH right_ref and constant -> REJECT
         with self.assertRaises(QueryPlanValidationError):
             compile_plan(_plan(base + [_n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="ratio", left_ref="n2.count", right_ref="n3.count", constant=10, metric_unit="RATIO")]))

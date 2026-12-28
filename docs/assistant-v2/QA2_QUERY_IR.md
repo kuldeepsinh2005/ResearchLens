@@ -83,7 +83,7 @@
 | `having` | `field` (or produced alias), `predicate_op` | `value` | `GroupedResult`, `AggregateResult` | `GroupedResult` | Resolves exact upstream alias & derived type (`INTEGER`/`FLOAT`/`DATE`) |
 | `rank` | `ranking_basis` | `secondary_sort`, `requested_k`, `include_ties` | `GroupedResult`, `AggregateResult`, `RecordSet`, `EntitySet` | `RankedResult` | `sortable` or produced alias; `requested_k >= 1` |
 | `compare` | `comparison_mode` | — | 2× (`AggregateResult` / `ScalarResult` / `GroupedResult` / `RankedResult`) | `ComparisonResult` | Compatible units & association scopes |
-| `compute` | `derived_op`, `left_ref` | `right_ref`, `constant`, `metric_unit` | 1–2× (`AggregateResult` / `ScalarResult` / `GroupedResult`) | `ScalarResult` | `metric_unit` only; binary ops require **exactly one** of `right_ref` or numeric non-bool `constant`; `ComparisonResult` excluded |
+| `compute` | `derived_op`, `left_ref`, `metric_unit` | `right_ref`, `constant` | 1–2× (`AggregateResult` / `ScalarResult` / `GroupedResult`) | `ScalarResult` | Explicit `metric_unit` mandatory for all 6 ops (`count_unit` rejected); binary ops require **exactly one** of `right_ref` or numeric non-bool `constant`; `ComparisonResult` excluded |
 | `sort` | `field` (or produced alias) | `descending` | `EntitySet`, `RecordSet`, `RelationshipSet`, `GroupedResult`, `RankedResult` | `RecordSet` | `sortable` or produced alias; visibility enforced |
 | `limit` | `limit` | — | `EntitySet`, `RecordSet`, `RelationshipSet`, `RankedResult`, `GroupedResult` | `RecordSet` | Strict integer `>= 1` |
 | `get_details` | — | `fields`, `limit` | `EntitySet`, `RecordSet`, `RelationshipSet`, `RankedResult`, `ResolutionResult` | `RecordSet` | Per-field `projectable` + visibility; `limit` in `1..20` |
@@ -106,12 +106,23 @@
 5. **Association-scope policy (QA2-FINAL-02)**: `FACULTY_ASSOCIATIONS`, `COLLABORATION_PAIRS`, and `SHARED_PUBLICATIONS` require explicit matching `association_scope` in `compare`/`compute`. `UNIQUE_PUBLICATIONS`, `LISTED_AUTHOR_SLOTS`, `DISTINCT_AUTHORS`, `FACULTY_MEMBERS`, and `EXTERNAL_AUTHORS` are scope-optional (but must match when supplied).
 6. **RANK output type preservation (QA2-12)**: `rank` derives its `value` alias type strictly from `ranking_basis` (preserving `INTEGER`, `DATE`, `FLOAT`, etc.; omitting `value` if unresolved).
 7. **DISTINCT & SORT schema validation (QA2-13, QA2-FINAL-04)**: Explicit `DISTINCT` fields and non-alias `SORT` fields must exist in the upstream propagated schema; unknown upstream schema (`None`) fails closed.
-8. **COMPUTE semantic & output-unit contracts (QA2-11, QA2-15, QA2-FINAL-05/07/08)**: `ComparisonResult` is excluded from `OPERATION_SPECS[COMPUTE].accepted_inputs`. Binary ops require **exactly one** of `right_ref` or non-bool numeric `constant`.
-   - `addition` / `subtraction`: matching known units + `_validate_scope_pair()`; output `metric_unit` (if supplied) must match operand unit.
-   - `percentage_change`: matching known units + `_validate_scope_pair()`; output `metric_unit` (if supplied) must be `PERCENTAGE`.
-   - `ratio`: `_validate_scope_pair()`; output `metric_unit` (if supplied) must be `RATIO`.
-   - `multiplication`: rejects multiplying two `count_unit` measures; validates mandatory scope on the count operand (`_validate_single_scope`) without requiring scope on dimensionless scalars/constants; output `metric_unit` (if supplied) must match the count unit (or dimensionless set).
-   - `division`: `_validate_scope_pair()`; same-unit division allows `RATIO`/`PERCENTAGE`; count-by-dimensionless retains the count unit.
+8. **COMPUTE semantic & output-unit contracts (QA2-11, QA2-15, QA2-FINAL-05/07/08/10/11/12/13)**: `ComparisonResult` is excluded from `OPERATION_SPECS[COMPUTE].accepted_inputs`. Explicit `metric_unit` is **mandatory** for all 6 `derived_op` values (`addition`, `subtraction`, `multiplication`, `division`, `ratio`, `percentage_change`); missing or invalid `metric_unit` fails closed. Binary ops require **exactly one** of `right_ref` or non-bool numeric `constant`. Missing or conflicting upstream provenance fails closed.
+   - **Two node references (`left_ref` + `right_ref`):**
+     - `addition` / `subtraction`: matching known units (never count vs metric) + `_validate_scope_pair()`; `metric_unit` must equal the operand unit.
+     - `percentage_change`: matching known units (never count vs metric) + `_validate_scope_pair()`; `metric_unit` must be `PERCENTAGE`.
+     - `multiplication`: rejects multiplying two `count_unit` measures; requires at least one dimensionless `metric_unit` (`SCALAR_VALUE`, `RATIO`, `PERCENTAGE`); validates mandatory scope on the count operand (`_validate_single_scope()`) without forcing scope on dimensionless scalars, while rejecting conflicting non-null scopes; `metric_unit` must equal the count unit (or be dimensionless when both operands are dimensionless).
+     - `division` (complete matrix, all unlisted pairs fail closed):
+       - Same `CountUnit` / same `CountUnit` → `metric_unit` in `{RATIO, PERCENTAGE}`; `_validate_scope_pair()`.
+       - Same `MetricUnit` / same `MetricUnit` → `metric_unit` in `{RATIO, PERCENTAGE}`; `_validate_scope_pair()`.
+       - `CountUnit` / dimensionless `MetricUnit` (`SCALAR_VALUE`, `RATIO`, `PERCENTAGE`) → `metric_unit` equals the `CountUnit`; `_validate_single_scope(left)` + reject conflicting non-null `right.association_scope`.
+       - Dimensionless `MetricUnit` / `CountUnit`, different `CountUnit`s, `CountUnit` / non-dimensionless `MetricUnit`, different `MetricUnit`s, non-dimensionless `MetricUnit` / `CountUnit` → **rejected (fail closed)**.
+     - `ratio` (complete matrix, all unlisted pairs fail closed):
+       - Same `CountUnit` / same `CountUnit` → `metric_unit="RATIO"`; `_validate_scope_pair()`.
+       - Same `MetricUnit` / same `MetricUnit` → `metric_unit="RATIO"`; `_validate_scope_pair()`.
+       - Different `CountUnit`s, different `MetricUnit`s, `CountUnit` vs `MetricUnit`, missing/conflicting provenance → **rejected (fail closed)** even when `metric_unit="RATIO"`.
+   - **Constant-based (`left_ref` + numeric non-bool `constant`):**
+     - `addition` / `subtraction` / `multiplication` / `division`: requires known, non-conflicting `left_ref` provenance, `_validate_single_scope(left)`, and `metric_unit` equal to the operand's unit (`left.count_unit or left.metric_unit`). Zero-denominator handling for `division` remains a QA-3 runtime responsibility.
+     - `ratio` / `percentage_change`: **explicitly rejected (fail closed)** because a numeric constant carries no unit provenance or comparison baseline.
    - `left_ref`/`right_ref` are also checked by `security.py` against SQL/ORM/call syntax.
 9. **COMPARE provenance resolution (QA2-16, QA2-FINAL-03/09)**: `_resolve_unit_metadata()` resolves `count_unit`, `metric_unit`, and `association_scope` **independently** across pass-through ops (`rank`, `sort`, `limit`, `having`), preserving inherited components and rejecting conflicts, missing units, count-vs-metric comparisons, and mismatched/missing required scopes. End-to-end 8-node chain `SCAN -> AGGREGATE A -> HAVING -> LIMIT -> SORT -> RANK -> COMPARE <- AGGREGATE B` verified via `compile_plan()`.
 

@@ -60,7 +60,7 @@ class TestSemanticValidation(SimpleTestCase):
                 {"id": "n2", "op": "filter", "inputs": ["n1"], "output_type": "RecordSet", "args": {"field": "publication_year", "predicate_op": "eq", "value": 2024}},
                 {"id": "n3", "op": "aggregate", "inputs": ["n2"], "output_type": "AggregateResult", "args": {"count_unit": "UNIQUE_PUBLICATIONS"}},
                 {"id": "n4", "op": "aggregate", "inputs": ["n1"], "output_type": "AggregateResult", "args": {"count_unit": "UNIQUE_PUBLICATIONS"}},
-                {"id": "n5", "op": "compute", "inputs": ["n3", "n4"], "output_type": "ScalarResult", "args": {"derived_op": "percentage_change", "left_ref": "n3", "right_ref": "n4"}},
+                {"id": "n5", "op": "compute", "inputs": ["n3", "n4"], "output_type": "ScalarResult", "args": {"derived_op": "percentage_change", "left_ref": "n3", "right_ref": "n4", "metric_unit": "PERCENTAGE"}},
             ],
         })
         self.assertEqual(plan.nodes[-1].args["derived_op"], "percentage_change")

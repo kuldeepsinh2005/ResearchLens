@@ -912,10 +912,16 @@ def validate_semantic(
 
         elif op == OperationType.COMPUTE:
             dop = args.get("derived_op")
+            out_mu = args.get("metric_unit")
             if dop not in _DERIVED_OPS:
                 errors.append(f"Node '{nid}' (compute): invalid derived_op {dop!r}.")
-            if args.get("metric_unit") is not None and args["metric_unit"] not in _METRIC_UNITS:
-                errors.append(f"Node '{nid}' (compute): invalid metric_unit '{args['metric_unit']}'.")
+            if out_mu is None:
+                # QA2-FINAL-10: Explicit output metric_unit is mandatory for all 6 derived ops.
+                errors.append(
+                    f"Node '{nid}' (compute): '{dop}' requires explicit 'metric_unit'."
+                )
+            elif out_mu not in _METRIC_UNITS:
+                errors.append(f"Node '{nid}' (compute): invalid metric_unit '{out_mu}'.")
             if args.get("count_unit") is not None:
                 errors.append(
                     f"Node '{nid}' (compute): use 'metric_unit' (not 'count_unit') for derived compute results."
@@ -945,9 +951,9 @@ def validate_semantic(
                 errors.append(
                     f"Node '{nid}' (compute): binary op '{dop}' requires EXACTLY ONE of 'right_ref' or 'constant'."
                 )
-            # QA2-FINAL-08: Explicit conservative output-unit compatibility for all 6 derived ops.
-            out_mu = args.get("metric_unit")
-            if out_mu is not None and out_mu in _METRIC_UNITS:
+            # QA2-FINAL-08 & QA2-FINAL-10: Explicit conservative output-unit compatibility for all 6 derived ops.
+            has_valid_out_mu = out_mu is not None and out_mu in _METRIC_UNITS
+            if has_valid_out_mu:
                 if dop == "percentage_change" and out_mu != "PERCENTAGE":
                     errors.append(
                         f"Node '{nid}' (compute): 'percentage_change' requires metric_unit='PERCENTAGE', got '{out_mu}'."
@@ -957,24 +963,35 @@ def validate_semantic(
                         f"Node '{nid}' (compute): 'ratio' requires metric_unit='RATIO', got '{out_mu}'."
                     )
 
-            # QA2-FINAL-07 & QA2-FINAL-08: Scope & output-unit validation for constant-based compute ops.
+            # QA2-FINAL-07, QA2-FINAL-08, QA2-FINAL-12 & QA2-FINAL-13: Scope & output-unit validation for constant-based compute ops.
             if left_ref and const_val is not None and right_ref is None:
+                if dop in {"ratio", "percentage_change"}:
+                    errors.append(
+                        f"Node '{nid}' (compute): constant-based '{dop}' is not supported because a numeric constant "
+                        "carries no unit provenance; supply two compatible node references."
+                    )
                 l_id = left_ref.split(".", 1)[0]
                 if l_id in nodes_by_id:
                     lm = _resolve_unit_metadata(l_id, nodes_by_id, unit_memo)
                     for c in lm.conflicts:
                         errors.append(f"Node '{nid}' (compute): operand provenance conflict: {c}")
                     if not lm.conflicts:
-                        if dop == "multiplication":
-                            errors.extend(_validate_single_scope(lm, node_id=nid, op_label="compute", side_name="left"))
-                        if out_mu is not None and lm.has_unit:
-                            l_unit = lm.count_unit or lm.metric_unit
-                            if dop in {"addition", "subtraction", "multiplication", "division"} and out_mu != l_unit:
-                                errors.append(
-                                    f"Node '{nid}' (compute): '{dop}' with constant requires output metric_unit='{l_unit}', got '{out_mu}'."
-                                )
+                        if not lm.has_unit:
+                            errors.append(
+                                f"Node '{nid}' (compute): cannot combine operand with unknown unit metadata."
+                            )
+                        else:
+                            if dop in {"addition", "subtraction", "multiplication", "division"}:
+                                errors.extend(_validate_single_scope(lm, node_id=nid, op_label="compute", side_name="left"))
+                                if has_valid_out_mu:
+                                    l_unit = lm.count_unit or lm.metric_unit
+                                    if out_mu != l_unit:
+                                        errors.append(
+                                            f"Node '{nid}' (compute): '{dop}' with constant requires output metric_unit='{l_unit}', got '{out_mu}'."
+                                        )
 
-            # QA2-11, QA2-FINAL-07 & QA2-FINAL-08: Semantic unit, scope & output-unit compatibility across two node refs.
+            # QA2-11, QA2-FINAL-07, QA2-FINAL-08, QA2-FINAL-11 & QA2-FINAL-12:
+            # Semantic unit, scope & output-unit compatibility across two node refs.
             if left_ref and right_ref:
                 l_id = left_ref.split(".", 1)[0]
                 r_id = right_ref.split(".", 1)[0]
@@ -1001,7 +1018,7 @@ def validate_semantic(
                             else:
                                 errors.extend(_validate_scope_pair(lm, rm, node_id=nid, op_label="compute"))
                                 op_unit = lm.count_unit or lm.metric_unit
-                                if dop in {"addition", "subtraction"} and out_mu is not None and out_mu != op_unit:
+                                if dop in {"addition", "subtraction"} and has_valid_out_mu and out_mu != op_unit:
                                     errors.append(
                                         f"Node '{nid}' (compute): '{dop}' requires output metric_unit='{op_unit}', got '{out_mu}'."
                                     )
@@ -1029,30 +1046,55 @@ def validate_semantic(
                                         errors.append(
                                             f"Node '{nid}' (compute): conflicting association_scope '{count_meta.association_scope}' vs '{dim_meta.association_scope}'."
                                         )
-                                    if out_mu is not None and out_mu != count_meta.count_unit:
+                                    if has_valid_out_mu and out_mu != count_meta.count_unit:
                                         errors.append(
                                             f"Node '{nid}' (compute): 'multiplication' of count_unit '{count_meta.count_unit}' "
                                             f"by dimensionless scalar requires metric_unit='{count_meta.count_unit}', got '{out_mu}'."
                                         )
-                                elif out_mu is not None and out_mu not in _DIMENSIONLESS_METRIC_UNITS:
+                                elif has_valid_out_mu and out_mu not in _DIMENSIONLESS_METRIC_UNITS:
                                     errors.append(
                                         f"Node '{nid}' (compute): dimensionless 'multiplication' requires metric_unit in {sorted(_DIMENSIONLESS_METRIC_UNITS)}, got '{out_mu}'."
                                     )
-                        elif dop in {"division", "ratio"}:
-                            errors.extend(_validate_scope_pair(lm, rm, node_id=nid, op_label="compute"))
-                            if dop == "division" and out_mu is not None:
-                                if (lm.count_unit and rm.count_unit and lm.count_unit == rm.count_unit) or (
-                                    lm.metric_unit and rm.metric_unit and lm.metric_unit == rm.metric_unit
-                                ):
-                                    if out_mu not in {"RATIO", "PERCENTAGE"}:
-                                        errors.append(
-                                            f"Node '{nid}' (compute): same-unit 'division' produces RATIO or PERCENTAGE, got '{out_mu}'."
-                                        )
-                                elif lm.count_unit and rm.metric_unit in _DIMENSIONLESS_METRIC_UNITS:
-                                    if out_mu != lm.count_unit:
-                                        errors.append(
-                                            f"Node '{nid}' (compute): 'division' of '{lm.count_unit}' by dimensionless operand requires metric_unit='{lm.count_unit}', got '{out_mu}'."
-                                        )
+                        elif dop == "division":
+                            same_count = bool(lm.count_unit and rm.count_unit and lm.count_unit == rm.count_unit)
+                            same_metric = bool(lm.metric_unit and rm.metric_unit and lm.metric_unit == rm.metric_unit)
+                            count_by_dim = bool(lm.count_unit and rm.metric_unit in _DIMENSIONLESS_METRIC_UNITS)
+                            if same_count or same_metric:
+                                errors.extend(_validate_scope_pair(lm, rm, node_id=nid, op_label="compute"))
+                                if has_valid_out_mu and out_mu not in {"RATIO", "PERCENTAGE"}:
+                                    errors.append(
+                                        f"Node '{nid}' (compute): same-unit 'division' produces RATIO or PERCENTAGE, got '{out_mu}'."
+                                    )
+                            elif count_by_dim:
+                                errors.extend(_validate_single_scope(lm, node_id=nid, op_label="compute", side_name="left"))
+                                if rm.association_scope is not None and rm.association_scope != lm.association_scope:
+                                    errors.append(
+                                        f"Node '{nid}' (compute): conflicting association_scope '{lm.association_scope}' vs '{rm.association_scope}'."
+                                    )
+                                if has_valid_out_mu and out_mu != lm.count_unit:
+                                    errors.append(
+                                        f"Node '{nid}' (compute): 'division' of '{lm.count_unit}' by dimensionless operand requires metric_unit='{lm.count_unit}', got '{out_mu}'."
+                                    )
+                            else:
+                                errors.append(
+                                    f"Node '{nid}' (compute): unsupported 'division' operand combination "
+                                    f"({lm.count_unit or lm.metric_unit}) / ({rm.count_unit or rm.metric_unit}) (fail-closed)."
+                                )
+                        elif dop == "ratio":
+                            same_count = bool(lm.count_unit and rm.count_unit and lm.count_unit == rm.count_unit)
+                            same_metric = bool(lm.metric_unit and rm.metric_unit and lm.metric_unit == rm.metric_unit)
+                            if same_count or same_metric:
+                                errors.extend(_validate_scope_pair(lm, rm, node_id=nid, op_label="compute"))
+                            elif (lm.count_unit and rm.metric_unit) or (lm.metric_unit and rm.count_unit):
+                                errors.append(
+                                    f"Node '{nid}' (compute): 'ratio' cannot combine count_unit and metric_unit "
+                                    f"({lm.count_unit or lm.metric_unit} vs {rm.count_unit or rm.metric_unit})."
+                                )
+                            else:
+                                errors.append(
+                                    f"Node '{nid}' (compute): 'ratio' requires matching units, got "
+                                    f"({lm.count_unit or lm.metric_unit}) vs ({rm.count_unit or rm.metric_unit})."
+                                )
 
         elif op == OperationType.SORT:
             fref = args.get("field")
