@@ -1,8 +1,10 @@
-"""Layer 2 — Internal typed declarative Query IR DAG contracts."""
+"""Layer 2 — Deeply immutable typed declarative Query IR DAG contracts."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any
 
 from .types import (
@@ -11,6 +13,30 @@ from .types import (
     OperationType,
     ResultType,
 )
+
+
+def deep_freeze(value: Any) -> Any:
+    """Recursively freeze dicts/lists/sets so compiled QueryPlans cannot be mutated."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: deep_freeze(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(deep_freeze(v) for v in value)
+    if isinstance(value, tuple):
+        return tuple(deep_freeze(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(deep_freeze(v) for v in value)
+    return value
+
+
+def deep_thaw(value: Any) -> Any:
+    """Convert deeply frozen IR containers back into plain JSON-serializable structures."""
+    if isinstance(value, Mapping):
+        return {k: deep_thaw(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [deep_thaw(v) for v in value]
+    if isinstance(value, frozenset):
+        return [deep_thaw(v) for v in value]
+    return value
 
 
 @dataclass(frozen=True)
@@ -23,6 +49,11 @@ class OperationSpec:
     min_inputs: int = 0
     max_inputs: int = 1
     requires_factual_inputs: bool = True
+    allowed_output_types: frozenset[ResultType] = frozenset()
+
+    def __post_init__(self) -> None:
+        if not self.allowed_output_types:
+            object.__setattr__(self, "allowed_output_types", frozenset({self.output_type}))
 
 
 OPERATION_SPECS: dict[OperationType, OperationSpec] = {
@@ -36,6 +67,7 @@ OPERATION_SPECS: dict[OperationType, OperationSpec] = {
         0,
         1,
         False,
+        allowed_output_types=frozenset({ResultType.ENTITY_SET, ResultType.SUGGESTION_SET}),
     ),
     # Relational (7)
     OperationType.FILTER: OperationSpec(
@@ -159,20 +191,26 @@ OPERATION_SPECS: dict[OperationType, OperationSpec] = {
 
 @dataclass(frozen=True)
 class QueryNode:
-    """Immutable compiled Query IR DAG node."""
+    """Deeply immutable compiled Query IR DAG node."""
 
     node_id: str
     op_type: OperationType
     inputs: tuple[str, ...]
-    args: dict[str, Any]
+    args: Mapping[str, Any]
     input_types: tuple[ResultType, ...]
     output_type: ResultType
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "inputs", tuple(self.inputs))
+        object.__setattr__(self, "input_types", tuple(self.input_types))
+        object.__setattr__(self, "args", deep_freeze(self.args))
+        object.__setattr__(self, "metadata", deep_freeze(self.metadata))
 
 
 @dataclass(frozen=True)
 class QueryPlan:
-    """Immutable validated Layer 2 Query IR DAG."""
+    """Deeply immutable validated Layer 2 Query IR DAG."""
 
     plan_id: str
     domain_state: DomainState
@@ -180,7 +218,34 @@ class QueryPlan:
     nodes: tuple[QueryNode, ...]
     topological_order: tuple[str, ...]
     output_node_id: str
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "nodes", tuple(self.nodes))
+        object.__setattr__(self, "topological_order", tuple(self.topological_order))
+        object.__setattr__(self, "metadata", deep_freeze(self.metadata))
 
     def node_map(self) -> dict[str, QueryNode]:
         return {n.node_id: n for n in self.nodes}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "plan_id": self.plan_id,
+            "domain_state": self.domain_state.value,
+            "caller_scope": {"mode": self.caller_scope.mode},
+            "topological_order": list(self.topological_order),
+            "output_node_id": self.output_node_id,
+            "metadata": deep_thaw(self.metadata),
+            "nodes": [
+                {
+                    "id": n.node_id,
+                    "op": n.op_type.value,
+                    "inputs": list(n.inputs),
+                    "input_types": [t.value for t in n.input_types],
+                    "output_type": n.output_type.value,
+                    "args": deep_thaw(n.args),
+                    "metadata": deep_thaw(n.metadata),
+                }
+                for n in self.nodes
+            ],
+        }

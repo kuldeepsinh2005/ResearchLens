@@ -32,6 +32,10 @@ STRUCTURAL_ARG_KEYS: frozenset[str] = frozenset({
     "author_role",
     "topic_match_basis",
     "match_quality",
+    "search_mode",
+    "join_mode",
+    "comparison_mode",
+    "explain_target",
 })
 
 

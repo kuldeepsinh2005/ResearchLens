@@ -48,7 +48,24 @@
 - Enforced structurally in QA-2: `MAX_DAG_NODES = 8`, `MAX_TRAVERSAL_DEPTH = 2`, `MAX_IN_LIST_ITEMS = 50`, `MAX_GROUP_BY_FIELDS = 3`, `MAX_PROJECT_FIELDS = 20`.
 - Declarative only (enforced in QA-3 / QA-4): `MAX_REPAIR_ATTEMPTS = 1`, `MAX_INTERMEDIATE_RECORDS = 500`, `MAX_OUTPUT_PUBLICATIONS = 20`, `MAX_OUTPUT_FACULTY = 10`, `MAX_OUTPUT_TABLE_ROWS = 25`, `MAX_AGENT_ITERATIONS = 3`, `DB_STATEMENT_TIMEOUT_MS = 3000`, `OVERALL_REQUEST_TIMEOUT_S = 55.0`, `MAX_EVIDENCE_CHARS = 10000`, plus uncalibrated `PUBLICATION_VECTOR_MIN_SIMILARITY = None` and `FACULTY_VECTOR_MIN_SIMILARITY = None`.
 
-## 6. Deferred to Later Milestones
+## 6. Final Validation Corrections (Post-`409864e`)
+
+1. **Centralized field-level security (`validate_field_access`)**: Enforces capabilities (`filterable`, `projectable`, `aggregatable`, `sortable`) across all operations and blocks moderation fields (`PublicationAuthor.approval_status`, `PublicationAuthor.is_removed`) from public factual operations.
+2. **Strict nullability enforcement**: Non-nullable fields reject `is_null` and `is_not_null`; `is_blank` / `is_not_blank` apply strictly to string/text/string-list fields with no operand value.
+3. **Factual vs semantic search (`SearchMode`)**: `SEARCH` accepts `FACTUAL` (`EntitySet`) or `SEMANTIC_SUGGESTION` (`SuggestionSet`); `SuggestionSet` cannot enter any factual operation.
+4. **Complete 19-operation argument validation**: Explicit contracts added for `join`, `having`, `compare`, `sort`, `get_details`, `explain_result`, and all remaining operations.
+5. **Deep immutability (`deep_freeze` / `deep_thaw`)**: Compiled `QueryPlan` and `QueryNode` freeze nested mappings/collections via `MappingProxyType` and `tuple`.
+6. **Strict `CountUnit` vs `MetricUnit` provenance typing**: `ProvenanceEnvelope` and `MetricSpec` separate `count_unit: CountUnit | None` from `metric_unit: MetricUnit | None` and reject cross-type assignment.
+
+## 7. Final Correctness Hardening
+
+1. **Exclusive unit contract**: `MetricSpec`, `ProvenanceEnvelope`, and `aggregate` enforce mutually exclusive `count_unit` vs `metric_unit` (never both or neither on `MetricSpec`/`aggregate`).
+2. **Typed upstream aliases (`having` / `rank` / `sort`)**: `_upstream_produced_metrics()` derives actual `{alias: FieldDataType}` (incl. `FieldDataType.FLOAT` for `average`, `ratio`, `percentage`). Unproduced aliases and fractional values on integer counts are rejected.
+3. **Relationship endpoint checks**: `traverse` and `join` validate input/output entities against `RelationshipSpec.source_entity` / `target_entity` for the requested direction.
+4. **Visibility enforcement**: `validate_field_access()` enforces `FieldSpec.visibility_requirement` against trusted `CallerScope` (never read from planner JSON). Runtime row-level filtering remains deferred to QA-3.
+5. **Dataclass immutability invariant**: `QueryNode.__post_init__` and `QueryPlan.__post_init__` normalize `inputs`, `input_types`, `nodes`, and `topological_order` to `tuple` and deep-freeze `args`/`metadata`.
+
+## 8. Deferred to Later Milestones
 
 - **QA-3:** Entity resolution, Django ORM query execution, runtime timeouts/budgets, hybrid retrieval threshold calibration.
 - **QA-4:** Domain gate agent, LLM planner, adaptive orchestration, conversational replanning, v2 APIs.

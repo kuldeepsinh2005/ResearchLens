@@ -99,6 +99,13 @@ class DomainState(str, Enum):
     OUT_OF_DOMAIN = "OUT_OF_DOMAIN"
 
 
+class SearchMode(str, Enum):
+    """Explicit search mode separating factual retrieval from semantic suggestions."""
+
+    FACTUAL = "FACTUAL"
+    SEMANTIC_SUGGESTION = "SEMANTIC_SUGGESTION"
+
+
 class MatchQuality(str, Enum):
     """Match-quality tiers keeping semantic suggestions distinct from factual evidence."""
 
@@ -203,11 +210,22 @@ class CallerScope:
 
 @dataclass(frozen=True)
 class MetricSpec:
-    """Per-metric/column provenance descriptor for multi-metric results."""
+    """Per-metric/column provenance descriptor separating CountUnit from MetricUnit."""
 
     metric_name: str
-    count_unit: MetricUnit
+    count_unit: CountUnit | None = None
+    metric_unit: MetricUnit | None = None
     association_scope: AssociationScope | None = None
+
+    def __post_init__(self) -> None:
+        if (self.count_unit is None) == (self.metric_unit is None):
+            raise ValueError(
+                "MetricSpec requires EXACTLY ONE of count_unit (CountUnit) or metric_unit (MetricUnit), not both or neither."
+            )
+        if self.count_unit is not None and not isinstance(self.count_unit, CountUnit):
+            raise ValueError(f"MetricSpec.count_unit must be a CountUnit, got {type(self.count_unit).__name__}.")
+        if self.metric_unit is not None and not isinstance(self.metric_unit, MetricUnit):
+            raise ValueError(f"MetricSpec.metric_unit must be a MetricUnit, got {type(self.metric_unit).__name__}.")
 
 
 @dataclass(frozen=True)
@@ -231,7 +249,8 @@ class ProvenanceEnvelope:
     caller_scope: CallerScope = field(default_factory=CallerScope)
     source_ids: TypedSourceIds = field(default_factory=TypedSourceIds)
     applied_filters: tuple[str, ...] = ()
-    count_unit: MetricUnit | None = None
+    count_unit: CountUnit | None = None
+    metric_unit: MetricUnit | None = None
     association_scope: AssociationScope | None = None
     metrics: tuple[MetricSpec, ...] = ()
     match_quality: MatchQuality | None = None
@@ -242,6 +261,17 @@ class ProvenanceEnvelope:
     excluded_unknown_year_count: int = 0
     duration_ms: float | None = None
     notes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.count_unit is not None and self.metric_unit is not None:
+            raise ValueError(
+                "ProvenanceEnvelope must not set both count_unit and metric_unit simultaneously; "
+                "use MetricSpec entries for multi-metric provenance."
+            )
+        if self.count_unit is not None and not isinstance(self.count_unit, CountUnit):
+            raise ValueError(f"ProvenanceEnvelope.count_unit must be a CountUnit, got {type(self.count_unit).__name__}.")
+        if self.metric_unit is not None and not isinstance(self.metric_unit, MetricUnit):
+            raise ValueError(f"ProvenanceEnvelope.metric_unit must be a MetricUnit, got {type(self.metric_unit).__name__}.")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -258,11 +288,13 @@ class ProvenanceEnvelope:
             },
             "applied_filters": list(self.applied_filters),
             "count_unit": self.count_unit.value if self.count_unit else None,
+            "metric_unit": self.metric_unit.value if self.metric_unit else None,
             "association_scope": self.association_scope.value if self.association_scope else None,
             "metrics": [
                 {
                     "metric_name": m.metric_name,
-                    "count_unit": m.count_unit.value,
+                    "count_unit": m.count_unit.value if m.count_unit else None,
+                    "metric_unit": m.metric_unit.value if m.metric_unit else None,
                     "association_scope": m.association_scope.value if m.association_scope else None,
                 }
                 for m in self.metrics

@@ -47,6 +47,7 @@ class FieldSpec:
     filterable: bool
     projectable: bool
     aggregatable: bool
+    sortable: bool = True
     visibility_requirement: str = "PUBLIC"
     completeness_note: str | None = None
     granularity: str | None = None
@@ -186,6 +187,7 @@ _RAW_FIELDS: tuple[FieldSpec, ...] = (
         True,
         True,
         False,
+        sortable=False,
         completeness_note="JSON list; empty list [] is common and distinct from SQL NULL.",
     ),
     # Kept strictly distinct per repository policy
@@ -219,6 +221,7 @@ _RAW_FIELDS: tuple[FieldSpec, ...] = (
         False,  # Restricted: cannot filter/expose PENDING or REJECTED to PUBLIC callers
         False,
         False,
+        sortable=False,
         visibility_requirement="PUBLIC_APPROVED_ONLY",
         enum_values=APPROVAL_STATUS_CHOICES,
     ),
@@ -232,6 +235,7 @@ _RAW_FIELDS: tuple[FieldSpec, ...] = (
         False,  # Restricted moderation state
         False,
         False,
+        sortable=False,
         visibility_requirement="PUBLIC_APPROVED_ONLY",
     ),
 )

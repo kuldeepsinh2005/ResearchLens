@@ -37,7 +37,8 @@ def compile_plan(
     if struct_errors or sec_errors:
         raise QueryPlanValidationError(struct_errors + sec_errors)
 
-    sem_errors = validate_semantic(parsed, topo_order)
+    effective_scope = caller_scope or CallerScope(mode="PUBLIC")
+    sem_errors = validate_semantic(parsed, topo_order, caller_scope=effective_scope)
     if sem_errors:
         raise QueryPlanValidationError(sem_errors)
 

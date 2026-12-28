@@ -58,9 +58,12 @@ class TestCompiler(SimpleTestCase):
             status=ObservationStatus.OK,
             caller_scope=CallerScope(mode="PUBLIC"),
             source_ids=TypedSourceIds(publications=("p1",), faculty_profiles=("f1",)),
-            count_unit=MetricUnit.UNIQUE_PUBLICATIONS,
+            count_unit=CountUnit.UNIQUE_PUBLICATIONS,
             association_scope=AssociationScope.APPROVED_FACULTY,
-            metrics=(MetricSpec("raw_count", MetricUnit.LISTED_AUTHOR_SLOTS, AssociationScope.RAW_LISTED_ALL),),
+            metrics=(
+                MetricSpec("raw_count", count_unit=CountUnit.LISTED_AUTHOR_SLOTS, association_scope=AssociationScope.RAW_LISTED_ALL),
+                MetricSpec("share", metric_unit=MetricUnit.PERCENTAGE, association_scope=AssociationScope.APPROVED_FACULTY),
+            ),
             match_quality=MatchQuality.EXACT,
             requested_count=3,
             actual_count=4,
@@ -70,4 +73,6 @@ class TestCompiler(SimpleTestCase):
         self.assertEqual(d["status"], "OK")
         self.assertEqual(d["caller_scope"], {"mode": "PUBLIC"})
         self.assertEqual(d["count_unit"], CountUnit.UNIQUE_PUBLICATIONS.value)
+        self.assertIsNone(d["metric_unit"])
         self.assertEqual(d["metrics"][0]["metric_name"], "raw_count")
+        self.assertEqual(d["metrics"][1]["metric_unit"], MetricUnit.PERCENTAGE.value)

@@ -46,6 +46,7 @@ class FieldDataType(str, Enum):
     STRING = "string"
     TEXT = "text"
     INTEGER = "integer"
+    FLOAT = "float"
     BOOLEAN = "boolean"
     DATE = "date"
     ENUM = "enum"
@@ -115,6 +116,8 @@ def _is_valid_date_value(val: Any) -> bool:
 def _matches_scalar_type(val: Any, dtype: FieldDataType, allowed_enum_values: frozenset[str] = frozenset()) -> bool:
     if dtype == FieldDataType.INTEGER:
         return _is_strict_int(val)
+    if dtype == FieldDataType.FLOAT:
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
     if dtype == FieldDataType.BOOLEAN:
         return isinstance(val, bool)
     if dtype == FieldDataType.DATE:
@@ -154,6 +157,12 @@ def validate_predicate_operand(
     errors: list[str] = []
 
     if op in {PredicateOperator.IS_NULL, PredicateOperator.IS_NOT_NULL}:
+        if not nullable:
+            errors.append(
+                f"Operator '{op.value}' is disallowed on non-nullable field (type={dtype.value}); "
+                "NULL checks are only meaningful on nullable fields."
+            )
+            return errors
         if value is not None:
             errors.append(f"Operator '{op.value}' must not carry a non-null operand value.")
         return errors
@@ -168,16 +177,16 @@ def validate_predicate_operand(
         return errors
 
     if op in {PredicateOperator.GT, PredicateOperator.GTE, PredicateOperator.LT, PredicateOperator.LTE}:
-        if dtype not in {FieldDataType.INTEGER, FieldDataType.DATE}:
-            errors.append(f"Operator '{op.value}' requires an ordered field type (integer/date), got {dtype.value}.")
+        if dtype not in {FieldDataType.INTEGER, FieldDataType.FLOAT, FieldDataType.DATE}:
+            errors.append(f"Operator '{op.value}' requires an ordered field type (integer/float/date), got {dtype.value}.")
             return errors
         if not _matches_scalar_type(value, dtype):
             errors.append(f"Operator '{op.value}' operand does not match field type {dtype.value}.")
         return errors
 
     if op == PredicateOperator.BETWEEN:
-        if dtype not in {FieldDataType.INTEGER, FieldDataType.DATE}:
-            errors.append(f"Operator 'between' requires integer or date field, got {dtype.value}.")
+        if dtype not in {FieldDataType.INTEGER, FieldDataType.FLOAT, FieldDataType.DATE}:
+            errors.append(f"Operator 'between' requires integer, float, or date field, got {dtype.value}.")
             return errors
         if not isinstance(value, (list, tuple)) or len(value) != 2:
             errors.append("Operator 'between' requires a 2-element ordered list [low, high].")
