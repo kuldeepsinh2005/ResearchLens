@@ -79,6 +79,26 @@ _SCOPE_OPTIONAL_COUNT_UNITS = frozenset({
 _DIMENSIONLESS_METRIC_UNITS = frozenset({"SCALAR_VALUE", "RATIO", "PERCENTAGE"})
 
 
+def _validate_single_scope(
+    meta: _UnitMetadata,
+    *,
+    node_id: str,
+    op_label: str,
+    side_name: str,
+) -> list[str]:
+    """QA2-FINAL-07: Validate mandatory association scope for a single count operand."""
+    cu = meta.count_unit
+    if cu is None:
+        return []
+    if cu not in (_SCOPE_REQUIRED_COUNT_UNITS | _SCOPE_OPTIONAL_COUNT_UNITS):
+        return [f"Node '{node_id}' ({op_label}): unknown scope policy for count_unit '{cu}' on {side_name} input."]
+    if cu in _SCOPE_REQUIRED_COUNT_UNITS and not meta.association_scope:
+        return [
+            f"Node '{node_id}' ({op_label}): count_unit '{cu}' on {side_name} input requires explicit 'association_scope'."
+        ]
+    return []
+
+
 def _validate_scope_pair(
     left: _UnitMetadata,
     right: _UnitMetadata,
@@ -88,16 +108,8 @@ def _validate_scope_pair(
 ) -> list[str]:
     """QA2-FINAL-02: Enforce association-scope compatibility per CountUnit policy."""
     errs: list[str] = []
-    for side_name, meta in (("left", left), ("right", right)):
-        cu = meta.count_unit
-        if cu is None:
-            continue
-        if cu not in (_SCOPE_REQUIRED_COUNT_UNITS | _SCOPE_OPTIONAL_COUNT_UNITS):
-            errs.append(f"Node '{node_id}' ({op_label}): unknown scope policy for count_unit '{cu}' on {side_name} input.")
-        elif cu in _SCOPE_REQUIRED_COUNT_UNITS and not meta.association_scope:
-            errs.append(
-                f"Node '{node_id}' ({op_label}): count_unit '{cu}' on {side_name} input requires explicit 'association_scope'."
-            )
+    errs.extend(_validate_single_scope(left, node_id=node_id, op_label=op_label, side_name="left"))
+    errs.extend(_validate_single_scope(right, node_id=node_id, op_label=op_label, side_name="right"))
     if (
         (left.association_scope is not None or right.association_scope is not None)
         and left.association_scope != right.association_scope
@@ -933,7 +945,36 @@ def validate_semantic(
                 errors.append(
                     f"Node '{nid}' (compute): binary op '{dop}' requires EXACTLY ONE of 'right_ref' or 'constant'."
                 )
-            # QA2-11: Semantic unit compatibility across two node-ref operands.
+            # QA2-FINAL-08: Explicit conservative output-unit compatibility for all 6 derived ops.
+            out_mu = args.get("metric_unit")
+            if out_mu is not None and out_mu in _METRIC_UNITS:
+                if dop == "percentage_change" and out_mu != "PERCENTAGE":
+                    errors.append(
+                        f"Node '{nid}' (compute): 'percentage_change' requires metric_unit='PERCENTAGE', got '{out_mu}'."
+                    )
+                elif dop == "ratio" and out_mu != "RATIO":
+                    errors.append(
+                        f"Node '{nid}' (compute): 'ratio' requires metric_unit='RATIO', got '{out_mu}'."
+                    )
+
+            # QA2-FINAL-07 & QA2-FINAL-08: Scope & output-unit validation for constant-based compute ops.
+            if left_ref and const_val is not None and right_ref is None:
+                l_id = left_ref.split(".", 1)[0]
+                if l_id in nodes_by_id:
+                    lm = _resolve_unit_metadata(l_id, nodes_by_id, unit_memo)
+                    for c in lm.conflicts:
+                        errors.append(f"Node '{nid}' (compute): operand provenance conflict: {c}")
+                    if not lm.conflicts:
+                        if dop == "multiplication":
+                            errors.extend(_validate_single_scope(lm, node_id=nid, op_label="compute", side_name="left"))
+                        if out_mu is not None and lm.has_unit:
+                            l_unit = lm.count_unit or lm.metric_unit
+                            if dop in {"addition", "subtraction", "multiplication", "division"} and out_mu != l_unit:
+                                errors.append(
+                                    f"Node '{nid}' (compute): '{dop}' with constant requires output metric_unit='{l_unit}', got '{out_mu}'."
+                                )
+
+            # QA2-11, QA2-FINAL-07 & QA2-FINAL-08: Semantic unit, scope & output-unit compatibility across two node refs.
             if left_ref and right_ref:
                 l_id = left_ref.split(".", 1)[0]
                 r_id = right_ref.split(".", 1)[0]
@@ -959,8 +1000,12 @@ def validate_semantic(
                                 )
                             else:
                                 errors.extend(_validate_scope_pair(lm, rm, node_id=nid, op_label="compute"))
+                                op_unit = lm.count_unit or lm.metric_unit
+                                if dop in {"addition", "subtraction"} and out_mu is not None and out_mu != op_unit:
+                                    errors.append(
+                                        f"Node '{nid}' (compute): '{dop}' requires output metric_unit='{op_unit}', got '{out_mu}'."
+                                    )
                         elif dop == "multiplication":
-                            # QA2-FINAL-05: Multiplying two distinct count units without a dimensionless factor is rejected.
                             if lm.count_unit and rm.count_unit:
                                 errors.append(
                                     f"Node '{nid}' (compute): 'multiplication' cannot multiply two count_unit measures "
@@ -970,8 +1015,44 @@ def validate_semantic(
                                 errors.append(
                                     f"Node '{nid}' (compute): 'multiplication' requires at least one dimensionless metric_unit operand."
                                 )
+                            else:
+                                # QA2-FINAL-07: Validate mandatory scope on the count operand (without requiring scope on dimensionless scalar).
+                                count_meta = lm if lm.count_unit else (rm if rm.count_unit else None)
+                                dim_meta = rm if lm.count_unit else (lm if rm.count_unit else None)
+                                if count_meta is not None:
+                                    errors.extend(_validate_single_scope(count_meta, node_id=nid, op_label="compute", side_name="count"))
+                                    if (
+                                        dim_meta is not None
+                                        and dim_meta.association_scope is not None
+                                        and dim_meta.association_scope != count_meta.association_scope
+                                    ):
+                                        errors.append(
+                                            f"Node '{nid}' (compute): conflicting association_scope '{count_meta.association_scope}' vs '{dim_meta.association_scope}'."
+                                        )
+                                    if out_mu is not None and out_mu != count_meta.count_unit:
+                                        errors.append(
+                                            f"Node '{nid}' (compute): 'multiplication' of count_unit '{count_meta.count_unit}' "
+                                            f"by dimensionless scalar requires metric_unit='{count_meta.count_unit}', got '{out_mu}'."
+                                        )
+                                elif out_mu is not None and out_mu not in _DIMENSIONLESS_METRIC_UNITS:
+                                    errors.append(
+                                        f"Node '{nid}' (compute): dimensionless 'multiplication' requires metric_unit in {sorted(_DIMENSIONLESS_METRIC_UNITS)}, got '{out_mu}'."
+                                    )
                         elif dop in {"division", "ratio"}:
                             errors.extend(_validate_scope_pair(lm, rm, node_id=nid, op_label="compute"))
+                            if dop == "division" and out_mu is not None:
+                                if (lm.count_unit and rm.count_unit and lm.count_unit == rm.count_unit) or (
+                                    lm.metric_unit and rm.metric_unit and lm.metric_unit == rm.metric_unit
+                                ):
+                                    if out_mu not in {"RATIO", "PERCENTAGE"}:
+                                        errors.append(
+                                            f"Node '{nid}' (compute): same-unit 'division' produces RATIO or PERCENTAGE, got '{out_mu}'."
+                                        )
+                                elif lm.count_unit and rm.metric_unit in _DIMENSIONLESS_METRIC_UNITS:
+                                    if out_mu != lm.count_unit:
+                                        errors.append(
+                                            f"Node '{nid}' (compute): 'division' of '{lm.count_unit}' by dimensionless operand requires metric_unit='{lm.count_unit}', got '{out_mu}'."
+                                        )
 
         elif op == OperationType.SORT:
             fref = args.get("field")

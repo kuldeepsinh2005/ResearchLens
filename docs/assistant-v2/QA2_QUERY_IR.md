@@ -106,8 +106,14 @@
 5. **Association-scope policy (QA2-FINAL-02)**: `FACULTY_ASSOCIATIONS`, `COLLABORATION_PAIRS`, and `SHARED_PUBLICATIONS` require explicit matching `association_scope` in `compare`/`compute`. `UNIQUE_PUBLICATIONS`, `LISTED_AUTHOR_SLOTS`, `DISTINCT_AUTHORS`, `FACULTY_MEMBERS`, and `EXTERNAL_AUTHORS` are scope-optional (but must match when supplied).
 6. **RANK output type preservation (QA2-12)**: `rank` derives its `value` alias type strictly from `ranking_basis` (preserving `INTEGER`, `DATE`, `FLOAT`, etc.; omitting `value` if unresolved).
 7. **DISTINCT & SORT schema validation (QA2-13, QA2-FINAL-04)**: Explicit `DISTINCT` fields and non-alias `SORT` fields must exist in the upstream propagated schema; unknown upstream schema (`None`) fails closed.
-8. **COMPUTE semantic contracts (QA2-11, QA2-15, QA2-FINAL-05)**: `ComparisonResult` is excluded from `OPERATION_SPECS[COMPUTE].accepted_inputs`. Binary ops require **exactly one** of `right_ref` or non-bool numeric `constant`. `addition`, `subtraction`, and `percentage_change` require matching known units & scope policy; `multiplication` rejects multiplying two `count_unit` measures (requires a scalar constant or dimensionless factor); `division`/`ratio` require known non-conflicting units & valid scope policy.
-9. **COMPARE provenance resolution (QA2-16, QA2-FINAL-03)**: `_resolve_unit_metadata()` resolves `count_unit`, `metric_unit`, and `association_scope` **independently** across pass-through ops (`rank`, `sort`, `limit`, `having`), preserving inherited components and rejecting conflicts, missing units on either or both sides, count-vs-metric comparisons, and mismatched/missing required scopes.
+8. **COMPUTE semantic & output-unit contracts (QA2-11, QA2-15, QA2-FINAL-05/07/08)**: `ComparisonResult` is excluded from `OPERATION_SPECS[COMPUTE].accepted_inputs`. Binary ops require **exactly one** of `right_ref` or non-bool numeric `constant`.
+   - `addition` / `subtraction`: matching known units + `_validate_scope_pair()`; output `metric_unit` (if supplied) must match operand unit.
+   - `percentage_change`: matching known units + `_validate_scope_pair()`; output `metric_unit` (if supplied) must be `PERCENTAGE`.
+   - `ratio`: `_validate_scope_pair()`; output `metric_unit` (if supplied) must be `RATIO`.
+   - `multiplication`: rejects multiplying two `count_unit` measures; validates mandatory scope on the count operand (`_validate_single_scope`) without requiring scope on dimensionless scalars/constants; output `metric_unit` (if supplied) must match the count unit (or dimensionless set).
+   - `division`: `_validate_scope_pair()`; same-unit division allows `RATIO`/`PERCENTAGE`; count-by-dimensionless retains the count unit.
+   - `left_ref`/`right_ref` are also checked by `security.py` against SQL/ORM/call syntax.
+9. **COMPARE provenance resolution (QA2-16, QA2-FINAL-03/09)**: `_resolve_unit_metadata()` resolves `count_unit`, `metric_unit`, and `association_scope` **independently** across pass-through ops (`rank`, `sort`, `limit`, `having`), preserving inherited components and rejecting conflicts, missing units, count-vs-metric comparisons, and mismatched/missing required scopes. End-to-end 8-node chain `SCAN -> AGGREGATE A -> HAVING -> LIMIT -> SORT -> RANK -> COMPARE <- AGGREGATE B` verified via `compile_plan()`.
 
 ## 11. Deferred to Later Milestones
 
