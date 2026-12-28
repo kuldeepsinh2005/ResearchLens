@@ -29,7 +29,7 @@ class TestCompiler(SimpleTestCase):
             _node("n3", "traverse", ["n2"], "RelationshipSet", relationship="approved_faculty", direction="forward", depth=1),
             _node("n4", "traverse", ["n3"], "RelationshipSet", relationship="coauthored_with", direction="symmetric", depth=2),
             _node("n5", "group", ["n4"], "GroupedResult", group_by=["FacultyProfile.department_id"]),
-            _node("n6", "aggregate", ["n5"], "AggregateResult", count_unit="COLLABORATION_PAIRS", aggregate_fn="count_distinct", include_zero_entities=True),
+            _node("n6", "aggregate", ["n5"], "AggregateResult", count_unit="COLLABORATION_PAIRS", aggregate_fn="count_distinct", field="FacultyProfile.id", include_zero_entities=True),
             _node("n7", "rank", ["n6"], "RankedResult", ranking_basis="count", requested_k=3, include_ties=True, secondary_sort="full_name"),
             _node("n8", "explain_result", ["n7"], "RecordSet"),
         ]

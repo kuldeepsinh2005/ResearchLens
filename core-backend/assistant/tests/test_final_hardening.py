@@ -55,7 +55,7 @@ class TestQA2FinalHardening(SimpleTestCase):
         # Valid fractional average
         compile_plan(_plan([
             _n("n1", "scan", [], "EntitySet", entity="Publication"),
-            _n("n2", "aggregate", ["n1"], "AggregateResult", metric_unit="RATIO", aggregate_fn="average"),
+            _n("n2", "aggregate", ["n1"], "AggregateResult", metric_unit="SCALAR_VALUE", aggregate_fn="average", field="publication_year"),
             _n("n3", "having", ["n2"], "GroupedResult", field="average", predicate_op="gt", value=2.5),
         ]))
         # Unproduced alias 'average' on a group node (only produces 'count') rejected

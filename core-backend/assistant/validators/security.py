@@ -39,11 +39,16 @@ STRUCTURAL_ARG_KEYS: frozenset[str] = frozenset({
 })
 
 
+_ALLOWED_SET_OPS = frozenset({"union", "intersection", "difference"})
+
+
 def check_structural_identifier_safety(value: str, *, key_name: str) -> list[str]:
     """Reject SQL fragments, Django ORM `__` lookups, executable calls, and unsafe syntax."""
     errors: list[str] = []
     if not isinstance(value, str) or not value.strip():
         return [f"Structural field '{key_name}' must be a non-empty string."]
+    if key_name.endswith(".set_op") and value.strip() in _ALLOWED_SET_OPS:
+        return []
     if _SQL_COMMENT_OR_SEMI_RE.search(value) or _SQL_KEYWORD_RE.search(value):
         errors.append(f"SQL syntax rejected in structural field '{key_name}': {value!r}")
     if "__" in value:

@@ -1,4 +1,4 @@
-"""Semantic validator for Query IR composition, registries, field visibility, typed aliases, and all 19 ops."""
+"""Semantic validator for Query IR composition, fail-closed context, aggregate/compute compatibility, and all 19 ops."""
 
 from __future__ import annotations
 
@@ -41,61 +41,150 @@ _COMPARISON_MODES = frozenset({"difference", "ratio", "percentage_change", "side
 _EXPLAIN_TARGETS = frozenset({"provenance", "filters", "visibility", "completeness", "interpretation"})
 _FRACTIONAL_METRIC_UNITS = frozenset({"PERCENTAGE", "RATIO", "DURATION_YEARS", "SCALAR_VALUE"})
 _MODERATION_FIELDS = frozenset({"PublicationAuthor.approval_status", "PublicationAuthor.is_removed"})
+_NUMERIC_TYPES = frozenset({FieldDataType.INTEGER, FieldDataType.FLOAT})
+_ORDERED_TYPES = frozenset({FieldDataType.INTEGER, FieldDataType.FLOAT, FieldDataType.DATE})
+_COUNT_AGG_FNS = frozenset({"count", "count_distinct"})
+_NUMERIC_AGG_FNS = frozenset({"sum", "average"})
+_ORDERED_AGG_FNS = frozenset({"minimum", "maximum"})
+_BINARY_DERIVED_OPS = frozenset({"addition", "subtraction", "multiplication", "division", "ratio", "percentage_change"})
+_SCHEMA_PRESERVING_OPS = frozenset({OperationType.FILTER, OperationType.SORT, OperationType.LIMIT})
+_YEAR_OR_COUNT_ONLY_DISALLOWED_METRIC_UNITS = frozenset({"PERCENTAGE", "RATIO"})
 
 
-def _infer_entity_for_node(nid: str, nodes_by_id: dict[str, dict[str, Any]], memo: dict[str, str | None]) -> str | None:
+def _infer_projected_schema(
+    nid: str,
+    nodes_by_id: dict[str, dict[str, Any]],
+    memo: dict[str, tuple[str, ...] | str | None],
+) -> tuple[str, ...] | str | None:
+    """Correction B: Propagate projected schema through schema-preserving ops; None if unknown."""
     if nid in memo:
         return memo[nid]
     node = nodes_by_id[nid]
+    op = OperationType(node["op"])
     args = node.get("args") or {}
-    if isinstance(args.get("entity"), str) and get_entity(args["entity"]):
-        memo[nid] = args["entity"]
+    inputs = node.get("inputs") or []
+
+    if op == OperationType.PROJECT:
+        flds = args.get("fields")
+        res: tuple[str, ...] | str | None = tuple(flds) if isinstance(flds, list) and flds else None
+    elif op == OperationType.DISTINCT:
+        flds = args.get("fields")
+        if isinstance(flds, list) and flds:
+            res = tuple(flds)
+        elif inputs and inputs[0] in nodes_by_id:
+            res = _infer_projected_schema(inputs[0], nodes_by_id, memo)
+        else:
+            res = None
+    elif op in {OperationType.SCAN, OperationType.SEARCH}:
+        ent = args.get("entity")
+        res = f"ENTITY:{ent}" if isinstance(ent, str) and ent else None
+    elif op in _SCHEMA_PRESERVING_OPS:
+        res = _infer_projected_schema(inputs[0], nodes_by_id, memo) if inputs and inputs[0] in nodes_by_id else None
+    elif op == OperationType.SET_OPERATION and len(inputs) == 2:
+        ls = _infer_projected_schema(inputs[0], nodes_by_id, memo)
+        rs = _infer_projected_schema(inputs[1], nodes_by_id, memo)
+        res = ls if (ls is not None and ls == rs) else None
+    else:
+        res = None  # Transforming ops (traverse, join, group, aggregate, rank, compare, compute) -> unknown
+
+    memo[nid] = res
+    return res
+
+
+def _infer_entity_context(
+    nid: str,
+    nodes_by_id: dict[str, dict[str, Any]],
+    memo: dict[str, frozenset[str]],
+) -> frozenset[str]:
+    """Infer entity context set (preserves composite entities after JOIN; empty if unresolved)."""
+    if nid in memo:
         return memo[nid]
-    rel_name = args.get("relationship")
-    if isinstance(rel_name, str):
-        rel = get_relationship(rel_name)
-        if rel:
-            direction = args.get("direction") or rel.direction
-            memo[nid] = rel.source_entity if direction == "reverse" else rel.target_entity
+
+    node = nodes_by_id[nid]
+    op = OperationType(node["op"])
+    args = node.get("args") or {}
+    inputs = node.get("inputs") or []
+
+    if op in {OperationType.SCAN, OperationType.RESOLVE_ENTITY, OperationType.SEARCH}:
+        ent = args.get("entity")
+        ctx = frozenset({ent}) if isinstance(ent, str) and get_entity(ent) else frozenset()
+        memo[nid] = ctx
+        return ctx
+
+    if op == OperationType.TRAVERSE:
+        rel_name = args.get("relationship")
+        rel = get_relationship(rel_name) if isinstance(rel_name, str) else None
+        if not rel:
+            memo[nid] = frozenset()
             return memo[nid]
-    for dep in node.get("inputs") or []:
+        direction = args.get("direction") or rel.direction
+        ctx = frozenset({rel.source_entity}) if direction == "reverse" else frozenset({rel.target_entity})
+        memo[nid] = ctx
+        return ctx
+
+    combined: set[str] = set()
+    for dep in inputs:
         if dep in nodes_by_id:
-            ent = _infer_entity_for_node(dep, nodes_by_id, memo)
-            if ent:
-                memo[nid] = ent
-                return ent
-    memo[nid] = None
-    return None
+            combined.update(_infer_entity_context(dep, nodes_by_id, memo))
+    ctx = frozenset(combined)
+    memo[nid] = ctx
+    return ctx
 
 
-def _upstream_produced_metrics(dep_node: dict[str, Any]) -> dict[str, FieldDataType]:
-    """Correction 2: Compute exact `{alias: FieldDataType}` actually produced by an upstream node."""
+def _upstream_produced_metrics(
+    dep_node: dict[str, Any],
+    nodes_by_id: dict[str, dict[str, Any]],
+    memo: dict[str, frozenset[str]],
+) -> dict[str, FieldDataType]:
+    """Correction 3: Derive exact `{alias: FieldDataType}` ONLY when source & function are valid (no invented defaults)."""
     dep_op = OperationType(dep_node["op"])
     dep_args = dep_node.get("args") or {}
+    dep_ctx = _infer_entity_context(dep_node["id"], nodes_by_id, memo)
     produced: dict[str, FieldDataType] = {}
 
     if dep_op == OperationType.GROUP:
-        # Grouped results produce group count (integer)
         produced["count"] = FieldDataType.INTEGER
         return produced
 
     if dep_op == OperationType.AGGREGATE:
         afn = dep_args.get("aggregate_fn")
         mu = dep_args.get("metric_unit")
-        if afn == "average":
-            produced["average"] = FieldDataType.FLOAT
-            produced["value"] = FieldDataType.FLOAT
-        elif afn in {"count", "count_distinct"}:
+        cu = dep_args.get("count_unit")
+        fref = dep_args.get("field")
+        src_type: FieldDataType | None = None
+        if isinstance(fref, str):
+            fspec, ftype, err = _resolve_field_in_context(fref, dep_ctx)
+            if err or not fspec or not ftype:
+                return {}  # Unresolved/ambiguous source field -> produce NO invented alias!
+            src_type = ftype
+
+        if afn in _COUNT_AGG_FNS:
+            if afn == "count_distinct" and src_type is None:
+                return {}
             produced[afn] = FieldDataType.INTEGER
             produced["count"] = FieldDataType.INTEGER
             produced["value"] = FieldDataType.INTEGER
-        elif afn in {"sum", "minimum", "maximum"}:
-            produced[afn] = FieldDataType.FLOAT
+        elif afn == "average":
+            if src_type not in _NUMERIC_TYPES:
+                return {}
+            produced["average"] = FieldDataType.FLOAT
             produced["value"] = FieldDataType.FLOAT
+        elif afn == "sum":
+            if src_type not in _NUMERIC_TYPES:
+                return {}
+            produced["sum"] = src_type
+            produced["value"] = src_type
+        elif afn in _ORDERED_AGG_FNS:
+            if src_type not in _ORDERED_TYPES:
+                return {}
+            produced[afn] = src_type
+            produced["value"] = src_type
+        elif afn is not None:
+            return {}
         elif mu in _FRACTIONAL_METRIC_UNITS:
             produced["value"] = FieldDataType.FLOAT
             produced[mu.lower()] = FieldDataType.FLOAT
-        else:
+        elif cu in _COUNT_UNITS:
             produced["count"] = FieldDataType.INTEGER
             produced["value"] = FieldDataType.INTEGER
         return produced
@@ -112,9 +201,52 @@ def _upstream_produced_metrics(dep_node: dict[str, Any]) -> dict[str, FieldDataT
     return produced
 
 
+def _resolve_field_in_context(
+    field_ref: str,
+    entity_ctx: frozenset[str],
+) -> tuple[Any | None, FieldDataType | None, str | None]:
+    """Correction 1: Reject qualified AND unqualified fields when entity context is empty or mismatched."""
+    if "." in field_ref:
+        ent, fname = field_ref.split(".", 1)
+        if ent in DENIED_ENTITIES:
+            return None, None, f"denied entity '{ent}'"
+        if not get_entity(ent):
+            return None, None, f"unknown entity in field '{field_ref}'"
+        if is_denied_field(ent, fname):
+            return None, None, f"restricted field '{ent}.{fname}' is denied"
+        if not entity_ctx or ent not in entity_ctx:
+            return None, None, (
+                f"field '{ent}.{fname}' is outside input entity context {sorted(entity_ctx)} (fail-closed)"
+            )
+        fspec = get_field(ent, fname)
+        if not fspec:
+            return None, None, f"unregistered field '{field_ref}'"
+        return fspec, fspec.data_type, None
+
+    if not entity_ctx:
+        return None, None, f"cannot resolve unqualified field '{field_ref}' without entity context"
+
+    denied_hits = [ent for ent in sorted(entity_ctx) if is_denied_field(ent, field_ref)]
+    if denied_hits:
+        return None, None, f"restricted field '{denied_hits[0]}.{field_ref}' is denied"
+
+    matches = []
+    for ent in sorted(entity_ctx):
+        fspec = get_field(ent, field_ref)
+        if fspec:
+            matches.append(fspec)
+
+    if len(matches) == 0:
+        return None, None, f"unregistered field or unproduced alias '{field_ref}' for context {sorted(entity_ctx)}"
+    if len(matches) > 1:
+        ents = [m.entity for m in matches]
+        return None, None, f"ambiguous unqualified field '{field_ref}' matches multiple entities {ents}; qualify it"
+    return matches[0], matches[0].data_type, None
+
+
 def validate_field_access(
     field_ref: str,
-    entity_hint: str | None,
+    entity_ctx: frozenset[str],
     *,
     capability: str | None,
     node_id: str,
@@ -122,28 +254,15 @@ def validate_field_access(
     caller_scope: CallerScope | None = None,
     allowed_metric_aliases: dict[str, FieldDataType] | None = None,
 ) -> tuple[Any | None, FieldDataType | None, list[str]]:
-    """Centralized field-level access, visibility, and capability validation across ALL ops."""
+    """Centralized field-level access, visibility, composite-disambiguation, and capability check."""
     effective_scope = caller_scope or CallerScope(mode="PUBLIC")
 
     if allowed_metric_aliases and field_ref in allowed_metric_aliases:
         return None, allowed_metric_aliases[field_ref], []
 
-    if "." in field_ref:
-        ent, fname = field_ref.split(".", 1)
-        if ent in DENIED_ENTITIES:
-            return None, None, [f"Node '{node_id}' ({op_name}): denied entity '{ent}'."]
-        if not get_entity(ent):
-            return None, None, [f"Node '{node_id}' ({op_name}): unknown entity in field '{field_ref}'."]
-        if is_denied_field(ent, fname):
-            return None, None, [f"Node '{node_id}' ({op_name}): restricted field '{ent}.{fname}' is denied."]
-        fspec = get_field(ent, fname)
-    else:
-        if entity_hint and is_denied_field(entity_hint, field_ref):
-            return None, None, [f"Node '{node_id}' ({op_name}): restricted field '{entity_hint}.{field_ref}' is denied."]
-        fspec = get_field(entity_hint, field_ref) if entity_hint else None
-
-    if not fspec:
-        return None, None, [f"Node '{node_id}' ({op_name}): unregistered field or unproduced alias '{field_ref}'."]
+    fspec, ftype, err = _resolve_field_in_context(field_ref, entity_ctx)
+    if err or not fspec:
+        return None, None, [f"Node '{node_id}' ({op_name}): {err}."]
 
     full_key = f"{fspec.entity}.{fspec.logical_name}"
     if effective_scope.mode == "PUBLIC" and (
@@ -158,7 +277,28 @@ def validate_field_access(
             f"Node '{node_id}' ({op_name}): field '{full_key}' does not permit capability '{capability}'."
         ]
 
-    return fspec, fspec.data_type, []
+    return fspec, ftype, []
+
+
+def _resolve_compute_ref(
+    ref: str,
+    allowed_inputs: list[str],
+    nodes_by_id: dict[str, dict[str, Any]],
+    entity_memo: dict[str, frozenset[str]],
+) -> tuple[FieldDataType | None, str | None]:
+    """Correction 4: Resolve `node_id` or `node_id.alias` strictly against upstream inputs."""
+    if "." in ref:
+        dep_id, alias = ref.split(".", 1)
+    else:
+        dep_id, alias = ref, "value"
+
+    if dep_id not in allowed_inputs or dep_id not in nodes_by_id:
+        return None, f"compute reference '{ref}' does not target an upstream input node {allowed_inputs}"
+
+    produced = _upstream_produced_metrics(nodes_by_id[dep_id], nodes_by_id, entity_memo)
+    if alias not in produced:
+        return None, f"compute reference '{ref}' alias '{alias}' is not produced by upstream node '{dep_id}'"
+    return produced[alias], None
 
 
 def validate_semantic(
@@ -167,11 +307,12 @@ def validate_semantic(
     *,
     caller_scope: CallerScope | None = None,
 ) -> list[str]:
-    """Validate operation composition, allowlisted registries, endpoints, visibility, and all 19 ops."""
+    """Validate composition, fail-closed contexts/endpoints, aggregate/compute compatibility, and all 19 ops."""
     effective_scope = caller_scope or CallerScope(mode="PUBLIC")
     errors: list[str] = []
     nodes_by_id = {n["id"]: n for n in raw_plan["nodes"]}
-    entity_memo: dict[str, str | None] = {}
+    entity_memo: dict[str, frozenset[str]] = {}
+    schema_memo: dict[str, tuple[str, ...] | str | None] = {}
 
     for nid in topo_order:
         node = nodes_by_id[nid]
@@ -210,7 +351,7 @@ def validate_semantic(
                     f"Node '{nid}' ({op.value}): incompatible input type '{dep_type.value}' from '{dep}'."
                 )
 
-        ent_hint = _infer_entity_for_node(nid, nodes_by_id, entity_memo)
+        entity_ctx = _infer_entity_context(nid, nodes_by_id, entity_memo)
 
         # ------------------------------------------------------------------
         # Source operations (3)
@@ -224,17 +365,21 @@ def validate_semantic(
 
         elif op == OperationType.SEARCH:
             ent_name = args.get("entity")
-            if ent_name:
-                ent_spec = get_entity(ent_name)
-                if not ent_spec:
-                    errors.append(f"Node '{nid}' (search): unknown entity '{ent_name}'.")
-                elif not ent_spec.is_searchable:
-                    errors.append(f"Node '{nid}' (search): entity '{ent_name}' is not searchable.")
+            q_val = args.get("query")
+            has_valid_entity = bool(ent_name and get_entity(ent_name))
+            has_valid_query = isinstance(q_val, str) and bool(q_val.strip())
             sm_raw = args.get("search_mode")
             if sm_raw is not None and sm_raw not in _SEARCH_MODES:
                 errors.append(f"Node '{nid}' (search): invalid search_mode {sm_raw!r}.")
             else:
                 sm = SearchMode(sm_raw) if sm_raw else SearchMode.FACTUAL
+                # Correction 6: Factual search requires a determinable entity context!
+                if sm == SearchMode.FACTUAL and not has_valid_entity:
+                    errors.append(
+                        f"Node '{nid}' (search): FACTUAL search requires an allowlisted searchable 'entity'."
+                    )
+                if not has_valid_entity and not has_valid_query:
+                    errors.append(f"Node '{nid}' (search): requires a valid 'entity' or non-empty 'query'.")
                 expected_out = (
                     ResultType.SUGGESTION_SET
                     if sm == SearchMode.SEMANTIC_SUGGESTION
@@ -244,6 +389,12 @@ def validate_semantic(
                     errors.append(
                         f"Node '{nid}' (search): search_mode='{sm.value}' requires output_type='{expected_out.value}', got '{out_type.value}'."
                     )
+            if ent_name:
+                ent_spec = get_entity(ent_name)
+                if not ent_spec:
+                    errors.append(f"Node '{nid}' (search): unknown entity '{ent_name}'.")
+                elif not ent_spec.is_searchable:
+                    errors.append(f"Node '{nid}' (search): entity '{ent_name}' is not searchable.")
             if args.get("topic_match_basis") is not None and args["topic_match_basis"] not in _TOPIC_BASES:
                 errors.append(f"Node '{nid}' (search): invalid topic_match_basis {args['topic_match_basis']!r}.")
             if args.get("match_quality") is not None and args["match_quality"] not in _MATCH_QUALITIES:
@@ -261,7 +412,7 @@ def validate_semantic(
                 errors.append(f"Node '{nid}' (filter): unsupported predicate_op '{pred_op_raw}'.")
             else:
                 fspec, ftype, ferrs = validate_field_access(
-                    field_ref, ent_hint, capability="filterable", node_id=nid, op_name=op.value, caller_scope=effective_scope
+                    field_ref, entity_ctx, capability="filterable", node_id=nid, op_name=op.value, caller_scope=effective_scope
                 )
                 errors.extend(ferrs)
                 if fspec and ftype:
@@ -287,11 +438,15 @@ def validate_semantic(
                 if direction not in rel.allowed_directions:
                     errors.append(f"Node '{nid}' (traverse): direction '{direction}' not allowed for '{rel.name}'.")
                 elif inputs:
-                    src_ent = _infer_entity_for_node(inputs[0], nodes_by_id, entity_memo)
+                    src_ctx = _infer_entity_context(inputs[0], nodes_by_id, entity_memo)
                     expected_src = rel.target_entity if direction == "reverse" else rel.source_entity
-                    if src_ent and src_ent != expected_src:
+                    if not src_ctx:
                         errors.append(
-                            f"Node '{nid}' (traverse): relationship '{rel.name}' ({direction}) expects input entity '{expected_src}', got '{src_ent}'."
+                            f"Node '{nid}' (traverse): cannot determine input entity for relationship '{rel.name}' (fail-closed)."
+                        )
+                    elif expected_src not in src_ctx:
+                        errors.append(
+                            f"Node '{nid}' (traverse): relationship '{rel.name}' ({direction}) expects input entity '{expected_src}', got {sorted(src_ctx)}."
                         )
                 depth = args.get("depth")
                 if depth is not None and (depth < 1 or depth > min(rel.max_depth, MAX_TRAVERSAL_DEPTH)):
@@ -318,13 +473,17 @@ def validate_semantic(
                     if direction not in rel.allowed_directions:
                         errors.append(f"Node '{nid}' (join): direction '{direction}' not allowed for '{rel.name}'.")
                     elif len(inputs) == 2:
-                        left_ent = _infer_entity_for_node(inputs[0], nodes_by_id, entity_memo)
-                        right_ent = _infer_entity_for_node(inputs[1], nodes_by_id, entity_memo)
+                        left_ctx = _infer_entity_context(inputs[0], nodes_by_id, entity_memo)
+                        right_ctx = _infer_entity_context(inputs[1], nodes_by_id, entity_memo)
                         exp_left = rel.target_entity if direction == "reverse" else rel.source_entity
                         exp_right = rel.source_entity if direction == "reverse" else rel.target_entity
-                        if left_ent and right_ent and (left_ent, right_ent) != (exp_left, exp_right):
+                        if not left_ctx or not right_ctx:
                             errors.append(
-                                f"Node '{nid}' (join): relationship '{rel.name}' ({direction}) expects ({exp_left}, {exp_right}), got ({left_ent}, {right_ent})."
+                                f"Node '{nid}' (join): cannot determine both input entity contexts for '{rel.name}' (fail-closed)."
+                            )
+                        elif exp_left not in left_ctx or exp_right not in right_ctx:
+                            errors.append(
+                                f"Node '{nid}' (join): relationship '{rel.name}' ({direction}) expects ({exp_left}, {exp_right}), got ({sorted(left_ctx)}, {sorted(right_ctx)})."
                             )
 
         elif op == OperationType.PROJECT:
@@ -334,7 +493,7 @@ def validate_semantic(
             else:
                 for ref in flds:
                     _, _, ferrs = validate_field_access(
-                        ref, ent_hint, capability="projectable", node_id=nid, op_name=op.value, caller_scope=effective_scope
+                        ref, entity_ctx, capability="projectable", node_id=nid, op_name=op.value, caller_scope=effective_scope
                     )
                     errors.extend(ferrs)
 
@@ -342,7 +501,7 @@ def validate_semantic(
             if args.get("fields"):
                 for ref in args["fields"]:
                     _, _, ferrs = validate_field_access(
-                        ref, ent_hint, capability="projectable", node_id=nid, op_name=op.value, caller_scope=effective_scope
+                        ref, entity_ctx, capability="projectable", node_id=nid, op_name=op.value, caller_scope=effective_scope
                     )
                     errors.extend(ferrs)
 
@@ -353,13 +512,34 @@ def validate_semantic(
             else:
                 for ref in gbs:
                     _, _, ferrs = validate_field_access(
-                        ref, ent_hint, capability="aggregatable", node_id=nid, op_name=op.value, caller_scope=effective_scope
+                        ref, entity_ctx, capability="aggregatable", node_id=nid, op_name=op.value, caller_scope=effective_scope
                     )
                     errors.extend(ferrs)
 
         elif op == OperationType.SET_OPERATION:
             if args.get("set_op") not in _SET_OPS:
                 errors.append(f"Node '{nid}' (set_operation): invalid set_op {args.get('set_op')!r}.")
+            if len(inputs) == 2:
+                ln, rn = nodes_by_id[inputs[0]], nodes_by_id[inputs[1]]
+                left_ctx = _infer_entity_context(inputs[0], nodes_by_id, entity_memo)
+                right_ctx = _infer_entity_context(inputs[1], nodes_by_id, entity_memo)
+                if not left_ctx or not right_ctx:
+                    errors.append(f"Node '{nid}' (set_operation): cannot determine entity context for both inputs (fail-closed).")
+                elif left_ctx != right_ctx:
+                    errors.append(
+                        f"Node '{nid}' (set_operation): incompatible entity contexts {sorted(left_ctx)} vs {sorted(right_ctx)}."
+                    )
+                # Correction B: Propagate projected/entity schema through filter/sort/limit/distinct.
+                left_schema = _infer_projected_schema(inputs[0], nodes_by_id, schema_memo)
+                right_schema = _infer_projected_schema(inputs[1], nodes_by_id, schema_memo)
+                if left_schema is None or right_schema is None:
+                    errors.append(
+                        f"Node '{nid}' (set_operation): cannot establish compatible schemas for both inputs (fail-closed)."
+                    )
+                elif left_schema != right_schema:
+                    errors.append(
+                        f"Node '{nid}' (set_operation): incompatible schemas {left_schema!r} vs {right_schema!r}."
+                    )
 
         # ------------------------------------------------------------------
         # Analytical operations (7)
@@ -367,7 +547,7 @@ def validate_semantic(
         elif op == OperationType.AGGREGATE:
             cu = args.get("count_unit")
             mu = args.get("metric_unit")
-            # Correction 1: Enforce EXACTLY ONE of count_unit or metric_unit (no ambiguity).
+            afn = args.get("aggregate_fn")
             if (cu is None) == (mu is None):
                 errors.append(
                     f"Node '{nid}' (aggregate): requires EXACTLY ONE of 'count_unit' or 'metric_unit' (not both or neither)."
@@ -376,15 +556,47 @@ def validate_semantic(
                 errors.append(f"Node '{nid}' (aggregate): invalid count_unit '{cu}'.")
             if mu is not None and mu not in _METRIC_UNITS:
                 errors.append(f"Node '{nid}' (aggregate): invalid metric_unit '{mu}'.")
-            if args.get("aggregate_fn") is not None and args["aggregate_fn"] not in _AGG_FNS:
-                errors.append(f"Node '{nid}' (aggregate): invalid aggregate_fn '{args['aggregate_fn']}'.")
+            if afn is not None and afn not in _AGG_FNS:
+                errors.append(f"Node '{nid}' (aggregate): invalid aggregate_fn '{afn}'.")
+            # Correction 2: Explicit aggregate_fn <-> unit compatibility policy!
+            if afn in _COUNT_AGG_FNS and mu is not None:
+                errors.append(
+                    f"Node '{nid}' (aggregate): count operation '{afn}' must use 'count_unit', not 'metric_unit'."
+                )
+            if afn in (_NUMERIC_AGG_FNS | _ORDERED_AGG_FNS) and cu is not None:
+                errors.append(
+                    f"Node '{nid}' (aggregate): metric operation '{afn}' must use 'metric_unit', not 'count_unit'."
+                )
             if args.get("association_scope") is not None and args["association_scope"] not in _ASSOC_SCOPES:
                 errors.append(f"Node '{nid}' (aggregate): invalid association_scope '{args['association_scope']}'.")
-            if args.get("field") is not None:
-                _, _, ferrs = validate_field_access(
-                    args["field"], ent_hint, capability="aggregatable", node_id=nid, op_name=op.value, caller_scope=effective_scope
+            fref = args.get("field")
+            ftype = None
+            if fref is not None:
+                _, ftype, ferrs = validate_field_access(
+                    fref, entity_ctx, capability="aggregatable", node_id=nid, op_name=op.value, caller_scope=effective_scope
                 )
                 errors.extend(ferrs)
+            if afn == "count_distinct" and fref is None:
+                errors.append(f"Node '{nid}' (aggregate): 'count_distinct' requires an explicit 'field'.")
+            elif afn in _NUMERIC_AGG_FNS:
+                if fref is None:
+                    errors.append(f"Node '{nid}' (aggregate): '{afn}' requires a numeric 'field'.")
+                elif ftype is not None and ftype not in _NUMERIC_TYPES:
+                    errors.append(
+                        f"Node '{nid}' (aggregate): '{afn}' requires numeric field (integer/float), got '{ftype.value}'."
+                    )
+                elif mu in _YEAR_OR_COUNT_ONLY_DISALLOWED_METRIC_UNITS:
+                    errors.append(
+                        f"Node '{nid}' (aggregate): '{afn}' over a numeric field cannot use metric_unit='{mu}'; "
+                        "use SCALAR_VALUE or compute a derived ratio/percentage."
+                    )
+            elif afn in _ORDERED_AGG_FNS:
+                if fref is None:
+                    errors.append(f"Node '{nid}' (aggregate): '{afn}' requires an ordered 'field'.")
+                elif ftype is not None and ftype not in _ORDERED_TYPES:
+                    errors.append(
+                        f"Node '{nid}' (aggregate): '{afn}' requires ordered field (integer/float/date), got '{ftype.value}'."
+                    )
 
         elif op == OperationType.HAVING:
             field_ref = args.get("field")
@@ -394,10 +606,10 @@ def validate_semantic(
             elif pred_op_raw not in _PRED_OPS:
                 errors.append(f"Node '{nid}' (having): unsupported predicate_op '{pred_op_raw}'.")
             else:
-                upstream_metrics = _upstream_produced_metrics(nodes_by_id[inputs[0]]) if inputs else {}
+                upstream_metrics = _upstream_produced_metrics(nodes_by_id[inputs[0]], nodes_by_id, entity_memo) if inputs else {}
                 fspec, resolved_type, ferrs = validate_field_access(
                     field_ref,
-                    ent_hint,
+                    entity_ctx,
                     capability="aggregatable",
                     node_id=nid,
                     op_name=op.value,
@@ -418,13 +630,17 @@ def validate_semantic(
 
         elif op == OperationType.RANK:
             rb = args.get("ranking_basis")
-            upstream_metrics = _upstream_produced_metrics(nodes_by_id[inputs[0]]) if inputs else {"count": FieldDataType.INTEGER}
+            upstream_metrics = (
+                _upstream_produced_metrics(nodes_by_id[inputs[0]], nodes_by_id, entity_memo)
+                if inputs
+                else {}
+            )
             if not rb:
                 errors.append(f"Node '{nid}' (rank): requires explicit 'ranking_basis'.")
             else:
                 _, _, ferrs = validate_field_access(
                     rb,
-                    ent_hint,
+                    entity_ctx,
                     capability="sortable",
                     node_id=nid,
                     op_name=op.value,
@@ -435,7 +651,7 @@ def validate_semantic(
             if args.get("secondary_sort") is not None:
                 _, _, ferrs = validate_field_access(
                     args["secondary_sort"],
-                    ent_hint,
+                    entity_ctx,
                     capability="sortable",
                     node_id=nid,
                     op_name=op.value,
@@ -449,8 +665,8 @@ def validate_semantic(
 
         elif op == OperationType.COMPARE:
             cm = args.get("comparison_mode")
-            if cm is not None and cm not in _COMPARISON_MODES:
-                errors.append(f"Node '{nid}' (compare): invalid comparison_mode {cm!r}.")
+            if not cm or cm not in _COMPARISON_MODES:
+                errors.append(f"Node '{nid}' (compare): requires valid comparison_mode in {sorted(_COMPARISON_MODES)}.")
             if len(inputs) == 2:
                 la = nodes_by_id[inputs[0]]["args"]
                 ra = nodes_by_id[inputs[1]]["args"]
@@ -481,16 +697,41 @@ def validate_semantic(
                 errors.append(
                     f"Node '{nid}' (compute): use 'metric_unit' (not 'count_unit') for derived compute results."
                 )
+            # Correction 4: Strict upstream ref & operand-type validation
+            left_ref = args.get("left_ref")
+            right_ref = args.get("right_ref")
+            const_val = args.get("constant")
+            if not left_ref:
+                errors.append(f"Node '{nid}' (compute): requires 'left_ref' operand.")
+            else:
+                lt, lerr = _resolve_compute_ref(left_ref, inputs, nodes_by_id, entity_memo)
+                if lerr:
+                    errors.append(f"Node '{nid}' (compute): {lerr}.")
+                elif lt not in _NUMERIC_TYPES:
+                    errors.append(f"Node '{nid}' (compute): 'left_ref' must be numeric, got '{lt.value}'.")
+            if const_val is not None and (isinstance(const_val, bool) or not isinstance(const_val, (int, float))):
+                errors.append(f"Node '{nid}' (compute): 'constant' must be a strict number (not bool).")
+            if right_ref is not None:
+                rt, rerr = _resolve_compute_ref(right_ref, inputs, nodes_by_id, entity_memo)
+                if rerr:
+                    errors.append(f"Node '{nid}' (compute): {rerr}.")
+                elif rt not in _NUMERIC_TYPES:
+                    errors.append(f"Node '{nid}' (compute): 'right_ref' must be numeric, got '{rt.value}'.")
+            # Correction A: Binary derived ops require EXACTLY ONE of right_ref or constant.
+            if dop in _BINARY_DERIVED_OPS and (right_ref is None) == (const_val is None):
+                errors.append(
+                    f"Node '{nid}' (compute): binary op '{dop}' requires EXACTLY ONE of 'right_ref' or 'constant'."
+                )
 
         elif op == OperationType.SORT:
             fref = args.get("field")
-            upstream_metrics = _upstream_produced_metrics(nodes_by_id[inputs[0]]) if inputs else {}
+            upstream_metrics = _upstream_produced_metrics(nodes_by_id[inputs[0]], nodes_by_id, entity_memo) if inputs else {}
             if not fref:
                 errors.append(f"Node '{nid}' (sort): requires 'field' or produced metric alias.")
             else:
                 _, _, ferrs = validate_field_access(
                     fref,
-                    ent_hint,
+                    entity_ctx,
                     capability="sortable",
                     node_id=nid,
                     op_name=op.value,
@@ -511,7 +752,7 @@ def validate_semantic(
             if args.get("fields"):
                 for ref in args["fields"]:
                     _, _, ferrs = validate_field_access(
-                        ref, ent_hint, capability="projectable", node_id=nid, op_name=op.value, caller_scope=effective_scope
+                        ref, entity_ctx, capability="projectable", node_id=nid, op_name=op.value, caller_scope=effective_scope
                     )
                     errors.extend(ferrs)
             lim = args.get("limit")

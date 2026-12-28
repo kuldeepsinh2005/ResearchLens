@@ -134,7 +134,7 @@ class TestQA2ValidationHardening(SimpleTestCase):
             compile_plan(_plan([
                 _n("n1", "scan", [], "EntitySet", entity="Publication"),
                 _n("n2", "aggregate", ["n1"], "AggregateResult", count_unit="UNIQUE_PUBLICATIONS"),
-                _n("n3", "compute", ["n2"], "ScalarResult", derived_op="ratio", count_unit="UNIQUE_PUBLICATIONS"),
+                _n("n3", "compute", ["n2"], "ScalarResult", derived_op="ratio", count_unit="UNIQUE_PUBLICATIONS", left_ref="n2", constant=1),
             ]))
 
     # --- Finding 5: Deep immutability ---

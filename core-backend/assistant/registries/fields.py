@@ -148,7 +148,7 @@ _RAW_FIELDS: tuple[FieldSpec, ...] = (
         False,
         True,
         True,
-        False,
+        True,  # Ordered date supports min/max (sum/average remain rejected by semantic validator)
         granularity="day",
         completeness_note="Nullable DateField; partial coverage prevents exact sub-year counts when null rows exist.",
     ),

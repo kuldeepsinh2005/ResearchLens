@@ -65,7 +65,46 @@
 4. **Visibility enforcement**: `validate_field_access()` enforces `FieldSpec.visibility_requirement` against trusted `CallerScope` (never read from planner JSON). Runtime row-level filtering remains deferred to QA-3.
 5. **Dataclass immutability invariant**: `QueryNode.__post_init__` and `QueryPlan.__post_init__` normalize `inputs`, `input_types`, `nodes`, and `topological_order` to `tuple` and deep-freeze `args`/`metadata`.
 
-## 8. Deferred to Later Milestones
+## 8. Complete 19-Operation Contract Matrix
+
+| Operation | Required args | Optional args | Accepted inputs | Output type | Key semantic constraints |
+|---|---|---|---|---|---|
+| `scan` | `entity` | — | none | `EntitySet` | Allowlisted entity only; denied entities rejected |
+| `resolve_entity` | `entity` | `query` | none | `ResolutionResult` | Non-empty `query` if provided; cannot enter factual ops directly |
+| `search` | `entity` or non-empty `query` | `search_mode`, `topic_match_basis`, `match_quality` | none / `EntitySet` / `RecordSet` | `EntitySet` (`FACTUAL`) or `SuggestionSet` (`SEMANTIC_SUGGESTION`) | Strict mode/output match; `SuggestionSet` isolated from factual ops |
+| `filter` | `field`, `predicate_op` | `value`, `relative_amount`, `relative_unit`, `relative_direction` | `EntitySet`, `RecordSet`, `RelationshipSet` | `RecordSet` | `filterable`, `visibility_requirement`, strict null/blank & operand types |
+| `traverse` | `relationship` | `direction`, `depth`, `author_role` | `EntitySet`, `RecordSet`, `RelationshipSet` | `RelationshipSet` | Fail-closed endpoint check; `depth` in `1..min(max_depth, 2)` |
+| `join` | `relationship` | `join_mode`, `direction` | 2× (`EntitySet` / `RecordSet` / `RelationshipSet`) | `RecordSet` | Fail-closed endpoint check on both inputs; preserves composite entity context |
+| `project` | `fields` | — | `EntitySet`, `RecordSet`, `RelationshipSet` | `RecordSet` | `projectable`, visibility, ambiguous unqualified fields rejected |
+| `distinct` | — | `fields` | `EntitySet`, `RecordSet`, `RelationshipSet` | `RecordSet` | Optional `fields` checked for `projectable` + visibility |
+| `group` | `group_by` | `include_zero_entities` | `EntitySet`, `RecordSet`, `RelationshipSet` | `GroupedResult` | `aggregatable` + visibility; exposes `count: INTEGER` |
+| `set_operation` | `set_op` | — | 2× (`EntitySet` / `RecordSet` / `RelationshipSet`) | `RecordSet` | Fail-closed entity context equality across both inputs |
+| `aggregate` | EXACTLY ONE of `count_unit` or `metric_unit` | `aggregate_fn`, `field`, `association_scope`, `include_zero_entities` | `EntitySet`, `RecordSet`, `RelationshipSet`, `GroupedResult` | `AggregateResult` | `sum`/`average` require numeric field; `min`/`max` require ordered field |
+| `having` | `field` (or produced alias), `predicate_op` | `value` | `GroupedResult`, `AggregateResult` | `GroupedResult` | Resolves exact upstream alias & derived type (`INTEGER`/`FLOAT`/`DATE`) |
+| `rank` | `ranking_basis` | `secondary_sort`, `requested_k`, `include_ties` | `GroupedResult`, `AggregateResult`, `RecordSet`, `EntitySet` | `RankedResult` | `sortable` or produced alias; `requested_k >= 1` |
+| `compare` | `comparison_mode` | — | 2× (`AggregateResult` / `ScalarResult` / `GroupedResult` / `RankedResult`) | `ComparisonResult` | Compatible units & association scopes |
+| `compute` | `derived_op`, `left_ref` | `right_ref`, `constant`, `metric_unit` | 1–2× (`AggregateResult` / `ScalarResult` / `GroupedResult` / `ComparisonResult`) | `ScalarResult` | `metric_unit` only (never `count_unit`); binary ops require `right_ref` or `constant` |
+| `sort` | `field` (or produced alias) | `descending` | `EntitySet`, `RecordSet`, `RelationshipSet`, `GroupedResult`, `RankedResult` | `RecordSet` | `sortable` or produced alias; visibility enforced |
+| `limit` | `limit` | — | `EntitySet`, `RecordSet`, `RelationshipSet`, `RankedResult`, `GroupedResult` | `RecordSet` | Strict integer `>= 1` |
+| `get_details` | — | `fields`, `limit` | `EntitySet`, `RecordSet`, `RelationshipSet`, `RankedResult`, `ResolutionResult` | `RecordSet` | Per-field `projectable` + visibility; `limit` in `1..20` |
+| `explain_result` | — | `explain_target` | any `ResultType` | `RecordSet` | Allowlisted target only (`provenance`, `filters`, `visibility`, `completeness`, `interpretation`) |
+
+## 9. Final Validation Closure Guarantees
+
+1. **Qualified-field context check**: Empty entity context rejects both unqualified and qualified field references (fail-closed).
+2. **Aggregate function ↔ unit compatibility**: `count` / `count_distinct` require `count_unit` (`count_distinct` also requires `field`); `sum` / `average` require `metric_unit` and numeric fields (`INTEGER`/`FLOAT`); `minimum` / `maximum` require `metric_unit` and ordered fields (`INTEGER`/`FLOAT`/`DATE`). Unresolved source fields produce NO invented aliases.
+3. **Compute reference validation**: `left_ref` and `right_ref` must reference actual upstream nodes/aliases (`node_id` or `node_id.alias`) with numeric types; boolean constants are rejected. Zero-denominator handling (`None` / `PARTIAL_DATA`) is a QA-3 runtime responsibility.
+4. **Set-operation schema compatibility**: Enforces matching entity contexts and identical projected `fields` lists when inputs are `project` nodes. Dynamic runtime column-shape checks remain deferred to QA-3.
+5. **Factual vs semantic search**: `FACTUAL` search requires an allowlisted searchable `entity`; query-only `entity=None` is permitted only for `SEMANTIC_SUGGESTION` (`SuggestionSet`).
+
+## 10. Final Acceptance Corrections
+
+1. **Compute operand exclusivity**: Binary derived ops (`addition`, `subtraction`, `multiplication`, `division`, `ratio`, `percentage_change`) require **EXACTLY ONE** of `right_ref` or numeric non-bool `constant` (never both or neither).
+2. **Typed compute input support**: References resolve against direct upstream `aggregate`, `group`, `rank`, and `compute` outputs. `ComparisonResult` currently exposes no static typed alias and is rejected if referenced by `compute`.
+3. **Set-operation schema propagation**: `_infer_projected_schema()` propagates projected schemas through `filter`, `sort`, `limit`, and unprojected `distinct`. Transforming ops (`traverse`, `join`, etc.) yield unknown schema (`None`) and fail closed on `set_operation`.
+4. **Metric-unit compatibility**: `sum`/`average` over numeric fields reject `PERCENTAGE`/`RATIO` (use `SCALAR_VALUE` or `DURATION_YEARS`, or derive via `compute`). Finer physical-unit metadata is not modeled on `FieldSpec` and is not inferred from field names.
+
+## 11. Deferred to Later Milestones
 
 - **QA-3:** Entity resolution, Django ORM query execution, runtime timeouts/budgets, hybrid retrieval threshold calibration.
 - **QA-4:** Domain gate agent, LLM planner, adaptive orchestration, conversational replanning, v2 APIs.
