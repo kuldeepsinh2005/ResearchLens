@@ -114,15 +114,58 @@ class TestComprehensiveQA2Closure(SimpleTestCase):
                 _n("n4", "compare", ["n2", "n3"], "ComparisonResult", comparison_mode="difference"),
             ]))
 
-        # Multi-step chain through HAVING -> LIMIT -> SORT -> COMPARE -> OK when matching!
+        # QA2-FINAL-03: Genuine chained pass-through DAG (Aggregate A -> HAVING -> RANK -> COMPARE with Aggregate B)
         compile_plan(_plan([
             _n("n1", "scan", [], "EntitySet", entity="Publication"),
             _n("n2", "aggregate", ["n1"], "AggregateResult", count_unit="UNIQUE_PUBLICATIONS", association_scope="APPROVED_FACULTY"),
             _n("n3", "having", ["n2"], "GroupedResult", field="count", predicate_op="gte", value=1),
-            _n("n4", "limit", ["n3"], "RecordSet", limit=5),
+            _n("n4", "rank", ["n3"], "RankedResult", ranking_basis="count"),
             _n("n5", "aggregate", ["n1"], "AggregateResult", count_unit="UNIQUE_PUBLICATIONS", association_scope="APPROVED_FACULTY"),
-            _n("n6", "compare", ["n2", "n5"], "ComparisonResult", comparison_mode="difference"),
+            _n("n6", "compare", ["n4", "n5"], "ComparisonResult", comparison_mode="difference"),
         ]))
+
+        # Conflicting count_unit inside chain (HAVING overrides count_unit) -> REJECT
+        with self.assertRaises(QueryPlanValidationError):
+            compile_plan(_plan([
+                _n("n1", "scan", [], "EntitySet", entity="Publication"),
+                _n("n2", "aggregate", ["n1"], "AggregateResult", count_unit="UNIQUE_PUBLICATIONS"),
+                _n("n3", "having", ["n2"], "GroupedResult", field="count", predicate_op="gte", value=1, count_unit="LISTED_AUTHOR_SLOTS"),
+                _n("n4", "aggregate", ["n1"], "AggregateResult", count_unit="UNIQUE_PUBLICATIONS"),
+                _n("n5", "compare", ["n3", "n4"], "ComparisonResult", comparison_mode="difference"),
+            ]))
+
+        # QA2-FINAL-02: Required association_scope missing on SHARED_PUBLICATIONS -> REJECT
+        with self.assertRaises(QueryPlanValidationError):
+            compile_plan(_plan([
+                _n("n1", "scan", [], "EntitySet", entity="Publication"),
+                _n("n2", "aggregate", ["n1"], "AggregateResult", count_unit="SHARED_PUBLICATIONS"),
+                _n("n3", "aggregate", ["n1"], "AggregateResult", count_unit="SHARED_PUBLICATIONS"),
+                _n("n4", "compare", ["n2", "n3"], "ComparisonResult", comparison_mode="difference"),
+            ]))
+        # Matching required association_scope on SHARED_PUBLICATIONS -> OK
+        compile_plan(_plan([
+            _n("n1", "scan", [], "EntitySet", entity="Publication"),
+            _n("n2", "aggregate", ["n1"], "AggregateResult", count_unit="SHARED_PUBLICATIONS", association_scope="APPROVED_FACULTY"),
+            _n("n3", "aggregate", ["n1"], "AggregateResult", count_unit="SHARED_PUBLICATIONS", association_scope="APPROVED_FACULTY"),
+            _n("n4", "compare", ["n2", "n3"], "ComparisonResult", comparison_mode="difference"),
+        ]))
+
+        # QA2-FINAL-04: SORT fails closed on unknown upstream schema for non-alias field
+        with self.assertRaises(QueryPlanValidationError):
+            compile_plan(_plan([
+                _n("n1", "scan", [], "EntitySet", entity="Publication"),
+                _n("n2", "traverse", ["n1"], "RelationshipSet", relationship="approved_faculty", direction="forward"),
+                _n("n3", "sort", ["n2"], "RecordSet", field="full_name"),
+            ]))
+
+        # QA2-FINAL-05: Multiplying two count_unit measures rejected
+        with self.assertRaises(QueryPlanValidationError):
+            compile_plan(_plan([
+                _n("n1", "scan", [], "EntitySet", entity="Publication"),
+                _n("n2", "aggregate", ["n1"], "AggregateResult", count_unit="UNIQUE_PUBLICATIONS"),
+                _n("n3", "aggregate", ["n1"], "AggregateResult", count_unit="LISTED_AUTHOR_SLOTS"),
+                _n("n4", "compute", ["n2", "n3"], "ScalarResult", derived_op="multiplication", left_ref="n2.count", right_ref="n3.count", metric_unit="SCALAR_VALUE"),
+            ]))
 
     # --- Case H: Calendar year MUST reject DURATION_YEARS ---
     def test_case_h_calendar_year_rejects_duration_years(self):

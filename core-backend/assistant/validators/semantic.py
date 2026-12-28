@@ -56,8 +56,57 @@ _PASS_THROUGH_PROVENANCE_OPS = frozenset({
     OperationType.LIMIT,
     OperationType.HAVING,
 })
-_DISALLOWED_SCALAR_OR_DATE_METRIC_UNITS = frozenset({"PERCENTAGE", "RATIO", "DURATION_YEARS"})
-_CALENDAR_YEAR_FIELDS = frozenset({"Publication.publication_year"})
+# QA2-FINAL-01: Explicit field -> allowed metric_unit map (no loophole allowing DURATION_YEARS on arbitrary fields).
+_FIELD_ALLOWED_METRIC_UNITS: dict[str, frozenset[str]] = {
+    "Publication.publication_year": frozenset({"SCALAR_VALUE"}),
+    "Publication.publication_date": frozenset({"SCALAR_VALUE"}),
+    "PublicationAuthor.author_position": frozenset({"SCALAR_VALUE"}),
+}
+_DISALLOWED_UNDECLARED_METRIC_UNITS = frozenset({"PERCENTAGE", "RATIO", "DURATION_YEARS"})
+# QA2-FINAL-02: Explicit association-scope requirement policy per CountUnit.
+_SCOPE_REQUIRED_COUNT_UNITS = frozenset({
+    "FACULTY_ASSOCIATIONS",
+    "COLLABORATION_PAIRS",
+    "SHARED_PUBLICATIONS",
+})
+_SCOPE_OPTIONAL_COUNT_UNITS = frozenset({
+    "UNIQUE_PUBLICATIONS",
+    "LISTED_AUTHOR_SLOTS",
+    "DISTINCT_AUTHORS",
+    "FACULTY_MEMBERS",
+    "EXTERNAL_AUTHORS",
+})
+_DIMENSIONLESS_METRIC_UNITS = frozenset({"SCALAR_VALUE", "RATIO", "PERCENTAGE"})
+
+
+def _validate_scope_pair(
+    left: _UnitMetadata,
+    right: _UnitMetadata,
+    *,
+    node_id: str,
+    op_label: str,
+) -> list[str]:
+    """QA2-FINAL-02: Enforce association-scope compatibility per CountUnit policy."""
+    errs: list[str] = []
+    for side_name, meta in (("left", left), ("right", right)):
+        cu = meta.count_unit
+        if cu is None:
+            continue
+        if cu not in (_SCOPE_REQUIRED_COUNT_UNITS | _SCOPE_OPTIONAL_COUNT_UNITS):
+            errs.append(f"Node '{node_id}' ({op_label}): unknown scope policy for count_unit '{cu}' on {side_name} input.")
+        elif cu in _SCOPE_REQUIRED_COUNT_UNITS and not meta.association_scope:
+            errs.append(
+                f"Node '{node_id}' ({op_label}): count_unit '{cu}' on {side_name} input requires explicit 'association_scope'."
+            )
+    if (
+        (left.association_scope is not None or right.association_scope is not None)
+        and left.association_scope != right.association_scope
+    ):
+        errs.append(
+            f"Node '{node_id}' ({op_label}): incompatible or missing association_scope "
+            f"'{left.association_scope}' vs '{right.association_scope}'."
+        )
+    return errs
 
 
 @dataclass(frozen=True)
@@ -108,6 +157,19 @@ def _infer_projected_schema(
         res = f"ENTITY:{ent}" if isinstance(ent, str) and ent else None
     elif op in _SCHEMA_PRESERVING_OPS:
         res = _infer_projected_schema(inputs[0], nodes_by_id, memo) if inputs and inputs[0] in nodes_by_id else None
+    elif op == OperationType.JOIN and len(inputs) == 2:
+        ls = _infer_projected_schema(inputs[0], nodes_by_id, memo)
+        rs = _infer_projected_schema(inputs[1], nodes_by_id, memo)
+        if ls is not None and rs is not None and isinstance(ls, str) and isinstance(rs, str):
+            ents = set()
+            for s in (ls, rs):
+                if s.startswith("ENTITY:"):
+                    ents.add(s[7:])
+                elif s.startswith("ENTITIES:"):
+                    ents.update(s[9:].split(","))
+            res = f"ENTITIES:{','.join(sorted(ents))}" if ents else None
+        else:
+            res = None
     elif op == OperationType.SET_OPERATION and len(inputs) == 2:
         ls = _infer_projected_schema(inputs[0], nodes_by_id, memo)
         rs = _infer_projected_schema(inputs[1], nodes_by_id, memo)
@@ -235,6 +297,12 @@ def _upstream_produced_metrics(
                 if not err and fspec and ftype:
                     produced["value"] = ftype
         return produced
+
+    if dep_op in {OperationType.HAVING, OperationType.SORT, OperationType.LIMIT}:
+        dep_inputs = dep_node.get("inputs") or []
+        if dep_inputs and dep_inputs[0] in nodes_by_id:
+            return _upstream_produced_metrics(nodes_by_id[dep_inputs[0]], nodes_by_id, memo)
+        return {}
 
     if dep_op == OperationType.COMPUTE:
         produced["value"] = FieldDataType.FLOAT
@@ -693,10 +761,8 @@ def validate_semantic(
                     fref, entity_ctx, capability="aggregatable", node_id=nid, op_name=op.value, caller_scope=effective_scope
                 )
                 errors.extend(ferrs)
-            is_calendar_year = bool(
-                fspec is not None and f"{fspec.entity}.{fspec.logical_name}" in _CALENDAR_YEAR_FIELDS
-            )
-            is_date_field = ftype == FieldDataType.DATE
+            field_key = f"{fspec.entity}.{fspec.logical_name}" if fspec is not None else None
+            allowed_units = _FIELD_ALLOWED_METRIC_UNITS.get(field_key) if field_key else None
             if afn == "count_distinct" and fref is None:
                 errors.append(f"Node '{nid}' (aggregate): 'count_distinct' requires an explicit 'field'.")
             elif afn in _NUMERIC_AGG_FNS:
@@ -706,13 +772,16 @@ def validate_semantic(
                     errors.append(
                         f"Node '{nid}' (aggregate): '{afn}' requires numeric field (integer/float), got '{ftype.value}'."
                     )
-                elif mu in _DISALLOWED_SCALAR_OR_DATE_METRIC_UNITS:
-                    if mu == "DURATION_YEARS" and not is_calendar_year:
-                        pass
-                    else:
+                elif mu is not None and field_key is not None:
+                    if allowed_units is not None and mu not in allowed_units:
                         errors.append(
-                            f"Node '{nid}' (aggregate): '{afn}' over '{fref}' cannot use metric_unit='{mu}'; "
-                            "calendar years are not durations—use SCALAR_VALUE or compute a derived ratio/percentage."
+                            f"Node '{nid}' (aggregate): '{afn}' over '{field_key}' cannot use metric_unit='{mu}'; "
+                            f"allowed units: {sorted(allowed_units)}."
+                        )
+                    elif allowed_units is None and mu in _DISALLOWED_UNDECLARED_METRIC_UNITS:
+                        errors.append(
+                            f"Node '{nid}' (aggregate): '{afn}' over '{field_key}' cannot use metric_unit='{mu}' "
+                            "without an explicit semantic-unit declaration (fail-closed)."
                         )
             elif afn in _ORDERED_AGG_FNS:
                 if fref is None:
@@ -721,13 +790,16 @@ def validate_semantic(
                     errors.append(
                         f"Node '{nid}' (aggregate): '{afn}' requires ordered field (integer/float/date), got '{ftype.value}'."
                     )
-                elif mu in _DISALLOWED_SCALAR_OR_DATE_METRIC_UNITS:
-                    if mu == "DURATION_YEARS" and not (is_calendar_year or is_date_field):
-                        pass
-                    else:
+                elif mu is not None and field_key is not None:
+                    if allowed_units is not None and mu not in allowed_units:
                         errors.append(
-                            f"Node '{nid}' (aggregate): '{afn}' over '{fref}' cannot use metric_unit='{mu}'; "
-                            "calendar years and dates are not durations—use SCALAR_VALUE or derive via compute."
+                            f"Node '{nid}' (aggregate): '{afn}' over '{field_key}' cannot use metric_unit='{mu}'; "
+                            f"allowed units: {sorted(allowed_units)}."
+                        )
+                    elif allowed_units is None and mu in _DISALLOWED_UNDECLARED_METRIC_UNITS:
+                        errors.append(
+                            f"Node '{nid}' (aggregate): '{afn}' over '{field_key}' cannot use metric_unit='{mu}' "
+                            "without an explicit semantic-unit declaration (fail-closed)."
                         )
 
         elif op == OperationType.HAVING:
@@ -824,13 +896,7 @@ def validate_semantic(
                         errors.append(
                             f"Node '{nid}' (compare): incompatible metric_unit values '{left_meta.metric_unit}' vs '{right_meta.metric_unit}'."
                         )
-                    if (
-                        (left_meta.association_scope is not None or right_meta.association_scope is not None)
-                        and left_meta.association_scope != right_meta.association_scope
-                    ):
-                        errors.append(
-                            f"Node '{nid}' (compare): incompatible or missing association_scope '{left_meta.association_scope}' vs '{right_meta.association_scope}'."
-                        )
+                    errors.extend(_validate_scope_pair(left_meta, right_meta, node_id=nid, op_label="compare"))
 
         elif op == OperationType.COMPUTE:
             dop = args.get("derived_op")
@@ -891,13 +957,21 @@ def validate_semantic(
                                     f"Node '{nid}' (compute): '{dop}' requires matching units, got "
                                     f"({lm.count_unit or lm.metric_unit}) vs ({rm.count_unit or rm.metric_unit})."
                                 )
-                            elif (
-                                (lm.association_scope is not None or rm.association_scope is not None)
-                                and lm.association_scope != rm.association_scope
-                            ):
+                            else:
+                                errors.extend(_validate_scope_pair(lm, rm, node_id=nid, op_label="compute"))
+                        elif dop == "multiplication":
+                            # QA2-FINAL-05: Multiplying two distinct count units without a dimensionless factor is rejected.
+                            if lm.count_unit and rm.count_unit:
                                 errors.append(
-                                    f"Node '{nid}' (compute): '{dop}' requires matching association_scope."
+                                    f"Node '{nid}' (compute): 'multiplication' cannot multiply two count_unit measures "
+                                    f"('{lm.count_unit}' * '{rm.count_unit}'); use a scalar constant or dimensionless factor."
                                 )
+                            elif not (lm.metric_unit in _DIMENSIONLESS_METRIC_UNITS or rm.metric_unit in _DIMENSIONLESS_METRIC_UNITS):
+                                errors.append(
+                                    f"Node '{nid}' (compute): 'multiplication' requires at least one dimensionless metric_unit operand."
+                                )
+                        elif dop in {"division", "ratio"}:
+                            errors.extend(_validate_scope_pair(lm, rm, node_id=nid, op_label="compute"))
 
         elif op == OperationType.SORT:
             fref = args.get("field")
@@ -907,7 +981,11 @@ def validate_semantic(
             else:
                 if fref not in upstream_metrics and inputs:
                     up_schema = _infer_projected_schema(inputs[0], nodes_by_id, schema_memo)
-                    if isinstance(up_schema, tuple) and fref not in up_schema:
+                    if up_schema is None:
+                        errors.append(
+                            f"Node '{nid}' (sort): cannot validate non-alias field '{fref}' against unknown upstream schema (fail-closed)."
+                        )
+                    elif isinstance(up_schema, tuple) and fref not in up_schema:
                         errors.append(
                             f"Node '{nid}' (sort): field '{fref}' is not present in upstream projected schema {list(up_schema)}."
                         )
