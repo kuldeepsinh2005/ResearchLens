@@ -71,6 +71,9 @@ class _BoundedTopK:
         self.total = 0
         self._heap: list[tuple[_RevSortKey, dict[str, Any]]] = []
 
+    def should_keep(self, key: tuple[Any, ...]) -> bool:
+        return self.limit > 0 and (len(self._heap) < self.limit or key < self._heap[0][0].key)
+
     def push(self, key: tuple[Any, ...], row: dict[str, Any]) -> None:
         self.total += 1
         if self.limit <= 0:
@@ -872,59 +875,76 @@ def execute_traverse_relationship(
                             if _append_bounded_id(h2["approved_pubs"], pid, max_pub_ids_per_row):
                                 shared_ids_capped = True
 
-        out_rows = []
+        # Bounded top-K final result collector (never builds an unbounded out_rows list).
+        # Appending monotonic `topk.total` as the final key element preserves exact stable
+        # insertion-order tie-breaking and prevents heapq from comparing row dicts.
+        topk = _BoundedTopK(max_intermediate)
         for sfid in source_fids:
             hop1 = hop1_filtered[sfid]
-            unfiltered_hop1_fids = set(hop1_all_meta[sfid].keys()) if depth >= 2 else set(hop1.keys())
-            seen_partners: dict[str, int] = {}
+            unfiltered_hop1_fids = hop1_all_meta[sfid] if depth >= 2 else hop1
             for pfid, stats in sorted(hop1.items()):
-                seen_partners[pfid] = 1
-                out_rows.append({
-                    "id": pfid,
-                    **_safe_faculty_dict(active_faculty_map[pfid]),
-                    "source_faculty_id": sfid,
-                    "hop_distance": 1,
-                    "author_type": AuthorType.DDU_FACULTY.value,
-                    "shared_publication_ids": list(stats["raw_pubs"]),
-                    "approved_publication_ids": list(stats["approved_pubs"]),
-                    "raw_count": stats["raw_count"],
-                    "approved_count": stats["approved_count"],
-                    "association_scope": "BOTH_SEPARATED",
-                })
+                prof = active_faculty_map[pfid]
+                sort_key = (
+                    1,
+                    -stats["raw_count"],
+                    -stats["approved_count"],
+                    prof.full_name,
+                    pfid,
+                    topk.total,
+                )
+                if topk.should_keep(sort_key):
+                    topk.push(sort_key, {
+                        "id": pfid,
+                        **_safe_faculty_dict(prof),
+                        "source_faculty_id": sfid,
+                        "hop_distance": 1,
+                        "author_type": AuthorType.DDU_FACULTY.value,
+                        "shared_publication_ids": list(stats["raw_pubs"]),
+                        "approved_publication_ids": list(stats["approved_pubs"]),
+                        "raw_count": stats["raw_count"],
+                        "approved_count": stats["approved_count"],
+                        "association_scope": "BOTH_SEPARATED",
+                    })
+                else:
+                    topk.total += 1
             if depth >= 2 and not hop2_skipped_incomplete_hop1:
                 # Hop-2 expands ONLY across approved hop-1 edges, reports ONLY approved hop-2 edges/counts,
-                # and excludes ALL unfiltered hop-1 partners so a direct co-author filtered out by
-                # author_role at hop-1 cannot reappear as a hop-2 partner.
+                # excludes ALL unfiltered hop-1 partners so a direct co-author filtered out by author_role
+                # at hop-1 cannot reappear at hop-2, and deduplicates diamond paths per source faculty.
+                seen_hop2: set[str] = set()
                 for mid_fid in sorted(approved_hop1_by_seed.get(sfid, set())):
                     for pfid, stats in sorted(hop2_by_mid.get(mid_fid, {}).items()):
-                        if pfid == sfid or pfid in seen_partners or pfid in unfiltered_hop1_fids:
+                        if pfid == sfid or pfid in hop1 or pfid in seen_hop2 or pfid in unfiltered_hop1_fids:
                             continue
-                        seen_partners[pfid] = 2
-                        out_rows.append({
-                            "id": pfid,
-                            **_safe_faculty_dict(active_faculty_map[pfid]),
-                            "source_faculty_id": sfid,
-                            "via_faculty_id": mid_fid,
-                            "hop_distance": 2,
-                            "author_type": AuthorType.DDU_FACULTY.value,
-                            "shared_publication_ids": list(stats["approved_pubs"]),
-                            "approved_publication_ids": list(stats["approved_pubs"]),
-                            "raw_count": 0,
-                            "approved_count": stats["approved_count"],
-                            "association_scope": "APPROVED_FACULTY",
-                        })
+                        seen_hop2.add(pfid)
+                        prof = active_faculty_map[pfid]
+                        sort_key = (
+                            2,
+                            -stats["approved_count"],
+                            -stats["approved_count"],
+                            prof.full_name,
+                            pfid,
+                            topk.total,
+                        )
+                        if topk.should_keep(sort_key):
+                            topk.push(sort_key, {
+                                "id": pfid,
+                                **_safe_faculty_dict(prof),
+                                "source_faculty_id": sfid,
+                                "via_faculty_id": mid_fid,
+                                "hop_distance": 2,
+                                "author_type": AuthorType.DDU_FACULTY.value,
+                                "shared_publication_ids": list(stats["approved_pubs"]),
+                                "approved_publication_ids": list(stats["approved_pubs"]),
+                                "raw_count": 0,
+                                "approved_count": stats["approved_count"],
+                                "association_scope": "APPROVED_FACULTY",
+                            })
+                        else:
+                            topk.total += 1
 
-        out_rows.sort(
-            key=lambda r: (
-                r["hop_distance"],
-                -r["approved_count"] if r["hop_distance"] == 2 else -r["raw_count"],
-                -r["approved_count"],
-                r["FacultyProfile.full_name"],
-                r["id"],
-            )
-        )
-        total = len(out_rows)
-        sliced = out_rows[:max_intermediate]
+        total = topk.total
+        sliced = topk.sorted_rows()
         used_pubs: set[str] = set()
         used_fids: set[str] = set(source_fids)
         for r in sliced:
@@ -1179,77 +1199,95 @@ def execute_traverse_relationship(
                                 if aid not in entry["author_ids"]:
                                     entry["author_ids"].append(aid)
 
-        out_rows = []
+        # Bounded top-K final result collector (never builds an unbounded out_rows list).
+        # Appending monotonic `topk.total` as the final key element preserves exact stable
+        # insertion-order tie-breaking and prevents heapq from comparing row dicts.
+        topk = _BoundedTopK(max_intermediate)
         ambiguous_seen = False
 
         for sfid in source_fids:
             hop1_partners = hop1_partners_by_seed[sfid]
-            unfiltered_hop1_pkeys = (
-                unfiltered_hop1_pkeys_by_seed[sfid] if depth >= 2 else set(hop1_partners.keys())
-            )
-            seen_pkeys: set[str] = set()
+            unfiltered_hop1_pkeys = unfiltered_hop1_pkeys_by_seed[sfid] if depth >= 2 else hop1_partners
             for pkey, entry in sorted(hop1_partners.items()):
-                seen_pkeys.add(pkey)
                 if entry["is_ambiguous_external"] or entry["is_ambiguous_faculty_match"]:
                     ambiguous_seen = True
-                out_rows.append({
-                    "id": entry["author_id"],
-                    "partner_key": pkey,
-                    "source_faculty_id": sfid,
-                    "hop_distance": 1,
-                    "PublicationAuthor.id": entry["author_id"],
-                    "PublicationAuthor.faculty_id": entry["faculty_id"],
-                    "PublicationAuthor.author_name": entry["author_name"],
-                    "author_type": entry["author_type"],
-                    "is_ambiguous_external": entry["is_ambiguous_external"],
-                    "is_ambiguous_faculty_match": entry["is_ambiguous_faculty_match"],
-                    "shared_publication_ids": list(entry["raw_pubs"]),
-                    "approved_publication_ids": list(entry["approved_pubs"]),
-                    "raw_count": entry["raw_count"],
-                    "approved_count": entry["approved_count"],
-                    "association_scope": "RAW_LISTED_ALL",
-                    "_author_ids": entry["author_ids"],
-                })
+                sort_key = (
+                    1,
+                    -entry["raw_count"],
+                    -entry["approved_count"],
+                    entry["author_name"],
+                    pkey,
+                    topk.total,
+                )
+                if topk.should_keep(sort_key):
+                    topk.push(sort_key, {
+                        "id": entry["author_id"],
+                        "partner_key": pkey,
+                        "source_faculty_id": sfid,
+                        "hop_distance": 1,
+                        "PublicationAuthor.id": entry["author_id"],
+                        "PublicationAuthor.faculty_id": entry["faculty_id"],
+                        "PublicationAuthor.author_name": entry["author_name"],
+                        "author_type": entry["author_type"],
+                        "is_ambiguous_external": entry["is_ambiguous_external"],
+                        "is_ambiguous_faculty_match": entry["is_ambiguous_faculty_match"],
+                        "shared_publication_ids": list(entry["raw_pubs"]),
+                        "approved_publication_ids": list(entry["approved_pubs"]),
+                        "raw_count": entry["raw_count"],
+                        "approved_count": entry["approved_count"],
+                        "association_scope": "RAW_LISTED_ALL",
+                        "_author_ids": entry["author_ids"],
+                    })
+                else:
+                    topk.total += 1
             if depth >= 2 and not hop2_skipped_incomplete_hop1:
                 # Hop-2 expands ONLY across approved hop-1 edges, includes ONLY approved hop-2 edges,
-                # and excludes ALL unfiltered hop-1 partners so role-filtered direct co-authors cannot
-                # reappear as hop-2 partners.
+                # excludes ALL unfiltered hop-1 partners so role-filtered direct co-authors cannot
+                # reappear as hop-2 partners, and deduplicates diamond paths per source faculty.
+                seen_hop2_pkeys: set[str] = set()
                 for mid_fid in sorted(approved_hop1_ddu_by_seed.get(sfid, set())):
                     for pkey, entry in sorted(hop2_by_mid.get(mid_fid, {}).items()):
-                        if pkey == f"ddu:{sfid}" or pkey in seen_pkeys or pkey in unfiltered_hop1_pkeys:
+                        if (
+                            pkey == f"ddu:{sfid}"
+                            or pkey in hop1_partners
+                            or pkey in seen_hop2_pkeys
+                            or pkey in unfiltered_hop1_pkeys
+                        ):
                             continue
-                        seen_pkeys.add(pkey)
-                        out_rows.append({
-                            "id": entry["author_id"],
-                            "partner_key": pkey,
-                            "source_faculty_id": sfid,
-                            "via_faculty_id": mid_fid,
-                            "hop_distance": 2,
-                            "PublicationAuthor.id": entry["author_id"],
-                            "PublicationAuthor.faculty_id": entry["faculty_id"],
-                            "PublicationAuthor.author_name": entry["author_name"],
-                            "author_type": entry["author_type"],
-                            "is_ambiguous_external": False,
-                            "is_ambiguous_faculty_match": False,
-                            "shared_publication_ids": list(entry["approved_pubs"]),
-                            "approved_publication_ids": list(entry["approved_pubs"]),
-                            "raw_count": 0,
-                            "approved_count": entry["approved_count"],
-                            "association_scope": "APPROVED_FACULTY",
-                            "_author_ids": entry["author_ids"],
-                        })
+                        seen_hop2_pkeys.add(pkey)
+                        sort_key = (
+                            2,
+                            -entry["approved_count"],
+                            -entry["approved_count"],
+                            entry["author_name"],
+                            pkey,
+                            topk.total,
+                        )
+                        if topk.should_keep(sort_key):
+                            topk.push(sort_key, {
+                                "id": entry["author_id"],
+                                "partner_key": pkey,
+                                "source_faculty_id": sfid,
+                                "via_faculty_id": mid_fid,
+                                "hop_distance": 2,
+                                "PublicationAuthor.id": entry["author_id"],
+                                "PublicationAuthor.faculty_id": entry["faculty_id"],
+                                "PublicationAuthor.author_name": entry["author_name"],
+                                "author_type": entry["author_type"],
+                                "is_ambiguous_external": False,
+                                "is_ambiguous_faculty_match": False,
+                                "shared_publication_ids": list(entry["approved_pubs"]),
+                                "approved_publication_ids": list(entry["approved_pubs"]),
+                                "raw_count": 0,
+                                "approved_count": entry["approved_count"],
+                                "association_scope": "APPROVED_FACULTY",
+                                "_author_ids": entry["author_ids"],
+                            })
+                        else:
+                            topk.total += 1
 
-        out_rows.sort(
-            key=lambda r: (
-                r["hop_distance"],
-                -r["approved_count"] if r["hop_distance"] == 2 else -r["raw_count"],
-                -r["approved_count"],
-                r["PublicationAuthor.author_name"],
-                r["partner_key"],
-            )
-        )
-        total = len(out_rows)
-        sliced = out_rows[:max_intermediate]
+        total = topk.total
+        sliced = topk.sorted_rows()
         used_pubs = set()
         used_fids = set(source_fids)
         used_author_ids: set[str] = set()
@@ -1258,8 +1296,6 @@ def execute_traverse_relationship(
             if r["PublicationAuthor.faculty_id"]:
                 used_fids.add(r["PublicationAuthor.faculty_id"])
             used_author_ids.update(r.pop("_author_ids", ()))
-        for r in out_rows[max_intermediate:]:
-            r.pop("_author_ids", None)
         partner_budget_exceeded = hop1_partner_overflow or unfiltered_hop1_overflow or hop2_partner_overflow
         incomplete = bool(scan_state["incomplete"]) or partner_budget_exceeded
         notes = [

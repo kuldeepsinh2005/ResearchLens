@@ -1498,3 +1498,229 @@ class TestQA3CorrectnessIV(TestCase):
         self.assertEqual(len(crow["shared_publication_ids"]), 5)
         self.assertEqual(len(crow["approved_publication_ids"]), 5)
         self.assertIn("shared_pub_ids_capped", col.notes)
+
+
+class TestQA3CorrectnessV(TestCase):
+    """Focused PostgreSQL regression tests for QA-3 Correctness V (bounded final output)."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.dept = Department.objects.create(code="CE5", name="Computer Engineering V", is_active=True)
+
+        def _fac(email: str, name: str):
+            u = User.objects.create_user(email=email, password="pw", role="FACULTY", is_active=True)
+            return FacultyProfile.objects.create(
+                user=u, department=cls.dept, full_name=name, designation="Professor", is_active=True,
+            )
+
+        def _link_pub(title: str, fac_a: FacultyProfile, fac_b: FacultyProfile):
+            pub = Publication.objects.create(title=title, publication_year=2025, venue_type="JOURNAL")
+            PublicationAuthor.objects.create(
+                publication=pub, faculty=fac_a, author_name=fac_a.full_name,
+                author_position=1, approval_status=ApprovalStatus.APPROVED,
+            )
+            PublicationAuthor.objects.create(
+                publication=pub, faculty=fac_b, author_name=fac_b.full_name,
+                author_position=2, approval_status=ApprovalStatus.APPROVED,
+            )
+            return pub
+
+        # Multi-seed star topology (no intermediate-budget overflow at max_intermediate=4,
+        # while combined deduplicated hop-1 + hop-2 rows across [seed_1, seed_2] total 8 > 4):
+        #   seed_1 <-> mid (1 app)
+        #   seed_2 <-> mid (1 app)
+        #   mid <-> target_a (2 app)
+        #   mid <-> target_b (1 app)
+        # Per-seed candidates:
+        #   seed_1: hop-1 mid (1); hop-2 target_a (2), seed_2 (1), target_b (1)  [4 rows]
+        #   seed_2: hop-1 mid (1); hop-2 target_a (2), seed_1 (1), target_b (1)  [4 rows]
+        # Total deduplicated candidates = 8; max_intermediate = 4 -> exact top-4 with scan_incomplete=False!
+        cls.seed_1 = _fac("v_s1@ddu.ac.in", "Dr. V Seed One")
+        cls.seed_2 = _fac("v_s2@ddu.ac.in", "Dr. V Seed Two")
+        cls.mid = _fac("v_mid@ddu.ac.in", "Dr. V Bridge Mid")
+        cls.target_a = _fac("v_ta@ddu.ac.in", "Dr. V Target Alpha")
+        cls.target_b = _fac("v_tb@ddu.ac.in", "Dr. V Target Beta")
+
+        _link_pub("V Star S1 Mid", cls.seed_1, cls.mid)
+        _link_pub("V Star S2 Mid", cls.seed_2, cls.mid)
+        _link_pub("V Star Mid TA 1", cls.mid, cls.target_a)
+        _link_pub("V Star Mid TA 2", cls.mid, cls.target_a)
+        _link_pub("V Star Mid TB 1", cls.mid, cls.target_b)
+
+        # Isolated diamond topology for duplicate hop-2 deduplication per source faculty:
+        #   d_seed <-> d_mid_1 <-> d_target  (all APPROVED)
+        #   d_seed <-> d_mid_2 <-> d_target  (all APPROVED)
+        cls.d_seed = _fac("v_ds@ddu.ac.in", "Dr. V Diamond Seed")
+        cls.d_mid_1 = _fac("v_dm1@ddu.ac.in", "Dr. V Diamond Mid One")
+        cls.d_mid_2 = _fac("v_dm2@ddu.ac.in", "Dr. V Diamond Mid Two")
+        cls.d_target = _fac("v_dt@ddu.ac.in", "Dr. V Diamond Target")
+
+        _link_pub("V Diamond S M1", cls.d_seed, cls.d_mid_1)
+        _link_pub("V Diamond S M2", cls.d_seed, cls.d_mid_2)
+        _link_pub("V Diamond M1 T", cls.d_mid_1, cls.d_target)
+        _link_pub("V Diamond M2 T", cls.d_mid_2, cls.d_target)
+
+    def _run_with_heap_spy(self, fn):
+        """Wrap _BoundedTopK.push to verify actual heap size stays <= limit on every push."""
+        from assistant.relationships_exec import _BoundedTopK
+
+        orig_push = _BoundedTopK.push
+        stats = {"push_calls": 0, "max_heap_seen": 0, "limits_seen": set()}
+
+        def _spy_push(self_heap, key, row):
+            orig_push(self_heap, key, row)
+            stats["push_calls"] += 1
+            stats["limits_seen"].add(self_heap.limit)
+            if len(self_heap._heap) > stats["max_heap_seen"]:
+                stats["max_heap_seen"] = len(self_heap._heap)
+            assert len(self_heap._heap) <= self_heap.limit
+
+        with patch.object(_BoundedTopK, "push", _spy_push):
+            result = fn()
+        return result, stats
+
+    def test_corr5_coauthored_with_bounded_topk_ordering_exact_total_and_multi_seed(self):
+        rel = get_relationship("coauthored_with")
+        out, spy = self._run_with_heap_spy(
+            lambda: execute_traverse_relationship(
+                rel,
+                source_ids=[str(self.seed_1.id), str(self.seed_2.id)],
+                direction="symmetric",
+                depth=2,
+                max_intermediate=4,
+            )
+        )
+        # Verify the bounded top-K heap was actually used and never exceeded max_intermediate=4
+        self.assertGreater(spy["push_calls"], 0)
+        self.assertEqual(spy["limits_seen"], {4})
+        self.assertLessEqual(spy["max_heap_seen"], 4)
+
+        # Ordinary output truncation (8 exact deduplicated rows across 2 seeds -> top-4 retained)
+        self.assertFalse(out.scan_incomplete)
+        self.assertTrue(out.truncated)
+        self.assertEqual(out.total_count, 8)
+        self.assertEqual(len(out.rows), 4)
+        self.assertNotIn("scan_incomplete", out.notes)
+        self.assertNotIn("total_count_is_lower_bound", out.notes)
+
+        # Exact ordering + stable insertion-order tie-breaking across tied multi-seed rows:
+        #   1. hop-1 (seed_1 -> mid, raw=1, app=1)
+        #   2. hop-1 (seed_2 -> mid, raw=1, app=1)
+        #   3. hop-2 (seed_1 -> target_a, raw=0, app=2, via=mid)
+        #   4. hop-2 (seed_2 -> target_a, raw=0, app=2, via=mid)
+        expected = [
+            (1, str(self.seed_1.id), str(self.mid.id), 1, 1),
+            (1, str(self.seed_2.id), str(self.mid.id), 1, 1),
+            (2, str(self.seed_1.id), str(self.target_a.id), 0, 2),
+            (2, str(self.seed_2.id), str(self.target_a.id), 0, 2),
+        ]
+        actual = [
+            (r["hop_distance"], r["source_faculty_id"], r["id"], r["raw_count"], r["approved_count"])
+            for r in out.rows
+        ]
+        self.assertEqual(actual, expected)
+        self.assertEqual(out.rows[2]["via_faculty_id"], str(self.mid.id))
+        self.assertEqual(out.rows[3]["via_faculty_id"], str(self.mid.id))
+
+        # Incomplete scan on the exact same multi-seed query sets scan_incomplete=True + lower-bound note
+        inc = execute_traverse_relationship(
+            rel,
+            source_ids=[str(self.seed_1.id), str(self.seed_2.id)],
+            direction="symmetric",
+            depth=2,
+            max_intermediate=4,
+            max_scanned_pubs=2,
+        )
+        self.assertTrue(inc.scan_incomplete)
+        self.assertTrue(inc.truncated)
+        self.assertIn("scan_incomplete", inc.notes)
+        self.assertIn("total_count_is_lower_bound", inc.notes)
+        self.assertLessEqual(len(inc.rows), 4)
+
+    def test_corr5_coauthored_with_listed_bounded_topk_hop1_hop2_and_multi_seed(self):
+        rel = get_relationship("coauthored_with_listed")
+        # max_intermediate=4 -> complete scan, exact total=8, top-4 retained (2 hop-1 + 2 highest-count hop-2)
+        out, spy = self._run_with_heap_spy(
+            lambda: execute_traverse_relationship(
+                rel,
+                source_ids=[str(self.seed_1.id), str(self.seed_2.id)],
+                direction="forward",
+                depth=2,
+                max_intermediate=4,
+            )
+        )
+        self.assertGreater(spy["push_calls"], 0)
+        self.assertEqual(spy["limits_seen"], {4})
+        self.assertLessEqual(spy["max_heap_seen"], 4)
+
+        self.assertFalse(out.scan_incomplete)
+        self.assertTrue(out.truncated)
+        self.assertEqual(out.total_count, 8)
+        self.assertEqual(len(out.rows), 4)
+        self.assertNotIn("scan_incomplete", out.notes)
+        self.assertNotIn("total_count_is_lower_bound", out.notes)
+
+        expected = [
+            (1, str(self.seed_1.id), f"ddu:{self.mid.id}", 1, 1),
+            (1, str(self.seed_2.id), f"ddu:{self.mid.id}", 1, 1),
+            (2, str(self.seed_1.id), f"ddu:{self.target_a.id}", 0, 2),
+            (2, str(self.seed_2.id), f"ddu:{self.target_a.id}", 0, 2),
+        ]
+        actual = [
+            (r["hop_distance"], r["source_faculty_id"], r["partner_key"], r["raw_count"], r["approved_count"])
+            for r in out.rows
+        ]
+        self.assertEqual(actual, expected)
+        self.assertEqual(out.rows[2]["via_faculty_id"], str(self.mid.id))
+        self.assertEqual(out.rows[3]["via_faculty_id"], str(self.mid.id))
+        # Ensure internal _author_ids scratch key is stripped from returned rows
+        self.assertTrue(all("_author_ids" not in r for r in out.rows))
+
+        # Incomplete scan vs ordinary output truncation distinction on coauthored_with_listed
+        inc = execute_traverse_relationship(
+            rel,
+            source_ids=[str(self.seed_1.id), str(self.seed_2.id)],
+            direction="forward",
+            depth=2,
+            max_intermediate=4,
+            max_scanned_pubs=2,
+        )
+        self.assertTrue(inc.scan_incomplete)
+        self.assertTrue(inc.truncated)
+        self.assertIn("scan_incomplete", inc.notes)
+        self.assertIn("total_count_is_lower_bound", inc.notes)
+
+    def test_corr5_diamond_hop2_deduplicated_per_source_faculty(self):
+        expected_via = min(str(self.d_mid_1.id), str(self.d_mid_2.id))
+
+        co = execute_traverse_relationship(
+            get_relationship("coauthored_with"),
+            source_ids=[str(self.d_seed.id)],
+            direction="symmetric",
+            depth=2,
+        )
+        self.assertFalse(co.scan_incomplete)
+        self.assertFalse(co.truncated)
+        self.assertEqual(co.total_count, 3)  # d_mid_1, d_mid_2, d_target (NOT 4!)
+        target_rows = [r for r in co.rows if r["id"] == str(self.d_target.id)]
+        self.assertEqual(len(target_rows), 1)
+        self.assertEqual(target_rows[0]["hop_distance"], 2)
+        self.assertEqual(target_rows[0]["via_faculty_id"], expected_via)
+        self.assertEqual(target_rows[0]["raw_count"], 0)
+        self.assertEqual(target_rows[0]["approved_count"], 1)
+
+        col = execute_traverse_relationship(
+            get_relationship("coauthored_with_listed"),
+            source_ids=[str(self.d_seed.id)],
+            direction="forward",
+            depth=2,
+        )
+        self.assertFalse(col.scan_incomplete)
+        self.assertFalse(col.truncated)
+        self.assertEqual(col.total_count, 3)
+        col_target_rows = [r for r in col.rows if r["partner_key"] == f"ddu:{self.d_target.id}"]
+        self.assertEqual(len(col_target_rows), 1)
+        self.assertEqual(col_target_rows[0]["hop_distance"], 2)
+        self.assertEqual(col_target_rows[0]["via_faculty_id"], expected_via)
+        self.assertEqual(col_target_rows[0]["raw_count"], 0)
+        self.assertEqual(col_target_rows[0]["approved_count"], 1)
