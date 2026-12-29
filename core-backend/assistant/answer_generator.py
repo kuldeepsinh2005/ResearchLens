@@ -77,6 +77,11 @@ _SYSTEM_PROMPT = (
     "5. Do not output SQL, Python, internal field names, or private emails."
 )
 
+_SYSTEM_PROMPT_NO_CITATIONS = _SYSTEM_PROMPT.replace(
+    "opaque citation tags copied strictly from evidence.valid_citations (e.g. 'P1', 'F1', 'D1', 'A1')",
+    "citations set strictly to [] (evidence.valid_citations is empty; output NO bracketed citation tags)",
+)
+
 
 def get_answer_model_config() -> tuple[str, str, float]:
     base_url = str(
@@ -144,16 +149,22 @@ def synthesize_and_verify_answer(
 
     _, default_model, answer_timeout_s = get_answer_model_config()
     model = (model_override or default_model).strip()
+    has_citations = bool(bundle.citations)
     user_payload: dict[str, Any] = {
         "question": question,
         "interpreted_as": str(ask_body.get("interpreted_as") or ""),
         "status": status,
         "evidence": bundle.to_llm_dict(),
     }
+    if not has_citations:
+        user_payload["citation_instruction"] = (
+            "evidence.valid_citations is empty. Set citations to [] on every segment "
+            "and do NOT include any bracketed citation tags in segment text."
+        )
 
     try:
         raw_output, _usage = call_ollama_chat_json(
-            system_prompt=_SYSTEM_PROMPT,
+            system_prompt=_SYSTEM_PROMPT if has_citations else _SYSTEM_PROMPT_NO_CITATIONS,
             user_payload=user_payload,
             json_schema=ANSWER_JSON_SCHEMA,
             remaining_deadline_s=remaining_deadline_s,

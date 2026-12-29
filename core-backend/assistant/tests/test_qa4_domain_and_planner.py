@@ -7,7 +7,7 @@ import time
 from unittest.mock import MagicMock, patch
 import uuid
 
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 import httpx
 
 from assistant.compiler import compile_plan
@@ -299,6 +299,7 @@ class TestQA4OllamaClient(SimpleTestCase):
         self.assertNotIn("SYS", log_joined)
 
 
+@override_settings(ASSISTANT_V2_PLANNER_MODE="direct_dag")
 class TestQA4Planner(SimpleTestCase):
     def test_dynamic_registry_summary_and_all_few_shots_compile(self):
         summary = build_registry_summary()

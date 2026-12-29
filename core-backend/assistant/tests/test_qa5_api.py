@@ -49,6 +49,7 @@ QA5_ADDITIVE_KEYS = {
 @override_settings(
     CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "qa5-api-test"}},
 )
+@override_settings(ASSISTANT_V2_PLANNER_MODE="direct_dag")
 class TestQA5API(TestCase):
     @classmethod
     def setUpTestData(cls):

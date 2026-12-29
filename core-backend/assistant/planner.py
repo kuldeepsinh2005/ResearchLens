@@ -13,6 +13,7 @@ import json
 import time
 from typing import Any
 
+from django.conf import settings
 from django.utils import timezone
 
 from assistant.compiler import QueryPlanValidationError, compile_plan
@@ -425,7 +426,30 @@ def plan_with_llm(
     adaptive_mode_instruction: str | None = None,
     model_override: str | None = None,
 ) -> PlannerOutcome:
-    """Invoke Ollama planner, run QA-2 + UUID validation, and perform at most 1 repair."""
+    """Invoke Ollama planner, run QA-2 + UUID validation, and perform at most 1 repair.
+
+    Dispatches to the flat `QuerySpec` -> deterministic QA-2 builder when
+    `settings.ASSISTANT_V2_PLANNER_MODE == "query_spec"` (default), or keeps the
+    legacy `"direct_dag"` planner intact.
+    """
+    planner_mode = str(getattr(settings, "ASSISTANT_V2_PLANNER_MODE", "query_spec") or "query_spec").strip().lower()
+    if planner_mode == "query_spec":
+        from .query_spec import plan_with_query_spec
+
+        return plan_with_query_spec(
+            question=question,
+            context=context,
+            caller_scope=caller_scope,
+            trusted_uuids=trusted_uuids,
+            deadline_monotonic=deadline_monotonic,
+            max_llm_calls=max_llm_calls,
+            llm_calls_already_used=llm_calls_already_used,
+            trusted_bindings=trusted_bindings,
+            previous_step_summary=previous_step_summary,
+            adaptive_mode_instruction=adaptive_mode_instruction,
+            model_override=model_override,
+        )
+
     system_prompt = build_system_prompt()
     llm_calls_used = 0
     repair_attempts = 0

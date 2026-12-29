@@ -27,6 +27,7 @@ DEFAULT_PLANNER_MODEL: str = "llama3.2:latest"
 DEFAULT_PLANNER_TIMEOUT_SECONDS: float = 25.0
 MIN_OLLAMA_DEADLINE_S: float = 2.0
 PLANNER_NUM_CTX: int = 4096
+QUERY_SPEC_NUM_PREDICT: int = 640
 
 
 class OllamaPlannerError(RuntimeError):
@@ -231,6 +232,32 @@ def call_ollama_planner(
     return parsed
 
 
+def call_ollama_query_spec(
+    *,
+    system_prompt: str,
+    user_payload: dict[str, Any],
+    json_schema: dict[str, Any],
+    remaining_deadline_s: float,
+    num_predict: int = QUERY_SPEC_NUM_PREDICT,
+    model_override: str | None = None,
+) -> dict[str, Any]:
+    """Invoke Ollama /api/chat with a bounded `num_predict` for flat `QuerySpec` planning."""
+    _, default_model, planner_timeout_s = get_ollama_planner_config()
+    model = (model_override or default_model).strip()
+    parsed, _ = call_ollama_chat_json(
+        system_prompt=system_prompt,
+        user_payload=user_payload,
+        json_schema=json_schema,
+        remaining_deadline_s=remaining_deadline_s,
+        timeout_s=planner_timeout_s,
+        model=model,
+        num_predict=num_predict,
+        log_label="planner",
+        include_num_predict=True,
+    )
+    return parsed
+
+
 __all__ = [
     "DEFAULT_OLLAMA_BASE_URL",
     "DEFAULT_PLANNER_MODEL",
@@ -238,8 +265,10 @@ __all__ = [
     "MIN_OLLAMA_DEADLINE_S",
     "OllamaPlannerError",
     "PLANNER_NUM_CTX",
+    "QUERY_SPEC_NUM_PREDICT",
     "call_ollama_chat_json",
     "call_ollama_planner",
     "call_ollama_planner_with_usage",
+    "call_ollama_query_spec",
     "get_ollama_planner_config",
 ]

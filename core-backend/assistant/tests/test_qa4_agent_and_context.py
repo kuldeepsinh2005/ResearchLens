@@ -8,7 +8,7 @@ from unittest.mock import patch
 import uuid
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
 from assistant.agent import _context_from_bindings, run_agent_ask
 from assistant.compiler import compile_plan
@@ -63,6 +63,7 @@ def _unit_vec(idx: int) -> list[float]:
     return v
 
 
+@override_settings(ASSISTANT_V2_PLANNER_MODE="direct_dag")
 class TestQA4AgentAndContext(TestCase):
     @classmethod
     def setUpTestData(cls):

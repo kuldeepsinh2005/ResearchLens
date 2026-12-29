@@ -41,19 +41,28 @@ HIGH_CONFIDENCE_MIN_MARGIN: float = 0.08
 SUGGESTED_MIN_SCORE: float = 0.65
 MAX_CANDIDATES: int = 10
 
+_POSSESSIVE_SUFFIX_RE = re.compile(r"['’]s\b", re.IGNORECASE)
 _CONVERSATIONAL_SUFFIX_RE = re.compile(
-    r"(?:\s+(?:sir|ma['’]?am|madam|ji))+$",
+    r"(?:\s+(?:sir|ma['’]?am|madam|ji|mr|mrs|ms|miss|dr|prof|professor|shri|smt|er)\.?)+\s*$",
     re.IGNORECASE,
 )
 
 
 def _strip_conversational_suffix(text: str) -> str:
     cleaned = " ".join((text or "").split()).strip()
-    return _CONVERSATIONAL_SUFFIX_RE.sub("", cleaned).strip()
+    # Iteratively strip trailing possessives ('s) and informal/formal honorific suffixes
+    # in any order (e.g. "Brijesh Sir's" -> "Brijesh", "Dr. Mehta's" -> "Dr. Mehta").
+    while cleaned:
+        updated = _POSSESSIVE_SUFFIX_RE.sub("", cleaned).strip()
+        updated = _CONVERSATIONAL_SUFFIX_RE.sub("", updated).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
 
 
 def normalize_faculty_query(raw: str | None) -> str:
-    """Strip conversational suffixes and honorific prefixes via normalize_person_name()."""
+    """Strip conversational suffixes, possessives, and honorifics via normalize_person_name()."""
     if not isinstance(raw, str) or not raw.strip():
         return ""
     without_suffix = _strip_conversational_suffix(raw)

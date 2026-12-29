@@ -63,6 +63,7 @@ EXPECTED_ASK_KEYS = {
 @override_settings(
     CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "qa4-api-test"}},
 )
+@override_settings(ASSISTANT_V2_PLANNER_MODE="direct_dag")
 class TestQA4APIs(TestCase):
     @classmethod
     def setUpTestData(cls):
