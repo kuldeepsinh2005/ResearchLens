@@ -13,7 +13,7 @@ from assistant.answer_generator import (
     ANSWER_NUM_PREDICT,
     synthesize_and_verify_answer,
 )
-from assistant.answer_verifier import build_deterministic_answer, verify_generated_answer
+from assistant.answer_verifier import _mask_quotes, build_deterministic_answer, verify_generated_answer
 from assistant.config import MAX_EVIDENCE_CHARS
 from assistant.evidence_builder import build_evidence_bundle, validate_external_url
 from assistant.ollama_client import OllamaPlannerError
@@ -1406,3 +1406,319 @@ class TestQA5CorrectnessIIRegressions(SimpleTestCase):
             ask_body=ask_dup,
         )
         self.assertEqual(amb_dup.verification_status, "fallback_deterministic")
+
+
+class TestQA5CorrectnessIIIRegressions(SimpleTestCase):
+    """Regression suite for QA-5 Correctness III (Objectives A-G)."""
+
+    def _ambig_bundle(self):
+        ask = _base_ask(
+            result_type="RelationshipSet",
+            data={
+                "entity_name": "FacultyProfile",
+                "rows": [
+                    {
+                        "PublicationAuthor.id": AUTH_1,
+                        "PublicationAuthor.publication_id": PUB_1,
+                        "PublicationAuthor.author_name": "A. Patel",
+                        "is_ambiguous_faculty_match": True,
+                    }
+                ],
+                "total_count": 1,
+            },
+        )
+        return ask, build_evidence_bundle(ask)
+
+    def _rel_bundle(self):
+        ask = _base_ask(
+            result_type="RelationshipSet",
+            data={
+                "entity_name": "FacultyProfile",
+                "rows": [
+                    {
+                        "FacultyProfile.id": FAC_1,
+                        "FacultyProfile.full_name": "Dr. Alice Patel",
+                        "raw_count": 3,
+                        "approved_count": 0,
+                        "hop_distance": 1,
+                        "match_kind": "raw_name_match",
+                    }
+                ],
+                "total_count": 1,
+            },
+        )
+        return ask, build_evidence_bundle(ask)
+
+    def test_objective_a_negation_across_independent_clauses_and_approval_regex(self):
+        ask_amb, b_amb = self._ambig_bundle()
+        for bad_text in (
+            "The association is not approved and it is an approved association [A1].",
+            "The publication is not approved, and its association is approved [A1].",
+            "The result does not contain a verified relationship, and it contains an approved relationship [A1].",
+            "The publication is not associated with the faculty member, and the faculty member is an approved author [A1].",
+            "The ambiguous match is a confirmed DDU faculty [A1].",
+        ):
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": bad_text, "citations": ["A1"]}]},
+                bundle=b_amb,
+                ask_body=ask_amb,
+            )
+            self.assertEqual(res.verification_status, "fallback_deterministic", msg=bad_text)
+            self.assertTrue(
+                any(i["code"] == "approval_semantics_contradiction" for i in res.issues),
+                msg=f"{bad_text}: {res.issues}",
+            )
+
+        # Raw qualifier adjective must NOT suppress approved association inside the same clause
+        ask_rel, b_rel = self._rel_bundle()
+        raw_as_app = verify_generated_answer(
+            raw_output={"segments": [{"text": "The 3 raw matches are an approved association [F1].", "citations": ["F1"]}]},
+            bundle=b_rel,
+            ask_body=ask_rel,
+        )
+        self.assertEqual(raw_as_app.verification_status, "fallback_deterministic")
+        self.assertTrue(any(i["code"] == "approval_semantics_contradiction" for i in raw_as_app.issues), msg=raw_as_app.issues)
+
+        # "at least" must NOT suppress "exact total"
+        ask_lb = _base_ask(
+            result_type="AggregateResult",
+            data={"scalar_value": 500, "total_count": 1},
+            provenance={"operation_id": "n1", "operation_type": "aggregate", "result_type": "AggregateResult", "status": "PARTIAL_DATA", "notes": ["total_count_is_lower_bound"]},
+        )
+        b_lb = build_evidence_bundle(ask_lb)
+        lb_exact = verify_generated_answer(
+            raw_output={"segments": [{"text": "The result is at least 500, an exact total.", "citations": []}]},
+            bundle=b_lb,
+            ask_body=ask_lb,
+        )
+        self.assertEqual(lb_exact.verification_status, "fallback_deterministic")
+        self.assertTrue(any(i["code"] == "lower_bound_claimed_exact" for i in lb_exact.issues), msg=lb_exact.issues)
+
+        # Positive controls (shared-subject coordinated predicates & honest negative disclosures)
+        for good_text in (
+            "The association is not approved and is still pending [A1].",
+            "The publication is not approved but has a pending association [A1].",
+            "The faculty member is not listed as an approved author [A1].",
+            "The publication has no approved association [A1].",
+            "The match is not an approved or verified association [A1].",
+        ):
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": good_text, "citations": ["A1"]}]},
+                bundle=b_amb,
+                ask_body=ask_amb,
+            )
+            self.assertEqual(res.verification_status, "verified", msg=f"{good_text}: {res.issues}")
+
+        for good_lb in (
+            "The result is not an exact count and may be incomplete.",
+            "The result is not an exact total and complete list.",
+        ):
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": good_lb, "citations": []}]},
+                bundle=b_lb,
+                ask_body=ask_lb,
+            )
+            self.assertEqual(res.verification_status, "verified", msg=f"{good_lb}: {res.issues}")
+
+    def test_objective_b_suggestion_citations_in_array_and_inline(self):
+        ask = _base_ask(
+            result_type="EntitySet",
+            data={
+                "entity_name": "Publication",
+                "rows": [{"Publication.id": PUB_1, "Publication.title": "Graph Security", "Publication.publication_year": 2025}],
+                "total_count": 1,
+            },
+            suggestions=[{"id": SUG_1, "title": "Related Direction"}],
+        )
+        bundle = build_evidence_bundle(ask)
+
+        # Inline only, array-only with P1, array-only alone, and both -> all core suggestion_cited_as_fact
+        for label, seg in (
+            ("inline_only", {"text": "The system suggests considering this direction [S1].", "citations": []}),
+            ("array_only_with_p1", {"text": "The system suggests considering this possible research direction.", "citations": ["P1", "S1"]}),
+            ("array_only", {"text": "The system suggests this direction.", "citations": ["S1"]}),
+            ("both_inline_and_array", {"text": "Graph Security matches [P1] and see [S1].", "citations": ["P1", "S1"]}),
+        ):
+            res = verify_generated_answer(raw_output={"segments": [seg]}, bundle=bundle, ask_body=ask)
+            self.assertEqual(res.verification_status, "fallback_deterministic", msg=label)
+            self.assertTrue(any(i["code"] == "suggestion_cited_as_fact" for i in res.issues), msg=f"{label}: {res.issues}")
+
+        # Unknown non-suggestion tag alongside valid P1 still follows Tier-1 peripheral strip
+        unk = verify_generated_answer(
+            raw_output={"segments": [{"text": "Found 1 publication from 2025 [P1] [P99].", "citations": ["P1", "P99"]}]},
+            bundle=bundle,
+            ask_body=ask,
+        )
+        self.assertEqual(unk.verification_status, "partially_verified")
+        self.assertTrue(any(i["code"] == "invalid_citation_stripped" for i in unk.issues))
+
+        # Legitimate suggestion wording without S1 tag (status="empty" with suggestions -> not_applicable)
+        ask_empty_sug = _base_ask(status="empty", data=None, suggestions=[{"id": SUG_1, "title": "Related Direction"}])
+        empty_res = verify_generated_answer(
+            raw_output=None,
+            bundle=build_evidence_bundle(ask_empty_sug),
+            ask_body=ask_empty_sug,
+        )
+        self.assertEqual(empty_res.verification_status, "not_applicable")
+        self.assertIn("suggestion", empty_res.answer.lower())
+
+        # Factual [P1] answer mentioning optional suggestions without citing S1 -> verified
+        ok_p1 = verify_generated_answer(
+            raw_output={"segments": [{"text": "Found 1 publication from 2025 [P1]. Optional semantic suggestions are separate.", "citations": ["P1"]}]},
+            bundle=bundle,
+            ask_body=ask,
+        )
+        self.assertEqual(ok_p1.verification_status, "verified")
+
+    def test_objective_c_single_active_verify_generated_answer(self):
+        import inspect
+        import assistant.answer_verifier as av
+
+        src = inspect.getsource(av)
+        self.assertEqual(src.count("\ndef verify_generated_answer("), 1)
+        ask, bundle = self._rel_bundle()
+        res = av.verify_generated_answer(
+            raw_output={"segments": [{"text": "Dr. Alice Patel has 3 raw matches (not approved) [F1].", "citations": ["F1"]}]},
+            bundle=bundle,
+            ask_body=ask,
+        )
+        self.assertEqual(res.verification_status, "verified")
+
+    def test_item_d_mask_quotes_word_boundaries_and_punctuation_titles(self):
+        self.assertEqual(_mask_quotes("Alpha is ranked 2.", ("Rank",)), "Alpha is ranked 2.")
+        self.assertEqual(_mask_quotes("No database record found.", ("Data",)), "No database record found.")
+        self.assertEqual(_mask_quotes("Paper title: Rank.", ("Rank",)), "Paper title:  [LITERAL] .")
+        self.assertEqual(_mask_quotes("Found Intro to C++ performance.", ("Intro to C++",)), "Found  [LITERAL]  performance.")
+        self.assertEqual(_mask_quotes("Found Study [P99] in 2025.", ("Study [P99]",)), "Found  [LITERAL]  in 2025.")
+        # End-to-end: literal "Rank" must NOT break rank mismatch detection
+        ask_rank = _base_ask(
+            result_type="RankedResult",
+            data={
+                "entity_name": "Publication",
+                "rows": [{"Publication.id": PUB_1, "Publication.title": "Rank", "rank": 2, "Publication.publication_year": 2026}],
+                "total_count": 1,
+            },
+        )
+        b_rank = build_evidence_bundle(ask_rank)
+        bad_rank = verify_generated_answer(
+            raw_output={"segments": [{"text": "The paper is ranked 1 [P1].", "citations": ["P1"]}]},
+            bundle=b_rank,
+            ask_body=ask_rank,
+        )
+        self.assertEqual(bad_rank.verification_status, "fallback_deterministic")
+        self.assertTrue(any(i["code"] == "ranking_contradiction" for i in bad_rank.issues))
+        good_rank = verify_generated_answer(
+            raw_output={"segments": [{"text": "The paper is ranked 2 [P1].", "citations": ["P1"]}]},
+            bundle=b_rank,
+            ask_body=ask_rank,
+        )
+        self.assertEqual(good_rank.verification_status, "verified")
+
+    def test_item_e_accurate_partially_verified_warnings(self):
+        ask = _base_ask(
+            result_type="EntitySet",
+            data={"entity_name": "Publication", "rows": [{"Publication.id": PUB_1, "Publication.title": "Graph Security", "Publication.publication_year": 2025}], "total_count": 1},
+        )
+        bundle = build_evidence_bundle(ask)
+
+        # 1. Auto-attach only
+        with patch("assistant.answer_generator.call_ollama_chat_json", return_value=({"segments": [{"text": "Graph Security was published in 2025.", "citations": []}], "limitations_note": None}, {})):
+            v1, w1 = synthesize_and_verify_answer(question="q", ask_body=ask, bundle=bundle, remaining_deadline_s=20.0)
+        self.assertEqual(v1.verification_status, "partially_verified")
+        self.assertEqual(w1, ["An unambiguous citation tag was automatically attached during verification."])
+
+        # 2. Peripheral strip only
+        with patch("assistant.answer_generator.call_ollama_chat_json", return_value=({"segments": [{"text": "Found 1 publication from 2025 [P1] [P99].", "citations": ["P1", "P99"]}], "limitations_note": None}, {})):
+            v2, w2 = synthesize_and_verify_answer(question="q", ask_body=ask, bundle=bundle, remaining_deadline_s=20.0)
+        self.assertEqual(v2.verification_status, "partially_verified")
+        self.assertEqual(w2, ["An unsupported peripheral element was removed from the generated answer during verification."])
+
+        # 3. Both auto-attach and peripheral strip in the same response
+        both_payload = {
+            "segments": [
+                {"text": "Graph Security was published in 2025.", "citations": []},
+                {"text": "Found 1 publication from 2025 [P1] [P99].", "citations": ["P1", "P99"]},
+            ],
+            "limitations_note": None,
+        }
+        with patch("assistant.answer_generator.call_ollama_chat_json", return_value=(both_payload, {})):
+            v3, w3 = synthesize_and_verify_answer(question="q", ask_body=ask, bundle=bundle, remaining_deadline_s=20.0)
+        self.assertEqual(v3.verification_status, "partially_verified")
+        self.assertEqual(len(w3), 2)
+        self.assertIn("An unambiguous citation tag was automatically attached during verification.", w3)
+        self.assertIn("An unsupported peripheral element was removed from the generated answer during verification.", w3)
+
+        # 4. Neither event
+        with patch("assistant.answer_generator.call_ollama_chat_json", return_value=({"segments": [{"text": "Found 1 publication from 2025 [P1].", "citations": ["P1"]}], "limitations_note": None}, {})):
+            v4, w4 = synthesize_and_verify_answer(question="q", ask_body=ask, bundle=bundle, remaining_deadline_s=20.0)
+        self.assertEqual(v4.verification_status, "verified")
+        self.assertEqual(w4, [])
+
+    def test_item_f_signed_percentage_direction_normalization(self):
+        ask_comp = _base_ask(
+            result_type="ComparisonResult",
+            data={"comparison": {"mode": "percentage_change", "left": 10, "right": 20, "value": -50.0, "raw_value": -50.0}, "total_count": 1},
+        )
+        b_comp = build_evidence_bundle(ask_comp)
+
+        for good_text in (
+            "Left decreased by 50%.",
+            "Left dropped by 50.0%.",
+            "Left is lower than right (10 vs 20, -50.0%).",
+        ):
+            res = verify_generated_answer(raw_output={"segments": [{"text": good_text, "citations": []}]}, bundle=b_comp, ask_body=ask_comp)
+            self.assertEqual(res.verification_status, "verified", msg=f"{good_text}: {res.issues}")
+
+        for bad_text in (
+            "Left decreased by -50%.",
+            "Left increased by 50%.",
+            "Left decreased by 40%.",
+            "Change is 50%.",
+        ):
+            res = verify_generated_answer(raw_output={"segments": [{"text": bad_text, "citations": []}]}, bundle=b_comp, ask_body=ask_comp)
+            self.assertEqual(res.verification_status, "fallback_deterministic", msg=bad_text)
+
+    def test_item_g_relationship_set_count_phrasing(self):
+        ask_rel, b_rel = self._rel_bundle()
+        for good_text in (
+            "Found 1 faculty connection [F1].",
+            "Found 1 connection [F1].",
+            "Dr. Alice Patel has 3 publications (raw count) [F1].",
+            "Dr. Alice Patel has 0 publications (approved count) [F1].",
+        ):
+            res = verify_generated_answer(raw_output={"segments": [{"text": good_text, "citations": ["F1"]}]}, bundle=b_rel, ask_body=ask_rel)
+            self.assertEqual(res.verification_status, "verified", msg=f"{good_text}: {res.issues}")
+
+        for bad_text in (
+            "Found 2 faculty connections [F1].",
+            "Dr. Alice Patel has 3 publications (approved count) [F1].",
+            "Dr. Alice Patel has 0 publications (raw count) [F1].",
+            "Dr. Alice Patel has 1 publication [F1].",
+            "Found 1 publication [F1].",
+            "Dr. Alice Patel has 3 publications [F1].",
+        ):
+            res = verify_generated_answer(raw_output={"segments": [{"text": bad_text, "citations": ["F1"]}]}, bundle=b_rel, ask_body=ask_rel)
+            self.assertEqual(res.verification_status, "fallback_deterministic", msg=bad_text)
+
+        # Missing/partial relationship counts must fail safely
+        ask_partial = _base_ask(
+            result_type="RelationshipSet",
+            data={"entity_name": "FacultyProfile", "rows": [{"FacultyProfile.id": FAC_1, "FacultyProfile.full_name": "Dr. Alice Patel", "hop_distance": 1}], "total_count": 1},
+        )
+        b_partial = build_evidence_bundle(ask_partial)
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Dr. Alice Patel has 3 publications (raw count) [F1].", "citations": ["F1"]}]},
+                bundle=b_partial,
+                ask_body=ask_partial,
+            ).verification_status,
+            "fallback_deterministic",
+        )
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Found 1 faculty connection [F1].", "citations": ["F1"]}]},
+                bundle=b_partial,
+                ask_body=ask_partial,
+            ).verification_status,
+            "verified",
+        )

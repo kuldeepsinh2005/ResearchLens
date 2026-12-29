@@ -188,9 +188,19 @@ def synthesize_and_verify_answer(
             "Generated answer failed deterministic verification; showing evidence-grounded summary instead."
         )
     elif verified.verification_status == "partially_verified":
-        extra_warnings.append(
-            "An unsupported peripheral element was removed from the generated answer during verification."
-        )
+        issue_codes = {i.get("code") for i in verified.issues if isinstance(i, dict)}
+        if "missing_citation_attached" in issue_codes:
+            extra_warnings.append(
+                "An unambiguous citation tag was automatically attached during verification."
+            )
+        if issue_codes & {"invalid_citation_stripped", "invalid_segment"}:
+            extra_warnings.append(
+                "An unsupported peripheral element was removed from the generated answer during verification."
+            )
+        if not extra_warnings:
+            extra_warnings.append(
+                "A peripheral verification adjustment was applied to the generated answer."
+            )
     return verified, extra_warnings
 
 

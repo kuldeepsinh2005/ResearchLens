@@ -298,11 +298,12 @@ export function buildClarificationFollowUp(originalQuestion, candidate) {
   if (!label) return null;
   const safeLabel = label.slice(0, 120);
   const rawBase = typeof originalQuestion === "string" ? originalQuestion : "";
-  // Strip a prior clarification prefix/suffix so chained selections stay concise.
-  const withoutPrefix = rawBase.replace(/^Regarding\s+"[^"]{1,140}":\s*/i, "").trim();
+  // Strip a prior clarification prefix (handling escaped embedded quotes) so chained selections stay concise.
+  const withoutPrefix = rawBase.replace(/^Regarding\s+"(?:\\.|[^"\\]){1,160}":\s*/i, "").trim();
   const cleanBase = withoutPrefix.replace(/\s+/g, " ").trim();
+  const quotedLabel = JSON.stringify(safeLabel);
   if (!cleanBase) {
-    return `Show details for "${safeLabel}".`;
+    return `Show details for ${quotedLabel}.`;
   }
   const maxBase = 220;
   let compactBase = cleanBase;
@@ -311,7 +312,7 @@ export function buildClarificationFollowUp(originalQuestion, candidate) {
     const lastSpace = sliced.lastIndexOf(" ");
     compactBase = (lastSpace > 80 ? sliced.slice(0, lastSpace) : sliced).trim() + "...";
   }
-  return `Regarding "${safeLabel}": ${compactBase}`.slice(0, V2_MAX_MESSAGE_CHARS);
+  return `Regarding ${quotedLabel}: ${compactBase}`.slice(0, V2_MAX_MESSAGE_CHARS);
 }
 
 export function getFriendlyHttpError(err) {

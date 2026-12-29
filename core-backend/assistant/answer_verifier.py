@@ -40,8 +40,7 @@ _NUMERIC_TOLERANCE = 0.01
 _NEGATION_RE = re.compile(
     r"\b(?:not|no|never|cannot|can't|unavailable|unstored|unverified|unlinked|"
     r"unconfirmed|without|does\s+not|do\s+not|doesn't|isn't|aren't|n/a|"
-    r"at\s+least|incomplete|partial|truncated|sample|raw|possible|ambiguous|"
-    r"missing|unknown|unrecorded|undefined|not\s+a\s+complete|not\s+necessarily)\b",
+    r"unrecorded|undefined|not\s+a\s+complete|not\s+necessarily)\b",
     re.IGNORECASE,
 )
 
@@ -50,9 +49,10 @@ _UNSUPPORTED_METRIC_RE = re.compile(
     re.IGNORECASE,
 )
 _APPROVED_CLAIM_RE = re.compile(
-    r"\b(?:approved\s+(?:co[-\s]?author|association|ddu\s+faculty|link)|"
-    r"verified\s+(?:co[-\s]?author|ddu\s+faculty|association)|"
-    r"confirmed\s+(?:ddu\s+faculty|co[-\s]?author|association))\b",
+    r"\b(?:"
+    r"(?:approved|verified|confirmed)\s+(?:co[-\s]?author|author|association|relationship|ddu\s+faculty|link)"
+    r"|(?:association|relationship|link|publication|faculty(?:\s+member)?|author)\s+(?:is|are|was|were)\s+(?:approved|verified|confirmed)"
+    r")\b",
     re.IGNORECASE,
 )
 _DIRECT_COAUTHOR_RE = re.compile(
@@ -107,11 +107,14 @@ def _issue(code: str, severity: str, message: str, segment_index: int | None = N
 _HONORIFIC_DOT_RE = re.compile(r"\b(Dr|Prof|Mr|Mrs|Ms|Shri|Smt|Er)\.", re.IGNORECASE)
 _PERIOD_BOUNDARY = r"\.(?=\s|$|[\"'\u201d\u2019\)\]}])"
 _SENTENCE_SPLIT_RE = re.compile(rf"[;?!]|{_PERIOD_BOUNDARY}")
-# Conservative claim-local splitter for negation scoping only (never splits plain commas,
-# decimals, honorifics, ISO dates, "and", "or", or "which").
+# Conservative claim-local splitter for negation scoping only: splits contrastive/concessive
+# markers and independent-clause `and` (using a lookahead so the subject/verb stays in the right
+# clause), while preserving plain commas, decimals, honorifics, ISO dates, "or", "which", and
+# shared-subject coordinated predicates like "is not approved and is still pending".
 _CLAUSE_SPLIT_RE = re.compile(
-    r",\s*(?:but|yet|however|although|though|even\s+though|whereas|while|nevertheless|nonetheless)\b"
+    r",\s*(?:but|yet|however|although|though|even\s+though|whereas|while|nevertheless|nonetheless|and)\b"
     r"|\b(?:but|however|although|even\s+though|whereas|nevertheless|nonetheless)\b"
+    r"|\band\s+(?=(?:it|its|this|that|these|those|they|their|there|he|she|we|the\s+\w+(?:\s+\w+)?)\s+(?:is|are|was|were|has|have|contains?|shows?|lists?|equals?)\b)"
     r"|\s*(?:\u2014|--)\s*",
     re.IGNORECASE,
 )
@@ -182,6 +185,25 @@ _COUNT_NOUN_RIGHT_RE = re.compile(
 )
 _RETRIEVED_LEFT_RE = re.compile(
     r"\b(?:found|retrieved|returned|showing|shows?|listed|displays?|displaying|only)\s*(?:only\s+)?$",
+    re.IGNORECASE,
+)
+_REL_ENTRY_NOUN_RIGHT_RE = re.compile(
+    r"^\s*(?:matching|unique|public|listed|returned|retrieved|faculty|ddu|direct|indirect|1-hop|2-hop)?\s*"
+    r"(?:connections?|collaborators?|partners?|relationships?|entries|rows?)\b",
+    re.IGNORECASE,
+)
+_PAREN_QUALIFIER_RE = re.compile(
+    r"^\s*(?:(?:matching|unique|public|listed|returned|retrieved)?\s*"
+    r"(?:publications?|papers?|records?|matches?|associations?|links?|co[-\s]?authors?|items?)\s*)?"
+    r"\(\s*(raw|unverified|approved|verified|confirmed)(?:\s+(?:count|match(?:es)?|associations?|links?))?\s*\)",
+    re.IGNORECASE,
+)
+_DECREASE_CUE_RE = re.compile(
+    r"\b(?:decreased?|lower|fewer|less|dropped?|declined?|reduced?)\b",
+    re.IGNORECASE,
+)
+_INCREASE_CUE_RE = re.compile(
+    r"\b(?:increased?|higher|more|greater|exceeds?|rose|grew|gained?)\b",
     re.IGNORECASE,
 )
 
@@ -326,9 +348,14 @@ def _classify_numeric_cue(
     left_parts = _NUMERIC_CUE_LEFT_STOP_RE.split(left_raw)
     left = left_parts[-1] if left_parts else left_raw
 
-    right_raw = sent[end:min(len(sent), end + 36)]
-    right_parts = _NUMERIC_CUE_RIGHT_STOP_RE.split(right_raw)
-    right = right_parts[0] if right_parts else right_raw
+    right_raw = sent[end:min(len(sent), end + 52)]
+    # Check an immediate parenthetical qualifier (e.g. "3 publications (raw count)") before stopping at "(".
+    pm = _PAREN_QUALIFIER_RE.match(right_raw)
+    if pm:
+        qual = pm.group(1).lower()
+        return "raw_count" if qual in {"raw", "unverified"} else "approved_count"
+    right_parts = _NUMERIC_CUE_RIGHT_STOP_RE.split(right_raw[:36])
+    right = right_parts[0] if right_parts else right_raw[:36]
 
     if _RAW_RIGHT_RE.search(right) or _RAW_LEFT_RE.search(left):
         return "raw_count"
@@ -354,6 +381,8 @@ def _classify_numeric_cue(
             left_raw.rstrip().endswith("(") and right_raw.lstrip().startswith(")")
         ):
             return "year"
+    if _RETRIEVED_LEFT_RE.search(left) and _REL_ENTRY_NOUN_RIGHT_RE.search(right):
+        return "rel_entry_count"
     if _RETRIEVED_LEFT_RE.search(left) and _COUNT_NOUN_RIGHT_RE.search(right):
         return "retrieved_count"
     return "generic_count"
@@ -451,6 +480,11 @@ def _validate_sentence_numbers(
                 allowed = buckets.get("year", set()) | buckets.get("group_key", set())
             else:
                 allowed = set(summary_nums)
+        elif cue == "rel_entry_count":
+            if bundle.result_type == "RelationshipSet":
+                allowed = {float(len(cited_items))} if cited_items else retrieved_nums
+            else:
+                allowed = retrieved_nums
         elif cue == "retrieved_count":
             if cited_items:
                 # Never validate a RelationshipSet claim's entity count with len(cited_items).
@@ -482,7 +516,31 @@ def _validate_sentence_numbers(
             else:
                 allowed = set()
 
-        if not _number_matches_allowed(val, is_pct, allowed):
+        matched_ok = _number_matches_allowed(val, is_pct, allowed)
+        if bundle.result_type == "ComparisonResult" and is_pct and isinstance(bundle.comparison, dict):
+            comp_ref = bundle.comparison.get("raw_value")
+            if not isinstance(comp_ref, (int, float)) or isinstance(comp_ref, bool):
+                comp_ref = bundle.comparison.get("value")
+            if isinstance(comp_ref, (int, float)) and not isinstance(comp_ref, bool) and comp_ref < 0:
+                clause_text = _clause_containing_span(scrubbed, nm.start(), nm.end())
+                dm = _DECREASE_CUE_RE.search(clause_text)
+                im = _INCREASE_CUE_RE.search(clause_text)
+                has_dec = bool(dm and not _is_negated_locally(clause_text, dm.start(), dm.end()))
+                has_inc = bool(im and not _is_negated_locally(clause_text, im.start(), im.end()))
+                if has_dec and not has_inc:
+                    # Accept positive magnitude for decrease phrasing (e.g. "decreased by 50%"),
+                    # while rejecting double negatives like "decreased by -50%" and keeping
+                    # parenthetical signed values like "(10 vs 20, -50.0%)" valid.
+                    if val > 0:
+                        matched_ok = matched_ok or _number_matches_allowed(val, True, {abs(float(comp_ref))})
+                    elif val < 0 and re.search(
+                        r"\b(?:decreased?|dropped?|declined?|reduced?)\s+by\s*$",
+                        scrubbed[max(0, nm.start() - 24):nm.start()],
+                        re.IGNORECASE,
+                    ):
+                        matched_ok = False
+
+        if not matched_ok:
             if (
                 not valid_seg_tags
                 and bundle.citations
@@ -531,12 +589,30 @@ def _mentioned_citation_tags(bundle: EvidenceBundle, text: str) -> list[str]:
     return hits
 
 
+def _clause_containing_span(sentence_text: str, start: int, end: int) -> str:
+    """Return the contrastive/independent clause spanning `[start, end)`."""
+    pos = 0
+    for m in _CLAUSE_SPLIT_RE.finditer(sentence_text):
+        if m.start() >= end:
+            return sentence_text[pos:m.start()].strip() or sentence_text
+        if m.end() <= start:
+            pos = m.end()
+    return sentence_text[pos:].strip() or sentence_text
+
+
 def _mask_quotes(text: str, quoted_literals: tuple[str, ...]) -> str:
     masked = re.sub(r'"[^"\n]{2,300}"', " [TITLE] ", text)
     masked = re.sub(r"\u201c[^\u201d\n]{2,300}\u201d", " [TITLE] ", masked)
     for lit in quoted_literals:
         if lit and len(lit) >= 4:
-            masked = re.sub(re.escape(lit), " [LITERAL] ", masked, flags=re.IGNORECASE)
+            # Use non-word lookarounds (not \b) so punctuation-bounded titles like "[P99]" or "C++" still match
+            # while short literals like "Rank" or "Data" never mask inside "ranked" or "database".
+            masked = re.sub(
+                rf"(?<![A-Za-z0-9_]){re.escape(lit)}(?![A-Za-z0-9_])",
+                " [LITERAL] ",
+                masked,
+                flags=re.IGNORECASE,
+            )
     return masked
 
 
@@ -780,35 +856,6 @@ def _check_ranking_positions(masked: str, cited_items: list[dict[str, Any]]) -> 
     return None
 
 
-def verify_generated_answer(
-    *,
-    raw_output: dict[str, Any] | None,
-    bundle: EvidenceBundle,
-    ask_body: dict[str, Any],
-) -> VerificationResult:
-    """Deterministically verify structured LLM answer segments against typed factual evidence."""
-    if not bundle.has_factual_data:
-        return VerificationResult(
-            answer=build_deterministic_answer(ask_body, bundle),
-            verification_status="not_applicable",
-            issues=[],
-        )
-
-    if not isinstance(raw_output, dict):
-        return VerificationResult(
-            answer=build_deterministic_answer(ask_body, bundle),
-            verification_status="fallback_deterministic",
-            issues=[_issue("malformed_answer", "core", "Generated answer payload was missing or invalid.")],
-        )
-
-    raw_segments = raw_output.get("segments")
-    if not isinstance(raw_segments, list) or not raw_segments:
-        return VerificationResult(
-            answer=build_deterministic_answer(ask_body, bundle),
-            verification_status="fallback_deterministic",
-            issues=[_issue("empty_segments", "core", "Generated answer contained no structured segments.")],
-        )
-
 def _verify_segment_unit(
     *,
     text: str,
@@ -838,6 +885,18 @@ def _verify_segment_unit(
         else:
             invalid_seg_tags.append(t)
 
+    if bundle.suggestions_count > 0 and (
+        any(re.fullmatch(r"S\d+", t, re.IGNORECASE) for t in invalid_seg_tags)
+        or re.search(r"\[\s*S\d+\s*\]", literal_masked, re.IGNORECASE)
+    ):
+        issues.append(_issue(
+            "suggestion_cited_as_fact",
+            "core",
+            "Attempted to cite a semantic suggestion as factual evidence.",
+            idx,
+        ))
+        return None, issues, True
+
     if invalid_seg_tags:
         if not valid_seg_tags and bundle.citations:
             issues.append(_issue(
@@ -856,15 +915,6 @@ def _verify_segment_unit(
         for bad in invalid_seg_tags:
             text = text.replace(f"[{bad}]", "").strip()
             title_masked = title_masked.replace(f"[{bad}]", "").strip()
-
-    if bundle.suggestions_count > 0 and re.search(r"\[\s*S\d+\s*\]", literal_masked):
-        issues.append(_issue(
-            "suggestion_cited_as_fact",
-            "core",
-            "Attempted to cite a semantic suggestion as factual evidence.",
-            idx,
-        ))
-        return None, issues, True
 
     # 1b. Split into sentences keeping inline tags and entity labels aligned per sentence.
     raw_sentences = _split_sentences(title_masked) or [title_masked]
@@ -1053,6 +1103,12 @@ def _verify_segment_unit(
                     issues.append(_issue("comparison_direction_contradiction", "core", comp_err, idx))
                     return None, issues, True
 
+        if bundle.result_type == "RankedResult" and cited_items:
+            rank_err = _check_ranking_positions(sent, cited_items)
+            if rank_err:
+                issues.append(_issue("ranking_contradiction", "core", rank_err, idx))
+                return None, issues, True
+
         num_err_code, num_err_msg = _validate_sentence_numbers(
             sent,
             cited_items=cited_items,
@@ -1064,12 +1120,6 @@ def _verify_segment_unit(
         if num_err_code is not None:
             issues.append(_issue(num_err_code, "core", num_err_msg or "Unsupported numeric claim.", idx))
             return None, issues, True
-
-        if bundle.result_type == "RankedResult" and cited_items:
-            rank_err = _check_ranking_positions(sent, cited_items)
-            if rank_err:
-                issues.append(_issue("ranking_contradiction", "core", rank_err, idx))
-                return None, issues, True
 
     for t in valid_seg_tags:
         if f"[{t}]" not in text:

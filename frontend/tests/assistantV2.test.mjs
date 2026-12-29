@@ -186,6 +186,14 @@ test("buildClarificationFollowUp handles short, long, chained, multiple, and mal
   const fChain = buildClarificationFollowUp(f1, c2);
   assert.equal(fChain, 'Regarding "Dr. Bob Patel": List papers by Patel');
 
+  // Embedded quotes and backslashes are escaped cleanly and stripped on chained selections
+  const cQuoted = { id: VALID_UUID_1, display_label: 'Dr. "Nick" \\ Patel' };
+  const fQuoted = buildClarificationFollowUp("List papers by Patel", cQuoted);
+  assert.equal(fQuoted, 'Regarding "Dr. \\"Nick\\" \\\\ Patel": List papers by Patel');
+  const fQuotedChain = buildClarificationFollowUp(fQuoted, c2);
+  assert.equal(fQuotedChain, 'Regarding "Dr. Bob Patel": List papers by Patel');
+  assert.equal(buildClarificationFollowUp("", cQuoted), 'Show details for "Dr. \\"Nick\\" \\\\ Patel".');
+
   // Malformed/missing label safely returns null (never emits broken button query)
   assert.equal(getClarificationCandidateLabel({}), null);
   assert.equal(buildClarificationFollowUp("Who is Patel?", {}), null);
