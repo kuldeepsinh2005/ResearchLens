@@ -239,6 +239,7 @@ class PlannerOutcome:
     llm_calls_used: int = 0
     error_code: str | None = None
     warnings: tuple[str, ...] = ()
+    include_related_faculty: bool = False
 
 
 _MAX_REPAIR_PLAN_CHARS = 2000

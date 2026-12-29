@@ -27,7 +27,7 @@ from .ollama_client import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_ANSWER_TIMEOUT_SECONDS: float = 25.0
-ANSWER_NUM_PREDICT: int = 512
+ANSWER_NUM_PREDICT: int = 1024
 
 ANSWER_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -64,22 +64,30 @@ _SYSTEM_PROMPT = (
     "tags copied strictly from evidence.valid_citations (e.g. 'P1', 'F1', 'D1', 'A1') plus an "
     "optional limitations_note.\n"
     "RULES:\n"
-    "1. Direct answer first, concise explanation second. Never invent numbers, names, dates, "
-    "UUIDs, URLs, approval status, relationships, or metrics (h-index, citations, impact factor).\n"
-    "2. Attach each entity's values only to that entity's citation tag.\n"
-    "3. Respect every evidence flag: total_count_is_lower_bound='at least N' (never exact); "
+    "1. Lead with a clear 1-sentence direct answer (for 'most/maximum/which field mostly' questions, "
+    "name the winner or dominant themes first). For AggregateResult/scalar answers, use natural prose "
+    "and never echo raw enum tokens like UNIQUE_PUBLICATIONS or APPROVED_FACULTY.\n"
+    "2. Never invent numbers, names, dates, UUIDs, URLs, approval status, relationships, or metrics "
+    "(h-index, citations, impact factor). Attach the matching citation tag (e.g. [F1], [P1]) directly "
+    "to every named entity or claim when evidence.valid_citations is non-empty.\n"
+    "3. Format lists of 3+ items using concise newline-separated bullets ('- ...') instead of run-on paragraphs.\n"
+    "4. Respect every evidence flag: total_count_is_lower_bound='at least N' (never exact); "
     "scan_incomplete/truncated/shared_pub_ids_capped=incomplete/sample (never complete list); "
     "is_ambiguous_faculty_match=unconfirmed ambiguous match (never confirmed DDU faculty); "
     "raw_name_match=raw unverified match (never approved); hop_distance=2 is indirect 2-hop "
     "(never direct co-authorship); missing research_interests != no expertise; "
     "null/N/A numeric aggregates = N/A (never zero); preserve ranking ties (e.g. 1, 1, 3).\n"
-    "4. Never cite semantic suggestions or invent citation tags.\n"
-    "5. Do not output SQL, Python, internal field names, or private emails."
+    "5. Never cite semantic suggestions or invent citation tags.\n"
+    "6. Do not output SQL, Python, internal field names, raw enum strings, or private emails."
 )
 
 _SYSTEM_PROMPT_NO_CITATIONS = _SYSTEM_PROMPT.replace(
     "opaque citation tags copied strictly from evidence.valid_citations (e.g. 'P1', 'F1', 'D1', 'A1')",
     "citations set strictly to [] (evidence.valid_citations is empty; output NO bracketed citation tags)",
+).replace(
+    "Attach the matching citation tag (e.g. [F1], [P1]) directly "
+    "to every named entity or claim when evidence.valid_citations is non-empty.",
+    "Do not attach any bracketed citation tags; leave citations empty.",
 )
 
 

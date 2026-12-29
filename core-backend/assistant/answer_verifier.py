@@ -128,9 +128,24 @@ _CLAUSE_SPLIT_RE = re.compile(
 )
 
 
-def _split_sentences(masked_text: str) -> list[str]:
-    """Split masked text into sentences so negation cannot bleed across sentence boundaries."""
-    protected = _HONORIFIC_DOT_RE.sub(r"\1<DOT>", masked_text)
+def _split_sentences(masked_text: str, protected_literals: tuple[str, ...] = ()) -> list[str]:
+    """Split masked text into sentences so negation cannot bleed across sentence boundaries.
+
+    Protects honorific periods and internal periods inside canonical evidence literals
+    (e.g. faculty middle initials like 'Jatayu H. Baxi' or 'Dr. Apurva A. Mehta') without
+    weakening boundaries after trailing periods or outside known literals.
+    """
+    protected = masked_text
+    for lit in protected_literals:
+        if len(lit) >= 4 and "." in lit[:-1]:
+            inner_protected = lit[:-1].replace(".", "<DOT>") + lit[-1]
+            protected = re.sub(
+                rf"(?<![A-Za-z0-9_]){re.escape(lit)}(?![A-Za-z0-9_])",
+                inner_protected,
+                protected,
+                flags=re.IGNORECASE,
+            )
+    protected = _HONORIFIC_DOT_RE.sub(r"\1<DOT>", protected)
     parts = [p.replace("<DOT>", ".").strip() for p in _SENTENCE_SPLIT_RE.split(protected)]
     return [p for p in parts if p]
 
@@ -164,7 +179,10 @@ _NUMERIC_CUE_RIGHT_STOP_RE = re.compile(
 )
 _RAW_RIGHT_RE = re.compile(r"^\s*raw\b", re.IGNORECASE)
 _RAW_LEFT_RE = re.compile(r"\braw(?:[_\s]+count)?\s*(?:=|:|is|of|has)?\s*$", re.IGNORECASE)
-_APPROVED_RIGHT_RE = re.compile(r"^\s*(?:approved|confirmed|verified)\b", re.IGNORECASE)
+_APPROVED_RIGHT_RE = re.compile(
+    r"^\s*(?:(?:is|are|was|were)\s+)?(?:approved|confirmed|verified)\b",
+    re.IGNORECASE,
+)
 _APPROVED_LEFT_RE = re.compile(r"\b(?:approved|confirmed|verified)(?:[_\s]+count)?\s*(?:=|:|is|of|has)?\s*$", re.IGNORECASE)
 _HOP_RIGHT_RE = re.compile(r"^\s*[-\s]?hop\b", re.IGNORECASE)
 _HOP_LEFT_RE = re.compile(r"\b(?:hop(?:[_\s]+distance)?|distance|indirect)\s*(?:=|:|is|of)?\s*$", re.IGNORECASE)
@@ -193,6 +211,22 @@ _COUNT_NOUN_RIGHT_RE = re.compile(
 )
 _RETRIEVED_LEFT_RE = re.compile(
     r"\b(?:found|retrieved|returned|showing|shows?|listed|displays?|displaying|only)\s*(?:only\s+)?$",
+    re.IGNORECASE,
+)
+_SUMMARY_TOTAL_LEFT_RE = re.compile(
+    r"\b(?:out\s+of|across|among|from\s+(?:these|the)|based\s+on)\s+(?:the\s+)?$",
+    re.IGNORECASE,
+)
+_SUMMARY_TOTAL_PHRASE_LEFT_RE = re.compile(
+    r"\btotal\s+(?:count|number)\s+of\s+"
+    r"(?:(?:matching|unique|public|approved|listed|returned|retrieved)\s+)?"
+    r"(?:publications?|papers?|records?|matches?|items?|results?|profiles?|faculty(?:\s+members?)?)\s+"
+    r"(?:is|was|are|=|:)\s*$",
+    re.IGNORECASE,
+)
+_SUMMARY_TOTAL_RIGHT_RE = re.compile(
+    r"^\s*(?:matching|unique|public|listed|returned|retrieved)?\s*"
+    r"(?:publications?|papers?|records?|matches?|items?|results?|profiles?|faculty)\s+(?:in\s+total|overall|total)\b",
     re.IGNORECASE,
 )
 _REL_ENTRY_NOUN_RIGHT_RE = re.compile(
@@ -391,6 +425,14 @@ def _classify_numeric_cue(
             return "year"
     if _RETRIEVED_LEFT_RE.search(left) and _REL_ENTRY_NOUN_RIGHT_RE.search(right):
         return "rel_entry_count"
+    if _SUMMARY_TOTAL_LEFT_RE.search(left) and _COUNT_NOUN_RIGHT_RE.search(right):
+        return "summary_total"
+    left_long_parts = _NUMERIC_CUE_LEFT_STOP_RE.split(sent[max(0, start - 60):start])
+    left_long = left_long_parts[-1] if left_long_parts else sent[max(0, start - 60):start]
+    if _SUMMARY_TOTAL_PHRASE_LEFT_RE.search(left_long):
+        return "summary_total"
+    if _SUMMARY_TOTAL_RIGHT_RE.search(right_raw[:64]):
+        return "summary_total"
     if _RETRIEVED_LEFT_RE.search(left) and _COUNT_NOUN_RIGHT_RE.search(right):
         return "retrieved_count"
     return "generic_count"
@@ -493,6 +535,17 @@ def _validate_sentence_numbers(
                 allowed = {float(len(cited_items))} if cited_items else retrieved_nums
             else:
                 allowed = retrieved_nums
+        elif cue == "summary_total":
+            # Allow overall bundle total_count / actual_count in summary framing (e.g. "Out of 20 publications...")
+            # without loosening per-row numeric verification or RelationshipSet entity counts.
+            allowed = set()
+            if bundle.result_type != "RelationshipSet":
+                _add_if_num(bundle.total_count, allowed)
+                _add_if_num(bundle.actual_count, allowed)
+                if not allowed:
+                    allowed = {float(len(bundle.items))}
+            elif bundle.total_count is not None:
+                allowed.add(float(bundle.total_count))
         elif cue == "retrieved_count":
             if cited_items:
                 # Never validate a RelationshipSet claim's entity count with len(cited_items).
@@ -698,7 +751,13 @@ def _build_item_line(item: dict[str, Any], result_type: str | None) -> str:
         title = title or "Untitled publication"
         yr_txt = f" ({yr})" if yr is not None else ""
         cnt_txt = f" — {cnt} publication(s)" if result_type == "RankedResult" and cnt is not None else ""
-        return f"{rank_txt}{title}{yr_txt}{cnt_txt}{tag}"
+        fac_names = item.get("approved_faculty_names")
+        fac_txt = ""
+        if isinstance(fac_names, list) and fac_names:
+            fac_txt = " — Faculty: " + ", ".join(str(x) for x in fac_names[:5])
+            if len(fac_names) > 5:
+                fac_txt += f" (+{len(fac_names) - 5} more)"
+        return f"{rank_txt}{title}{yr_txt}{cnt_txt}{fac_txt}{tag}"
     if ent == "FacultyProfile":
         name = item.get("FacultyProfile.full_name") or item.get("full_name") or item.get("label") or "Faculty member"
         desig = item.get("FacultyProfile.designation") or item.get("designation")
@@ -722,6 +781,47 @@ def _build_item_line(item: dict[str, Any], result_type: str | None) -> str:
     # Generic safe fallback for resolved_bindings or unknown shapes
     lbl = item.get("label") or item.get("title") or item.get("full_name") or "Record"
     return f"{lbl}{tag}"
+
+
+def _format_aggregate_sentence(bundle: EvidenceBundle, is_lb: bool) -> str:
+    """Render natural-language AggregateResult/ScalarResult prose without exposing raw enum tokens."""
+    if bundle.has_null_numeric_value:
+        return "This value could not be computed from available data (N/A, not zero)."
+    raw_val = bundle.scalar_display
+    is_one = raw_val == 1 or raw_val == 1.0
+    val_s = str(raw_val)
+    unit = bundle.count_unit or bundle.metric_unit
+    scope = bundle.association_scope
+    is_approved = scope == "APPROVED_FACULTY"
+    if unit == "UNIQUE_PUBLICATIONS":
+        noun_sg = "approved publication" if is_approved else "publication"
+        noun_pl = "approved publications" if is_approved else "publications"
+    elif unit == "FACULTY_MEMBERS":
+        noun_sg, noun_pl = "faculty member", "faculty members"
+    elif unit == "FACULTY_ASSOCIATIONS":
+        noun_sg = "approved faculty-publication association" if is_approved else "faculty-publication association"
+        noun_pl = "approved faculty-publication associations" if is_approved else "faculty-publication associations"
+    elif unit == "LISTED_AUTHOR_SLOTS":
+        noun_sg, noun_pl = "listed author slot", "listed author slots"
+    elif unit == "DISTINCT_AUTHORS":
+        noun_sg, noun_pl = "distinct author", "distinct authors"
+    elif unit == "EXTERNAL_AUTHORS":
+        noun_sg, noun_pl = "external author", "external authors"
+    elif unit == "SHARED_PUBLICATIONS":
+        noun_sg, noun_pl = "shared publication", "shared publications"
+    elif unit == "COLLABORATION_PAIRS":
+        noun_sg, noun_pl = "collaboration pair", "collaboration pairs"
+    elif unit == "PERCENTAGE":
+        return f"The result is {val_s}%."
+    elif unit == "DURATION_YEARS":
+        return f"The result is {val_s} " + ("year." if is_one else "years.")
+    else:
+        return f"The result is at least {val_s} (lower bound from an incomplete scan)." if is_lb else f"The result is {val_s}."
+    noun = noun_sg if is_one else noun_pl
+    if is_lb:
+        return f"There are at least {val_s} {noun} matching your query (lower bound from an incomplete scan)."
+    verb = "is" if is_one else "are"
+    return f"There {verb} {val_s} {noun} matching your query."
 
 
 def build_deterministic_answer(ask_body: dict[str, Any], bundle: EvidenceBundle) -> str:
@@ -790,19 +890,12 @@ def build_deterministic_answer(ask_body: dict[str, Any], bundle: EvidenceBundle)
         else:
             parts.append(f"Comparison ({mode}): left = {left_s}, right = {right_s}, result = {val_s}.")
     elif rt in {"AggregateResult", "ScalarResult"}:
-        unit = bundle.count_unit or bundle.metric_unit or "value"
-        scope_txt = f" ({bundle.association_scope})" if bundle.association_scope else ""
-        val_s = "N/A" if bundle.has_null_numeric_value else str(bundle.scalar_display)
-        if bundle.has_null_numeric_value:
-            parts.append(f"Result [{unit}{scope_txt}]: N/A (could not be computed from available data; not zero).")
-        elif is_lb:
-            parts.append(f"Result [{unit}{scope_txt}]: at least {val_s} (lower bound from an incomplete scan).")
-        else:
-            parts.append(f"Result [{unit}{scope_txt}]: {val_s}.")
+        parts.append(_format_aggregate_sentence(bundle, is_lb))
     elif bundle.is_explain_result:
         parts.append(" ".join(str(it.get("summary") or "") for it in bundle.items[:5]).strip() or "Explanation metadata returned.")
     else:
-        shown = len(bundle.items)
+        displayed_items = bundle.items[:6]
+        shown = len(displayed_items)
         total = bundle.total_count
         if total is not None:
             total_txt = f"at least {total}" if is_lb else str(total)
@@ -812,9 +905,11 @@ def build_deterministic_answer(ask_body: dict[str, Any], bundle: EvidenceBundle)
             header += ":"
         else:
             header = f"Retrieved {shown} factual record(s):"
-        lines = [_build_item_line(it, rt) for it in bundle.items[:6]]
-        if lines:
-            parts.append(header + " " + "; ".join(lines) + ".")
+        lines = [_build_item_line(it, rt) for it in displayed_items]
+        if len(lines) >= 2:
+            parts.append(header + "\n" + "\n".join(f"- {ln}" for ln in lines))
+        elif len(lines) == 1:
+            parts.append(header + " " + lines[0] + ".")
         else:
             parts.append(header)
 
@@ -856,8 +951,8 @@ def build_deterministic_answer(ask_body: dict[str, Any], bundle: EvidenceBundle)
             f"Only {bundle.actual_count or 0} matching record(s) were available for the requested top {bundle.requested_count}."
         )
     if disclosures:
-        parts.append(" ".join(disclosures))
-    return " ".join(parts).strip()
+        return "\n".join(parts + [" ".join(disclosures)]).strip()
+    return "\n".join(parts).strip()
 
 
 def _check_comparison_direction(sentence: str, comparison: dict[str, Any]) -> str | None:
@@ -951,7 +1046,7 @@ def _verify_segment_unit(
             title_masked = title_masked.replace(f"[{bad}]", "").strip()
 
     # 1b. Split into sentences keeping inline tags and entity labels aligned per sentence.
-    raw_sentences = _split_sentences(title_masked) or [title_masked]
+    raw_sentences = _split_sentences(title_masked, bundle.quoted_literals) or [title_masked]
     is_single_sentence = len(raw_sentences) == 1
     valid_inline_tags = [t for t in inline_tags if t in valid_tags]
     has_any_inline_tag = bool(valid_inline_tags)

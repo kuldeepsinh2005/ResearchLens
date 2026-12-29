@@ -284,7 +284,8 @@ class AssistantV2AskView(APIView):
 
         # QA-5: Evidence construction, bounded synthesis (when factual data exists),
         # and deterministic claim-to-evidence verification — strictly outside DB timeouts.
-        bundle = build_evidence_bundle(body)
+        include_related_faculty = bool(result.get("_include_related_faculty"))
+        bundle = build_evidence_bundle(body, include_related_faculty=include_related_faculty)
         verified, extra_warnings = synthesize_and_verify_answer(
             question=question,
             ask_body=body,

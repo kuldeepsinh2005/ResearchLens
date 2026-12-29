@@ -9,10 +9,11 @@ import uuid
 from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase, TestCase, override_settings
 
+from assistant.agent import _resolution_clarification_body
 from assistant.answer_generator import _SYSTEM_PROMPT_NO_CITATIONS, synthesize_and_verify_answer
 from assistant.answer_verifier import build_deterministic_answer, verify_generated_answer
 from assistant.compiler import QueryPlanValidationError, compile_plan
-from assistant.entity_resolver import normalize_faculty_query
+from assistant.entity_resolver import normalize_faculty_query, resolve_entity
 from assistant.evidence_builder import build_evidence_bundle
 from assistant.executor import execute_plan
 from assistant.query_spec import (
@@ -24,9 +25,16 @@ from assistant.query_spec import (
     compile_query_spec_to_plan,
     plan_with_query_spec,
 )
-from assistant.runtime_types import TrustedResolutionBinding
+from assistant.runtime_types import (
+    ExecutionObservation,
+    ProvenanceEnvelope,
+    ResolutionCandidate,
+    ResolutionResultData,
+    RuntimeResult,
+    TrustedResolutionBinding,
+)
 from assistant.session_context import ValidatedConversationContext
-from assistant.types import CallerScope, DomainState, ObservationStatus, OperationType, ResolutionOutcome
+from assistant.types import CallerScope, DomainState, ObservationStatus, OperationType, ResolutionOutcome, ResultType
 from departments.models import Department
 from faculty.models import FacultyProfile
 from publications.models import ApprovalStatus, Publication, PublicationAuthor
@@ -369,3 +377,147 @@ class TestQuerySpecPolishDB(TestCase):
         det = build_deterministic_answer(rel_pub_ask, build_evidence_bundle(rel_pub_ask))
         self.assertIn("CE SemiJoin Paper (2026)", det)
         self.assertNotIn("Record [P1]", det)
+
+    def test_unique_single_token_resolution_ambiguity_and_did_you_mean_copy(self):
+        User = get_user_model()
+        u3 = User.objects.create_user(email="p1@ddu.ac.in", password="pw", role="FACULTY", is_active=True)
+        u4 = User.objects.create_user(email="p2@ddu.ac.in", password="pw", role="FACULTY", is_active=True)
+        FacultyProfile.objects.create(user=u3, department=self.dept, full_name="Ami Patel", designation="Assistant Professor", is_active=True)
+        FacultyProfile.objects.create(user=u4, department=self.dept, full_name="Vinita Patel", designation="Assistant Professor", is_active=True)
+
+        # Unique first-name token ("Brijesh") resolves directly with unique_token_match note
+        r_uniq = resolve_entity("FacultyProfile", "Brijesh Sir")
+        self.assertEqual(r_uniq.outcome, ResolutionOutcome.HIGH_CONFIDENCE)
+        self.assertEqual(r_uniq.resolved_id, str(self.fac1.id))
+        self.assertTrue(any("unique_token_match" in m for m in r_uniq.match_evidence))
+
+        # Shared surname ("Patel") stays strictly AMBIGUOUS
+        r_amb = resolve_entity("FacultyProfile", "Patel")
+        self.assertEqual(r_amb.outcome, ResolutionOutcome.AMBIGUOUS)
+        self.assertIsNone(r_amb.resolved_id)
+
+        # Single-candidate typo copy says "Did you mean <Name>?" (never "Multiple")
+        rd_one = ResolutionResultData(
+            entity_name="FacultyProfile",
+            query="bhensadidiya",
+            outcome=ResolutionOutcome.SUGGESTED,
+            resolved_id=None,
+            candidates=(ResolutionCandidate("FacultyProfile", str(self.fac2.id), "Dr. C. K. Bhensdadia", 0.80, "fuzzy"),),
+            match_evidence=("fuzzy",),
+        )
+        prov = ProvenanceEnvelope("n1", OperationType.RESOLVE_ENTITY, ResultType.RESOLUTION_RESULT, ObservationStatus.EMPTY)
+        obs_one = ExecutionObservation("p", DomainState.IN_DOMAIN_ANSWERABLE, ObservationStatus.EMPTY, RuntimeResult(ResultType.RESOLUTION_RESULT, ObservationStatus.EMPTY, prov, entity_name="FacultyProfile", resolution=rd_one), {}, 1.0)
+        resp = _resolution_clarification_body(
+            obs_one, execution_mode="PLANNED", interpreted_as="r", safe_trace=[], warnings=[],
+            prior_context=ValidatedConversationContext(), question="bhensadidiya", started=time.monotonic(),
+        )
+        msg = resp["body"]["clarification"]["message"]
+        self.assertIn("Did you mean Dr. C. K. Bhensdadia?", msg)
+        self.assertNotIn("Multiple", msg)
+
+    def test_humanized_deterministic_bullets_and_include_related_faculty_and_summary_total(self):
+        # 1. AggregateResult hides raw enum tokens
+        agg_ask = {
+            "status": "ok",
+            "result_type": "AggregateResult",
+            "data": {"scalar_value": 15, "rows": [{"count": 15}]},
+            "provenance": {"count_unit": "UNIQUE_PUBLICATIONS", "association_scope": "APPROVED_FACULTY"},
+        }
+        det_agg = build_deterministic_answer(agg_ask, build_evidence_bundle(agg_ask))
+        self.assertEqual(det_agg, "There are 15 approved publications matching your query.")
+        self.assertNotIn("UNIQUE_PUBLICATIONS", det_agg)
+        self.assertNotIn("APPROVED_FACULTY", det_agg)
+
+        # 2. Multi-item list uses newline bullets
+        User = get_user_model()
+        u_off = User.objects.create_user(email="off_p@ddu.ac.in", password="pw", role="FACULTY", is_active=False)
+        fac_off = FacultyProfile.objects.create(user=u_off, department=self.dept, full_name="Inactive Faculty", designation="Professor", is_active=False)
+        p1 = Publication.objects.create(title="Paper Alpha", publication_year=2026, venue_type="JOURNAL")
+        p2 = Publication.objects.create(title="Paper Beta", publication_year=2026, venue_type="CONFERENCE")
+        PublicationAuthor.objects.create(publication=p1, faculty=self.fac1, author_name="Brijesh S. Bhatt", author_position=1, approval_status=ApprovalStatus.APPROVED)
+        PublicationAuthor.objects.create(publication=p1, faculty=self.fac2, author_name="Dr. C. K. Bhensdadia", author_position=2, approval_status=ApprovalStatus.PENDING)
+        PublicationAuthor.objects.create(publication=p1, faculty=fac_off, author_name="Inactive Faculty", author_position=3, approval_status=ApprovalStatus.APPROVED)
+
+        list_ask = {
+            "status": "ok",
+            "result_type": "RecordSet",
+            "data": {
+                "entity_name": "Publication",
+                "rows": [
+                    {"id": str(p1.id), "Publication.id": str(p1.id), "Publication.title": "Paper Alpha", "Publication.publication_year": 2026},
+                    {"id": str(p2.id), "Publication.id": str(p2.id), "Publication.title": "Paper Beta", "Publication.publication_year": 2026},
+                ],
+                "total_count": 20,
+            },
+            "provenance": {"actual_count": 2, "truncated": False},
+        }
+        b_attr = build_evidence_bundle(list_ask, include_related_faculty=True)
+        self.assertEqual(b_attr.items[0]["approved_faculty_names"], ["Brijesh S. Bhatt"])
+        self.assertNotIn("Dr. C. K. Bhensdadia", b_attr.items[0]["approved_faculty_names"])
+        self.assertNotIn("Inactive Faculty", b_attr.items[0]["approved_faculty_names"])
+        det_list = build_deterministic_answer(list_ask, b_attr)
+        self.assertIn("\n- Paper Alpha (2026) — Faculty: Brijesh S. Bhatt [P1]", det_list)
+        self.assertIn("\n- Paper Beta (2026) [P2]", det_list)
+
+        # 3. Verifier allows overall total_count in summary framing while rejecting fabricated numbers
+        ver_ok = verify_generated_answer(
+            raw_output={
+                "segments": [{"text": "Out of 20 publications, Paper Alpha is from 2026 [P1].", "citations": ["P1"]}],
+                "limitations_note": "The total count of publications is 20.",
+            },
+            bundle=b_attr,
+            ask_body=list_ask,
+        )
+        self.assertEqual(ver_ok.verification_status, "verified")
+        ver_bad = verify_generated_answer(
+            raw_output={"segments": [{"text": "Out of 99 publications, Paper Alpha is from 2026 [P1].", "citations": ["P1"]}]},
+            bundle=b_attr,
+            ask_body=list_ask,
+        )
+        self.assertEqual(ver_bad.verification_status, "fallback_deterministic")
+
+        # 4. Verifier preserves middle initials inside canonical faculty labels during sentence splitting
+        rel_ask = {
+            "status": "ok",
+            "result_type": "RelationshipSet",
+            "data": {
+                "entity_name": "FacultyProfile",
+                "rows": [
+                    {
+                        "FacultyProfile.id": str(self.fac1.id),
+                        "FacultyProfile.full_name": "Jatayu H. Baxi",
+                        "hop_distance": 1,
+                        "raw_count": 10,
+                        "approved_count": 6,
+                    }
+                ],
+                "total_count": 1,
+            },
+            "provenance": {"actual_count": 1, "truncated": False},
+        }
+        ver_rel = verify_generated_answer(
+            raw_output={"segments": [{"citations": ["F1"], "text": "Jatayu H. Baxi collaborates most with Brijesh Bhatt, with 10 raw co-authorships, of which 6 are approved."}]},
+            bundle=build_evidence_bundle(rel_ask),
+            ask_body=rel_ask,
+        )
+        self.assertEqual(ver_rel.verification_status, "verified")
+
+        # 4b. Honorific + middle initial inside canonical faculty label stays a single sentence
+        from assistant.answer_verifier import _split_sentences
+        self.assertEqual(
+            _split_sentences(
+                "Dr. Apurva A. Mehta, Associate Professor, authored 6 papers. Second sentence.",
+                ("Dr. Apurva A. Mehta",),
+            ),
+            ["Dr. Apurva A. Mehta, Associate Professor, authored 6 papers", "Second sentence"],
+        )
+
+        # 5. Deterministic header count matches displayed bullets (<= 6), never "(showing 7)" with 6 bullets
+        seven_rows = [
+            {"id": str(uuid.uuid4()), "Publication.id": str(uuid.uuid4()), "Publication.title": f"Paper {i}", "Publication.publication_year": 2026}
+            for i in range(7)
+        ]
+        seven_ask = {"status": "ok", "result_type": "RecordSet", "data": {"entity_name": "Publication", "rows": seven_rows, "total_count": 15}, "provenance": {"actual_count": 7, "truncated": False}}
+        det_seven = build_deterministic_answer(seven_ask, build_evidence_bundle(seven_ask))
+        self.assertIn("Found 15 matching record(s) (showing 6):", det_seven)
+        self.assertEqual(det_seven.count("\n- "), 6)

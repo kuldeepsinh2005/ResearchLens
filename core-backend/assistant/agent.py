@@ -407,6 +407,13 @@ def _resolution_clarification_body(
 ) -> dict[str, Any]:
     final = obs.final_result
     rd = final.resolution
+    if len(rd.candidates) == 1:
+        clar_message = f"Did you mean {rd.candidates[0].display_label}? Please confirm to continue."
+    else:
+        clar_message = (
+            f"Multiple or uncertain {rd.entity_name} matches were found; "
+            "please clarify which record you mean."
+        )
     return {
         "http_status": 200,
         "body": {
@@ -422,10 +429,7 @@ def _resolution_clarification_body(
                 "outcome": rd.outcome.value,
                 "candidates": [c.to_dict() for c in rd.candidates],
                 "match_evidence": list(rd.match_evidence),
-                "message": (
-                    f"Multiple or uncertain {rd.entity_name} matches were found; "
-                    "please clarify which record you mean."
-                ),
+                "message": clar_message,
             },
             "provenance": final.provenance.to_dict(),
             "safe_trace": safe_trace,
@@ -573,6 +577,7 @@ def _run_agent_ask_impl(
     previous_step_summary: str | None = None
     adaptive_instruction: str | None = None
     empty_followup_used = False
+    include_related_faculty = False
 
     def _finish_with_preserved_evidence(
         *,
@@ -720,6 +725,8 @@ def _run_agent_ask_impl(
             )
 
         llm_calls_used += outcome.llm_calls_used
+        if getattr(outcome, "include_related_faculty", False):
+            include_related_faculty = True
         for w in outcome.warnings:
             if w not in warnings:
                 warnings.append(w)
@@ -1059,6 +1066,7 @@ def _run_agent_ask_impl(
         if obs.status == ObservationStatus.PARTIAL_DATA:
             return {
                 "http_status": 200,
+                "_include_related_faculty": include_related_faculty,
                 "body": {
                     "status": "partial_data",
                     "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
@@ -1172,6 +1180,7 @@ def _run_agent_ask_impl(
         # 8) Normal OK factual completion (including resolve_entity -> get_details with zero wasted Step 2!).
         return {
             "http_status": 200,
+            "_include_related_faculty": include_related_faculty,
             "body": {
                 "status": "ok",
                 "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,

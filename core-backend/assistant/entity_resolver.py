@@ -331,6 +331,7 @@ def _resolve_faculty(raw_query: str) -> ResolutionResultData:
     exact: list[ResolutionCandidate] = []
     normalized: list[ResolutionCandidate] = []
     scored: list[ResolutionCandidate] = []
+    unique_token_hits: list[ResolutionCandidate] = []
 
     for prof in qs:
         extra = {"department_code": prof.department.code, "designation": prof.designation}
@@ -347,6 +348,13 @@ def _resolve_faculty(raw_query: str) -> ResolutionResultData:
         if norm_q and norm_name == norm_q:
             normalized.append(ResolutionCandidate("FacultyProfile", str(prof.id), prof.full_name, 1.0, "normalized_person_name", extra))
             continue
+
+        if single_token and norm_q:
+            name_tokens = norm_name.split()
+            if name_tokens and (norm_q == name_tokens[0] or norm_q == name_tokens[-1]):
+                unique_token_hits.append(
+                    ResolutionCandidate("FacultyProfile", str(prof.id), prof.full_name, 0.92, "unique_token_match", extra)
+                )
 
         if norm_q and not single_token and author_names_match_for_slot(norm_q, norm_name):
             # Initial-only queries (e.g. 'A. Patel' against stored 'Dr. A. K. Patel') must NOT
@@ -378,6 +386,21 @@ def _resolve_faculty(raw_query: str) -> ResolutionResultData:
                     extra,
                 )
             )
+
+    # Resolve a single-token exact first/last name ONLY when strictly 1 active public
+    # faculty member matches that token (shared surnames like Shah/Patel/Pandya stay AMBIGUOUS).
+    if single_token and not exact and not normalized and len(unique_token_hits) == 1:
+        only = unique_token_hits[0]
+        return ResolutionResultData(
+            entity_name="FacultyProfile",
+            query=raw_query,
+            outcome=ResolutionOutcome.HIGH_CONFIDENCE,
+            resolved_id=only.record_id,
+            candidates=(only,),
+            match_evidence=(
+                f"unique_token_match: exactly 1 active public faculty member matches token '{norm_q}'.",
+            ),
+        )
 
     return _finalize_scored_candidates(
         "FacultyProfile",

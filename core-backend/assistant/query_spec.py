@@ -167,6 +167,7 @@ def _build_query_spec_json_schema() -> dict[str, Any]:
             "include_ties",
             "compare",
             "explain_target",
+            "include_related_faculty",
         ],
         "properties": {
             # Keep domain_state FIRST so non-answerable states short-circuit cleanly.
@@ -218,6 +219,7 @@ def _build_query_spec_json_schema() -> dict[str, Any]:
                 },
             },
             "explain_target": {"type": ["string", "null"], "enum": [*_EXPLAIN_TARGETS, None]},
+            "include_related_faculty": {"type": ["boolean", "null"]},
         },
     }
 
@@ -251,6 +253,7 @@ def _empty_spec(**overrides: Any) -> dict[str, Any]:
         "include_ties": None,
         "compare": None,
         "explain_target": None,
+        "include_related_faculty": None,
     }
     base.update(overrides)
     return base
@@ -476,7 +479,8 @@ def build_query_spec_prompt() -> str:
         "7. If question begins with 'Regarding \"<Exact Name>\":', copy <Exact Name> VERBATIM into subject_entities[].query (never use a misspelled name later in the question).\n"
         "8. For two-faculty or two-year comparison, set intent='compare' and fill subject_entities (faculty) OR compare.left/right (field/value). "
         "Use count_unit='UNIQUE_PUBLICATIONS' for Publication counts and 'FACULTY_MEMBERS' for FacultyProfile counts.\n"
-        "9. Never invent UUIDs or SQL. On repair_request, preserve original intent and fix all listed errors.\n\n"
+        "9. Never invent UUIDs or SQL. On repair_request, preserve original intent and fix all listed errors.\n"
+        "10. Set include_related_faculty=true when listing/ranking Publication records and the user also asks to name the faculty/authors behind each paper.\n\n"
         f"{registry}\n\n"
         f"EXAMPLES:{examples_json}"
     )
@@ -1676,6 +1680,7 @@ def plan_with_query_spec(
                 repair_attempts=repair_attempts,
                 llm_calls_used=llm_calls_used,
                 error_code=None if decision.is_answerable else decision.reason_code,
+                include_related_faculty=bool(raw_spec.get("include_related_faculty")) if isinstance(raw_spec, dict) else False,
             )
 
         last_errors = redact_validation_errors(errors)

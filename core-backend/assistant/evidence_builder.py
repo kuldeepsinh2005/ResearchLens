@@ -580,7 +580,52 @@ def _normalize_row_item(
     return item
 
 
-def build_evidence_bundle(ask_body: dict[str, Any]) -> EvidenceBundle:
+def _attach_related_faculty_names(items: list[dict[str, Any]]) -> None:
+    """Attach deduplicated approved active public faculty names onto Publication items."""
+    pub_ids: list[str] = []
+    for it in items:
+        if it.get("entity_name") != "Publication":
+            continue
+        pid = it.get("Publication.id") or it.get("id")
+        if isinstance(pid, str) and _is_valid_uuid(pid):
+            pub_ids.append(pid.strip())
+    if not pub_ids:
+        return
+    from publications.models import ApprovalStatus, PublicationAuthor
+
+    by_pub: dict[str, list[str]] = {}
+    qs = (
+        PublicationAuthor.objects.filter(
+            publication_id__in=list(dict.fromkeys(pub_ids)),
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+            faculty__isnull=False,
+            faculty__is_active=True,
+            faculty__user__is_active=True,
+            faculty__department__is_active=True,
+        )
+        .select_related("faculty")
+        .order_by("publication_id", "author_position", "id")
+    )
+    for pid, fname in qs.values_list("publication_id", "faculty__full_name"):
+        key = str(pid)
+        names = by_pub.setdefault(key, [])
+        if fname and fname not in names and len(names) < 10:
+            names.append(sanitize_text_snippet(fname, max_chars=120))
+    for it in items:
+        if it.get("entity_name") != "Publication":
+            continue
+        pid = it.get("Publication.id") or it.get("id")
+        pid_s = pid.strip() if isinstance(pid, str) else ""
+        if pid_s in by_pub:
+            it["approved_faculty_names"] = by_pub[pid_s]
+
+
+def build_evidence_bundle(
+    ask_body: dict[str, Any],
+    *,
+    include_related_faculty: bool = False,
+) -> EvidenceBundle:
     """Build a bounded, redacted EvidenceBundle from a QA-4 `/ask/` response dict."""
     status = str(ask_body.get("status") or "failed")
     domain_state = ask_body.get("domain_state")
@@ -703,6 +748,9 @@ def build_evidence_bundle(ask_body: dict[str, Any]) -> EvidenceBundle:
                 tv = norm_item.get(tkey)
                 if isinstance(tv, str) and len(tv) >= 4:
                     quoted_literals.append(tv)
+
+    if include_related_faculty and items:
+        _attach_related_faculty_names(items)
 
     # Deduplicate quoted literals longest-first for safe verifier masking.
     unique_literals = tuple(sorted(set(quoted_literals), key=len, reverse=True))
