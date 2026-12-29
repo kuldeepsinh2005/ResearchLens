@@ -55,7 +55,8 @@ Nullable `publication_date` completeness is evaluated over the entire queryset p
 
 - `HIGH_CONFIDENCE_MIN_SCORE = 0.88`
 - `HIGH_CONFIDENCE_MIN_MARGIN = 0.08` (top-1 minus top-2 score; smaller margins stay `AMBIGUOUS`)
-- `SUGGESTED_MIN_SCORE = 0.65` (returned as suggestions only; never silently selected; `fuzzy_person_name` typo matches are capped below `HIGH_CONFIDENCE_MIN_SCORE` so typos are never silently promoted to `HIGH_CONFIDENCE`)
+- `SUGGESTED_MIN_SCORE = 0.65` (returned as suggestions only; never silently selected; fuzzy typo and first-initial-only matches are capped below `HIGH_CONFIDENCE_MIN_SCORE` across all 4 entities so they are never silently promoted to `HIGH_CONFIDENCE`).
+- `PublicationAuthor` resolution SQL pre-filters by query substring/tokens before materializing `501` rows to detect overflow cleanly without skipping `R–Z` authors past row 500 or asserting uniqueness when truncated.
 - Strips honorific prefixes via `normalize_person_name()` and conversational suffixes (`Sir`, `Ma'am`, `Madam`, `Ji`).
 - `TrustedResolutionBinding` accepts only `EXACT`, `NORMALIZED`, or `HIGH_CONFIDENCE` outcomes with non-empty `resolved_id`.
 
@@ -71,6 +72,15 @@ Nullable `publication_date` completeness is evaluated over the entire queryset p
   - `compute` division by zero (`division`, `ratio`, `percentage_change`) returns `value=None` and `ObservationStatus.PARTIAL_DATA` with an explanation.
   - `get_details` on unresolved `ResolutionResult` returns safe candidates with `AMBIGUOUS` (or `EMPTY` for `NOT_FOUND`), never auto-selecting candidate #1.
   - Note on PostgreSQL read-only mode inside `TestCase` savepoints: `SET LOCAL transaction_read_only` cannot be toggled inside a subtransaction after writes in Django `TestCase`, so `read_only_timeout_block()` enforces `SET LOCAL statement_timeout` and executes strictly read-only ORM `SELECT` queries.
+
+## 7. Public Visibility, Identity & Collaboration Guarantees (Correctness Pass)
+
+- **Non-approved FK redaction:** `_serialize_model_row()`, `_safe_author_dict()`, `listed_authors`, and `_resolve_publication_author()` redact any `PublicationAuthor` row whose link is not `APPROVED`, `is_removed=False`, and linked to an active faculty/user/department (`faculty_id=None`, omitting `is_external=False`, `author_type="DDU_FACULTY"`, and `"non_approved_linked"`).
+- **Unified public identity:** Inside `raw_matched_faculty`, `coauthored_with`, and `coauthored_with_listed`, non-approved or inactive-faculty FK rows are treated strictly as if `faculty_id` were `NULL` (conservative `author_names_match_for_slot()` matching on public `author_name`). Ambiguous unlinked matches (`>=2` active faculty) remain unlinked with `is_ambiguous_faculty_match=True` and non-merging per-slot keys.
+- **Duplicate-slot dedup & collaboration hop-2:** `raw_matched_faculty` merges `(publication_id, faculty_id)` order-independently so an approved active link always wins over a raw name match. Hop-2 expansion in both `coauthored_with` and `coauthored_with_listed` expands strictly across approved hop-1 edges and reports only approved hop-2 edges/counts. `author_role` (`FIRST`/`LAST`/`ANY`) filters the **partner's** author position against each publication's actual `Max(author_position)`.
+- **Count-unit allowlist & grouped aggregates:** `_count_queryset_exact()` enforces an explicit `(entity_name, count_unit)` allowlist; `FACULTY_ASSOCIATIONS` under `PUBLIC` scope allows only `APPROVED_FACULTY` (or omitted, strictly filtered to approved active rows). `EXTERNAL_AUTHORS` counts unique conservative `_external_partner_key()` identities excluding unlinked slots uniquely matching active public DDU faculty. `GROUP -> AGGREGATE` computes exact SQL per-group `count`, `count_distinct`, `sum`, `average`, `minimum`, and `maximum` (and bucket aggregates for non-queryset inputs).
+- **Hybrid retrieval & JSON keywords:** `search_publications_hybrid_qa3()` keeps vector-only hits isolated in `suggestions` with `items=[]` and `status=EMPTY` (or `PARTIAL_DATA` on embedding failure) when lexical search returns 0 factual hits. JSON `keywords` `contains` filters refine SQL `icontains` supersets with exact-element / word-boundary token matching so `"ai"` never matches `"training"`.
+- **Database safety:** `read_only_timeout_block()` restores `statement_timeout` only on normal exit (no doomed restoration query inside an aborted PostgreSQL subtransaction); savepoint rollback handles SQLSTATE `57014` cleanly.
 
 ## 6. QA-1 Zero-Publication Faculty Reconciliation (Read-Only Dev DB)
 

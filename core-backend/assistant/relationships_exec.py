@@ -1,15 +1,25 @@
 """Runtime execution helpers for all 6 registered QA-2 relationships (QA-3).
 
-Strictly enforces:
-  - Public visibility on publications, faculty, users, and departments.
+Public visibility & moderation-safety invariants:
   - External listed authors (faculty_id IS NULL) remain visible on public publications.
-  - Pending, rejected, and removed associations are excluded from approved factual relationships.
-  - Direct co-authorship via a shared public publication is depth=1 (not 2); depth=2 adds
-    2-hop co-authors-of-co-authors labeled with hop_distance (1 or 2).
-  - Self-loops and the source faculty's own author slot (even when unlinked) are excluded.
-  - Raw matches are NEVER promoted to APPROVED associations.
-  - External authors always have approved_count=0 and are grouped conservatively by
-    normalized full name without silently merging ambiguous initial-only names.
+  - Pending, rejected, removed, or inactive-faculty links NEVER expose faculty_id,
+    is_external=False, author_type='DDU_FACULTY', or 'non_approved_linked'.
+  - Inside raw_matched_faculty, coauthored_with, and coauthored_with_listed, any
+    non-approved or inactive-faculty FK row is treated STRICTLY as if faculty_id were NULL:
+    matched conservatively via author_names_match_for_slot() on its public author_name.
+    Its name match is never dropped (preventing leaking moderation status by omission)
+    and never promoted to APPROVED.
+  - Duplicate (publication_id, faculty_id) slots deduplicate order-independently so an
+    approved non-removed active link always wins over a raw name match.
+  - Unlinked slots uniquely matching one active public DDU faculty member are classified
+    as DDU_FACULTY (raw only, approved_count=0); >=2 matches stay ambiguous
+    (faculty_id=None, approved_count=0, is_ambiguous_faculty_match=True); 0 matches are
+    EXTERNAL_AUTHOR (approved_count=0, conservative normalized full-name grouping).
+  - Hop-2 expansion in BOTH coauthored_with and coauthored_with_listed traverses ONLY
+    approved hop-1 edges and records ONLY approved hop-2 edges/counts.
+  - author_role (FIRST/LAST/ANY) on collaboration paths filters the PARTNER's position
+    against each publication's actual Max(author_position).
+  - faculty_department forward deduplicates by (source_faculty_id, dept_id).
 """
 
 from __future__ import annotations
@@ -70,6 +80,47 @@ def _pub_max_positions(pub_ids: set[str]) -> dict[str, int]:
     return {str(r["publication_id"]): int(r["max_pos"] or 0) for r in rows}
 
 
+def is_publicly_approved_author_link(
+    author: PublicationAuthor,
+    active_faculty_ids: set[str],
+) -> bool:
+    """Return True iff the row is an APPROVED, non-removed link to an active public faculty member."""
+    return (
+        author.faculty_id is not None
+        and str(author.faculty_id) in active_faculty_ids
+        and author.approval_status == ApprovalStatus.APPROVED
+        and not author.is_removed
+    )
+
+
+def _classify_public_author_slot(
+    author: PublicationAuthor,
+    active_faculty_map: dict[str, FacultyProfile],
+    active_faculty_ids: set[str],
+) -> tuple[str, str | None, bool, bool]:
+    """Unified public identity classification for a PublicationAuthor slot.
+
+    Returns `(kind, faculty_id_or_None, is_approved, is_ambiguous_faculty_match)` where:
+      - `kind` is `"approved_ddu"`, `"raw_ddu"`, `"ambiguous_ddu"`, or `"external"`.
+      - Non-approved or inactive-faculty FK rows are treated STRICTLY as `faculty_id=None`
+        so hidden moderation links are never leaked or promoted to approved.
+    """
+    if is_publicly_approved_author_link(author, active_faculty_ids):
+        return ("approved_ddu", str(author.faculty_id), True, False)
+
+    # Ignore any hidden/non-approved/inactive FK completely; match public author_name conservatively.
+    matches = [
+        fid
+        for fid, prof in active_faculty_map.items()
+        if author_names_match_for_slot(author.author_name, prof.full_name)
+    ]
+    if len(matches) == 1:
+        return ("raw_ddu", matches[0], False, False)
+    if len(matches) > 1:
+        return ("ambiguous_ddu", None, False, True)
+    return ("external", None, False, False)
+
+
 def _safe_pub_dict(pub: Publication) -> dict[str, Any]:
     return {
         "Publication.id": str(pub.id),
@@ -107,15 +158,22 @@ def _safe_dept_dict(dept: Department) -> dict[str, Any]:
     }
 
 
-def _safe_author_dict(author: PublicationAuthor) -> dict[str, Any]:
-    return {
+def _safe_author_dict(
+    author: PublicationAuthor,
+    active_faculty_ids: set[str],
+) -> dict[str, Any]:
+    """Serialize a PublicationAuthor row redacting any non-approved/inactive faculty FK."""
+    approved = is_publicly_approved_author_link(author, active_faculty_ids)
+    out: dict[str, Any] = {
         "PublicationAuthor.id": str(author.id),
         "PublicationAuthor.publication_id": str(author.publication_id),
-        "PublicationAuthor.faculty_id": str(author.faculty_id) if author.faculty_id else None,
+        "PublicationAuthor.faculty_id": str(author.faculty_id) if approved else None,
         "PublicationAuthor.author_name": author.author_name,
         "PublicationAuthor.author_position": author.author_position,
-        "author_type": AuthorType.DDU_FACULTY.value if author.faculty_id else AuthorType.EXTERNAL_AUTHOR.value,
     }
+    if approved:
+        out["author_type"] = AuthorType.DDU_FACULTY.value
+    return out
 
 
 @dataclass(frozen=True)
@@ -149,6 +207,7 @@ def execute_traverse_relationship(
     public_pub_ids = set(str(x) for x in public_pub_qs.values_list("id", flat=True))
     active_faculty_qs = get_active_public_faculty_queryset()
     active_faculty_map: dict[str, FacultyProfile] = {str(f.id): f for f in active_faculty_qs}
+    active_faculty_ids = set(active_faculty_map.keys())
 
     # --- 1. listed_authors (Publication <-> PublicationAuthor) ---
     if rel.name == "listed_authors":
@@ -171,11 +230,10 @@ def execute_traverse_relationship(
                     continue
                 dedup.add(dk)
                 row = {
-                    **_safe_author_dict(a),
+                    **_safe_author_dict(a, active_faculty_ids),
                     "id": str(a.id),
                     "source_publication_id": pid,
                     "association_scope": rel.association_scope.value,
-                    "is_external": a.faculty_id is None,
                 }
                 out_rows.append(row)
             total = len(out_rows)
@@ -222,7 +280,7 @@ def execute_traverse_relationship(
         base_links = PublicationAuthor.objects.select_related("publication", "faculty", "faculty__department").filter(
             approval_status=ApprovalStatus.APPROVED,
             is_removed=False,
-            faculty_id__in=list(active_faculty_map.keys()),
+            faculty_id__in=list(active_faculty_ids),
             publication_id__in=list(public_pub_ids),
         )
         if direction == "forward":
@@ -259,7 +317,7 @@ def execute_traverse_relationship(
                 author_ids=(),
             )
         # reverse: FacultyProfile -> Publication
-        fids = [sid for sid in source_ids if sid in active_faculty_map]
+        fids = [sid for sid in source_ids if sid in active_faculty_ids]
         links = list(base_links.filter(faculty_id__in=fids).order_by("-publication__publication_year", "publication__title", "publication_id"))
         max_pos_map = _pub_max_positions({str(a.publication_id) for a in links})
         dedup_fp: set[tuple[str, str]] = set()
@@ -291,7 +349,7 @@ def execute_traverse_relationship(
             author_ids=(),
         )
 
-    # --- 3. raw_matched_faculty (Publication <-> FacultyProfile; NEVER promoted to APPROVED) ---
+    # --- 3. raw_matched_faculty (unified public identity; order-independent dedup) ---
     if rel.name == "raw_matched_faculty":
         if direction == "forward":
             pub_ids = [sid for sid in source_ids if sid in public_pub_ids]
@@ -299,35 +357,32 @@ def execute_traverse_relationship(
             authors = list(
                 PublicationAuthor.objects.select_related("publication")
                 .filter(publication_id__in=pub_ids)
-                .order_by("publication_id", "author_position")
+                .order_by("publication_id", "author_position", "id")
             )
-            dedup_pf = set()
-            out_rows = []
+            # Order-independent merge: an approved active slot ALWAYS wins over a raw name match
+            merged_pf: dict[tuple[str, str], dict[str, Any]] = {}
             for a in authors:
                 pid = str(a.publication_id)
                 if not _matches_author_role(a.author_position, max_pos_map.get(pid, 0), author_role):
                     continue
-                for fid, prof in active_faculty_map.items():
-                    if a.faculty_id and str(a.faculty_id) == fid:
-                        is_app = a.approval_status == ApprovalStatus.APPROVED and not a.is_removed
-                        match_kind = "approved_linked" if is_app else "non_approved_linked"
-                    elif author_names_match_for_slot(a.author_name, prof.full_name):
-                        match_kind = "raw_name_match"
-                        is_app = False
-                    else:
-                        continue
-                    if (pid, fid) in dedup_pf:
-                        continue
-                    dedup_pf.add((pid, fid))
-                    out_rows.append({
-                        "id": fid,
-                        **_safe_faculty_dict(prof),
-                        "source_publication_id": pid,
-                        "author_position": a.author_position,
-                        "association_scope": "BOTH_SEPARATED",
-                        "match_kind": match_kind,
-                        "is_approved": is_app,
-                    })
+                kind, fid, is_app, _ = _classify_public_author_slot(a, active_faculty_map, active_faculty_ids)
+                if kind in {"approved_ddu", "raw_ddu"} and fid is not None:
+                    key = (pid, fid)
+                    existing = merged_pf.get(key)
+                    if existing is None or (is_app and not existing["is_approved"]):
+                        merged_pf[key] = {
+                            "id": fid,
+                            **_safe_faculty_dict(active_faculty_map[fid]),
+                            "source_publication_id": pid,
+                            "author_position": a.author_position,
+                            "association_scope": "BOTH_SEPARATED",
+                            "match_kind": "approved_linked" if is_app else "raw_name_match",
+                            "is_approved": is_app,
+                        }
+            out_rows = sorted(
+                merged_pf.values(),
+                key=lambda r: (r["source_publication_id"], r["author_position"], r["id"]),
+            )
             total = len(out_rows)
             sliced = out_rows[:max_intermediate]
             return TraversalOutput(
@@ -339,44 +394,39 @@ def execute_traverse_relationship(
                 faculty_ids=tuple(sorted({r["id"] for r in sliced})),
                 dept_ids=tuple(sorted({r["FacultyProfile.department_id"] for r in sliced})),
                 author_ids=(),
-                notes=("raw_matches_never_promoted_to_approved",),
+                notes=("raw_matches_never_promoted_to_approved", "non_approved_fks_treated_as_unlinked"),
             )
         # reverse: FacultyProfile -> Publication
-        fids = [sid for sid in source_ids if sid in active_faculty_map]
+        fids = set(sid for sid in source_ids if sid in active_faculty_ids)
         authors = list(
             PublicationAuthor.objects.select_related("publication")
             .filter(publication_id__in=list(public_pub_ids))
-            .order_by("-publication__publication_year", "publication__title", "author_position")
+            .order_by("-publication__publication_year", "publication__title", "author_position", "id")
         )
         max_pos_map = _pub_max_positions({str(a.publication_id) for a in authors})
-        dedup_fp = set()
-        out_rows = []
-        for fid in fids:
-            prof = active_faculty_map[fid]
-            for a in authors:
-                pid = str(a.publication_id)
-                if not _matches_author_role(a.author_position, max_pos_map.get(pid, 0), author_role):
-                    continue
-                if a.faculty_id and str(a.faculty_id) == fid:
-                    is_app = a.approval_status == ApprovalStatus.APPROVED and not a.is_removed
-                    match_kind = "approved_linked" if is_app else "non_approved_linked"
-                elif author_names_match_for_slot(a.author_name, prof.full_name):
-                    match_kind = "raw_name_match"
-                    is_app = False
-                else:
-                    continue
-                if (pid, fid) in dedup_fp:
-                    continue
-                dedup_fp.add((pid, fid))
-                out_rows.append({
-                    "id": pid,
-                    **_safe_pub_dict(a.publication),
-                    "source_faculty_id": fid,
-                    "author_position": a.author_position,
-                    "association_scope": "BOTH_SEPARATED",
-                    "match_kind": match_kind,
-                    "is_approved": is_app,
-                })
+        merged_fp: dict[tuple[str, str], dict[str, Any]] = {}
+        for a in authors:
+            pid = str(a.publication_id)
+            if not _matches_author_role(a.author_position, max_pos_map.get(pid, 0), author_role):
+                continue
+            kind, fid, is_app, _ = _classify_public_author_slot(a, active_faculty_map, active_faculty_ids)
+            if kind in {"approved_ddu", "raw_ddu"} and fid in fids:
+                key = (pid, fid)
+                existing = merged_fp.get(key)
+                if existing is None or (is_app and not existing["is_approved"]):
+                    merged_fp[key] = {
+                        "id": pid,
+                        **_safe_pub_dict(a.publication),
+                        "source_faculty_id": fid,
+                        "author_position": a.author_position,
+                        "association_scope": "BOTH_SEPARATED",
+                        "match_kind": "approved_linked" if is_app else "raw_name_match",
+                        "is_approved": is_app,
+                    }
+        out_rows = sorted(
+            merged_fp.values(),
+            key=lambda r: (-r["Publication.publication_year"], r["Publication.title"], r["id"], r["source_faculty_id"]),
+        )
         total = len(out_rows)
         sliced = out_rows[:max_intermediate]
         return TraversalOutput(
@@ -388,21 +438,22 @@ def execute_traverse_relationship(
             faculty_ids=tuple(sorted({r["source_faculty_id"] for r in sliced})),
             dept_ids=(),
             author_ids=(),
-            notes=("raw_matches_never_promoted_to_approved",),
+            notes=("raw_matches_never_promoted_to_approved", "non_approved_fks_treated_as_unlinked"),
         )
 
-    # --- 4. faculty_department (FacultyProfile <-> Department) ---
+    # --- 4. faculty_department (dedup_key = faculty_id,department_id) ---
     if rel.name == "faculty_department":
         if direction == "forward":
-            fids = [sid for sid in source_ids if sid in active_faculty_map]
-            dept_seen: set[str] = set()
+            fids = [sid for sid in source_ids if sid in active_faculty_ids]
+            seen_fd: set[tuple[str, str]] = set()
             out_rows = []
             for fid in fids:
                 prof = active_faculty_map[fid]
                 did = str(prof.department_id)
-                if did in dept_seen:
+                dk = (fid, did)
+                if dk in seen_fd:
                     continue
-                dept_seen.add(did)
+                seen_fd.add(dk)
                 out_rows.append({"id": did, **_safe_dept_dict(prof.department), "source_faculty_id": fid})
             total = len(out_rows)
             sliced = out_rows[:max_intermediate]
@@ -412,7 +463,7 @@ def execute_traverse_relationship(
                 total_count=total,
                 truncated=total > len(sliced),
                 pub_ids=(),
-                faculty_ids=tuple(sorted(fids)),
+                faculty_ids=tuple(sorted({r["source_faculty_id"] for r in sliced})),
                 dept_ids=tuple(sorted({r["id"] for r in sliced})),
                 author_ids=(),
             )
@@ -436,47 +487,52 @@ def execute_traverse_relationship(
             author_ids=(),
         )
 
-    # --- 5. coauthored_with (Internal DDU faculty ONLY; direct=depth 1, 2-hop=depth 2) ---
+    # --- 5. coauthored_with (DDU faculty only; symmetric raw; approved-only hop-2) ---
     if rel.name == "coauthored_with":
-        source_fids = [sid for sid in source_ids if sid in active_faculty_map]
+        source_fids = [sid for sid in source_ids if sid in active_faculty_ids]
         all_authors = list(
             PublicationAuthor.objects.select_related("publication")
             .filter(publication_id__in=list(public_pub_ids))
-            .order_by("publication_id", "author_position")
+            .order_by("publication_id", "author_position", "id")
         )
         by_pub: dict[str, list[PublicationAuthor]] = defaultdict(list)
+        max_pos_map: dict[str, int] = {}
         for a in all_authors:
-            by_pub[str(a.publication_id)].append(a)
+            pid = str(a.publication_id)
+            by_pub[pid].append(a)
+            if a.author_position > max_pos_map.get(pid, 0):
+                max_pos_map[pid] = a.author_position
 
-        # Build direct faculty-to-faculty edges (approved & raw tracked separately)
-        def _direct_ddu_neighbors(seed_fid: str) -> dict[str, dict[str, Any]]:
-            seed_prof = active_faculty_map[seed_fid]
-            partners: dict[str, dict[str, Any]] = {}
+        slot_class_cache: dict[str, tuple[str, str | None, bool, bool]] = {
+            str(a.id): _classify_public_author_slot(a, active_faculty_map, active_faculty_ids)
+            for a in all_authors
+        }
+
+        def _direct_ddu_neighbors(seed_fid: str, *, partner_role: str | None) -> dict[str, dict[str, set[str]]]:
+            partners: dict[str, dict[str, set[str]]] = {}
             for pid, p_authors in by_pub.items():
+                # Seed slots: require unique faculty identity (never attach ambiguous initial-only slot)
                 seed_slots = [
                     a for a in p_authors
-                    if (a.faculty_id and str(a.faculty_id) == seed_fid)
-                    or (a.faculty_id is None and author_names_match_for_slot(a.author_name, seed_prof.full_name))
+                    if slot_class_cache[str(a.id)][1] == seed_fid
+                    and slot_class_cache[str(a.id)][0] in {"approved_ddu", "raw_ddu"}
                 ]
                 if not seed_slots:
                     continue
                 seed_positions = {a.author_position for a in seed_slots}
-                seed_approved = any(a.faculty_id and str(a.faculty_id) == seed_fid and a.approval_status == ApprovalStatus.APPROVED and not a.is_removed for a in seed_slots)
+                seed_approved = any(slot_class_cache[str(a.id)][2] for a in seed_slots)
+                max_pos = max_pos_map.get(pid, 0)
                 for a in p_authors:
                     if a.author_position in seed_positions:
                         continue
-                    if a.faculty_id is None:
-                        continue  # External authors strictly excluded from coauthored_with!
-                    pfid = str(a.faculty_id)
-                    if pfid == seed_fid or pfid not in active_faculty_map:
+                    if not _matches_author_role(a.author_position, max_pos, partner_role):
                         continue
-                    partner_approved = a.approval_status == ApprovalStatus.APPROVED and not a.is_removed
+                    kind, pfid, partner_approved, _ = slot_class_cache[str(a.id)]
+                    if kind not in {"approved_ddu", "raw_ddu"} or pfid is None or pfid == seed_fid:
+                        continue
                     entry = partners.get(pfid)
                     if entry is None:
-                        entry = {
-                            "raw_pubs": set(),
-                            "approved_pubs": set(),
-                        }
+                        entry = {"raw_pubs": set(), "approved_pubs": set()}
                         partners[pfid] = entry
                     entry["raw_pubs"].add(pid)
                     if seed_approved and partner_approved:
@@ -487,12 +543,10 @@ def execute_traverse_relationship(
         used_pubs: set[str] = set()
         used_fids: set[str] = set(source_fids)
         for sfid in source_fids:
-            hop1 = _direct_ddu_neighbors(sfid)
+            hop1 = _direct_ddu_neighbors(sfid, partner_role=author_role)
+            hop1_all = _direct_ddu_neighbors(sfid, partner_role=None) if depth >= 2 else hop1
             seen_partners: dict[str, int] = {}
             for pfid, stats in sorted(hop1.items()):
-                # Include DDU partners that have at least one approved or raw shared public publication
-                if not stats["approved_pubs"] and not stats["raw_pubs"]:
-                    continue
                 seen_partners[pfid] = 1
                 used_pubs.update(stats["raw_pubs"])
                 used_fids.add(pfid)
@@ -509,10 +563,11 @@ def execute_traverse_relationship(
                     "association_scope": "BOTH_SEPARATED",
                 })
             if depth >= 2:
-                for mid_fid, mid_stats in sorted(hop1.items()):
+                # Hop-2 expands ONLY across approved hop-1 edges and reports ONLY approved hop-2 edges/counts.
+                for mid_fid, mid_stats in sorted(hop1_all.items()):
                     if not mid_stats["approved_pubs"]:
                         continue
-                    hop2 = _direct_ddu_neighbors(mid_fid)
+                    hop2 = _direct_ddu_neighbors(mid_fid, partner_role=author_role)
                     for pfid, stats in sorted(hop2.items()):
                         if pfid == sfid or pfid in seen_partners or not stats["approved_pubs"]:
                             continue
@@ -526,14 +581,22 @@ def execute_traverse_relationship(
                             "via_faculty_id": mid_fid,
                             "hop_distance": 2,
                             "author_type": AuthorType.DDU_FACULTY.value,
-                            "shared_publication_ids": sorted(stats["raw_pubs"]),
+                            "shared_publication_ids": sorted(stats["approved_pubs"]),
                             "approved_publication_ids": sorted(stats["approved_pubs"]),
-                            "raw_count": len(stats["raw_pubs"]),
+                            "raw_count": 0,
                             "approved_count": len(stats["approved_pubs"]),
-                            "association_scope": "BOTH_SEPARATED",
+                            "association_scope": "APPROVED_FACULTY",
                         })
 
-        out_rows.sort(key=lambda r: (r["hop_distance"], -r["raw_count"], -r["approved_count"], r["FacultyProfile.full_name"], r["id"]))
+        out_rows.sort(
+            key=lambda r: (
+                r["hop_distance"],
+                -r["approved_count"] if r["hop_distance"] == 2 else -r["raw_count"],
+                -r["approved_count"],
+                r["FacultyProfile.full_name"],
+                r["id"],
+            )
+        )
         total = len(out_rows)
         sliced = out_rows[:max_intermediate]
         return TraversalOutput(
@@ -545,86 +608,117 @@ def execute_traverse_relationship(
             faculty_ids=tuple(sorted(used_fids)),
             dept_ids=tuple(sorted({r["FacultyProfile.department_id"] for r in sliced})),
             author_ids=(),
-            notes=("ddu_faculty_only", "raw_and_approved_reported_separately"),
+            notes=("ddu_faculty_only", "raw_and_approved_reported_separately", "hop2_approved_edges_only"),
         )
 
-    # --- 6. coauthored_with_listed (DDU faculty + external listed authors; RAW_WITH_APPROVED) ---
+    # --- 6. coauthored_with_listed (unified identity; approved-only hop-2; partner author_role) ---
     if rel.name == "coauthored_with_listed":
-        source_fids = [sid for sid in source_ids if sid in active_faculty_map]
+        source_fids = [sid for sid in source_ids if sid in active_faculty_ids]
         all_authors = list(
             PublicationAuthor.objects.select_related("publication")
             .filter(publication_id__in=list(public_pub_ids))
-            .order_by("publication_id", "author_position")
+            .order_by("publication_id", "author_position", "id")
         )
         by_pub = defaultdict(list)
+        max_pos_map = {}
         for a in all_authors:
-            by_pub[str(a.publication_id)].append(a)
+            pid = str(a.publication_id)
+            by_pub[pid].append(a)
+            if a.author_position > max_pos_map.get(pid, 0):
+                max_pos_map[pid] = a.author_position
+
+        slot_class_cache = {
+            str(a.id): _classify_public_author_slot(a, active_faculty_map, active_faculty_ids)
+            for a in all_authors
+        }
 
         out_rows = []
         used_pubs = set()
         used_fids = set(source_fids)
         used_author_ids: set[str] = set()
-        ambiguous_external_seen = False
+        ambiguous_seen = False
 
-        def _collect_listed_partners(seed_fid: str) -> tuple[dict[str, dict[str, Any]], set[str]]:
-            seed_prof = active_faculty_map[seed_fid]
+        def _collect_listed_partners(
+            seed_fid: str,
+            *,
+            partner_role: str | None,
+            approved_edges_only: bool = False,
+        ) -> tuple[dict[str, dict[str, Any]], set[str]]:
             partners: dict[str, dict[str, Any]] = {}
-            ddu_neighbors: set[str] = set()
+            approved_ddu_neighbors: set[str] = set()
             for pid, p_authors in by_pub.items():
-                # Exclude source faculty's own slot even when unlinked (faculty_id IS NULL)!
                 seed_slots = [
                     a for a in p_authors
-                    if (a.faculty_id and str(a.faculty_id) == seed_fid)
-                    or (a.faculty_id is None and author_names_match_for_slot(a.author_name, seed_prof.full_name))
+                    if slot_class_cache[str(a.id)][1] == seed_fid
+                    and slot_class_cache[str(a.id)][0] in {"approved_ddu", "raw_ddu"}
                 ]
                 if not seed_slots:
                     continue
                 seed_positions = {a.author_position for a in seed_slots}
-                seed_approved = any(a.faculty_id and str(a.faculty_id) == seed_fid and a.approval_status == ApprovalStatus.APPROVED and not a.is_removed for a in seed_slots)
+                seed_approved = any(slot_class_cache[str(a.id)][2] for a in seed_slots)
+                max_pos = max_pos_map.get(pid, 0)
                 for a in p_authors:
                     if a.author_position in seed_positions:
                         continue
-                    if a.faculty_id and str(a.faculty_id) == seed_fid:
+                    if not _matches_author_role(a.author_position, max_pos, partner_role):
                         continue
-                    if a.faculty_id is None and author_names_match_for_slot(a.author_name, seed_prof.full_name):
+                    kind, pfid, partner_approved, is_ambig_fac = slot_class_cache[str(a.id)]
+                    if pfid == seed_fid:
                         continue
 
-                    if a.faculty_id is not None and str(a.faculty_id) in active_faculty_map:
-                        pfid = str(a.faculty_id)
+                    if kind in {"approved_ddu", "raw_ddu"} and pfid is not None:
                         pkey = f"ddu:{pfid}"
                         atype = AuthorType.DDU_FACULTY.value
                         display_name = active_faculty_map[pfid].full_name
-                        is_ambig = False
-                        is_app = seed_approved and a.approval_status == ApprovalStatus.APPROVED and not a.is_removed
-                        ddu_neighbors.add(pfid)
-                    else:
-                        pkey, is_ambig = _external_partner_key(a)
+                        is_ambig_ext = False
+                        is_app = seed_approved and partner_approved
+                        out_fid = pfid if is_app else None  # Never leak non-approved FK mapping
+                        if is_app:
+                            approved_ddu_neighbors.add(pfid)
+                    elif kind == "ambiguous_ddu":
+                        pkey = f"ambig_fac:{pid}:{a.author_position}:{normalize_person_name(a.author_name)}"
                         atype = AuthorType.EXTERNAL_AUTHOR.value
                         display_name = a.author_name
-                        is_app = False  # External authors ALWAYS have approved_count=0!
+                        is_ambig_ext = False
+                        is_app = False
+                        out_fid = None
+                    else:
+                        pkey, is_ambig_ext = _external_partner_key(a)
+                        atype = AuthorType.EXTERNAL_AUTHOR.value
+                        display_name = a.author_name
+                        is_app = False
+                        out_fid = None
+
+                    if approved_edges_only and not is_app:
+                        continue
 
                     entry = partners.get(pkey)
                     if entry is None:
                         entry = {
                             "partner_key": pkey,
                             "author_id": str(a.id),
-                            "faculty_id": str(a.faculty_id) if (a.faculty_id and str(a.faculty_id) in active_faculty_map) else None,
+                            "faculty_id": out_fid,
                             "author_name": display_name,
                             "author_type": atype,
-                            "is_ambiguous_external": is_ambig,
+                            "is_ambiguous_external": is_ambig_ext,
+                            "is_ambiguous_faculty_match": is_ambig_fac,
                             "raw_pubs": set(),
                             "approved_pubs": set(),
                             "author_ids": set(),
                         }
                         partners[pkey] = entry
+                    elif out_fid and not entry["faculty_id"]:
+                        entry["faculty_id"] = out_fid
                     entry["raw_pubs"].add(pid)
                     entry["author_ids"].add(str(a.id))
                     if is_app:
                         entry["approved_pubs"].add(pid)
-            return partners, ddu_neighbors
+            return partners, approved_ddu_neighbors
 
         for sfid in source_fids:
-            hop1_partners, hop1_ddu = _collect_listed_partners(sfid)
+            hop1_partners, approved_hop1_ddu = _collect_listed_partners(sfid, partner_role=author_role)
+            if depth >= 2:
+                _, approved_hop1_ddu = _collect_listed_partners(sfid, partner_role=None)
             seen_pkeys: set[str] = set()
             for pkey, entry in sorted(hop1_partners.items()):
                 seen_pkeys.add(pkey)
@@ -632,8 +726,8 @@ def execute_traverse_relationship(
                 used_author_ids.update(entry["author_ids"])
                 if entry["faculty_id"]:
                     used_fids.add(entry["faculty_id"])
-                if entry["is_ambiguous_external"]:
-                    ambiguous_external_seen = True
+                if entry["is_ambiguous_external"] or entry["is_ambiguous_faculty_match"]:
+                    ambiguous_seen = True
                 out_rows.append({
                     "id": entry["author_id"],
                     "partner_key": pkey,
@@ -644,6 +738,7 @@ def execute_traverse_relationship(
                     "PublicationAuthor.author_name": entry["author_name"],
                     "author_type": entry["author_type"],
                     "is_ambiguous_external": entry["is_ambiguous_external"],
+                    "is_ambiguous_faculty_match": entry["is_ambiguous_faculty_match"],
                     "shared_publication_ids": sorted(entry["raw_pubs"]),
                     "approved_publication_ids": sorted(entry["approved_pubs"]),
                     "raw_count": len(entry["raw_pubs"]),
@@ -651,18 +746,21 @@ def execute_traverse_relationship(
                     "association_scope": "RAW_LISTED_ALL",
                 })
             if depth >= 2:
-                for mid_fid in sorted(hop1_ddu):
-                    hop2_partners, _ = _collect_listed_partners(mid_fid)
+                # Hop-2 expands ONLY across approved hop-1 edges and includes ONLY approved hop-2 edges.
+                for mid_fid in sorted(approved_hop1_ddu):
+                    hop2_partners, _ = _collect_listed_partners(
+                        mid_fid,
+                        partner_role=author_role,
+                        approved_edges_only=True,
+                    )
                     for pkey, entry in sorted(hop2_partners.items()):
                         if pkey == f"ddu:{sfid}" or pkey in seen_pkeys:
                             continue
                         seen_pkeys.add(pkey)
-                        used_pubs.update(entry["raw_pubs"])
+                        used_pubs.update(entry["approved_pubs"])
                         used_author_ids.update(entry["author_ids"])
                         if entry["faculty_id"]:
                             used_fids.add(entry["faculty_id"])
-                        if entry["is_ambiguous_external"]:
-                            ambiguous_external_seen = True
                         out_rows.append({
                             "id": entry["author_id"],
                             "partner_key": pkey,
@@ -673,20 +771,33 @@ def execute_traverse_relationship(
                             "PublicationAuthor.faculty_id": entry["faculty_id"],
                             "PublicationAuthor.author_name": entry["author_name"],
                             "author_type": entry["author_type"],
-                            "is_ambiguous_external": entry["is_ambiguous_external"],
-                            "shared_publication_ids": sorted(entry["raw_pubs"]),
+                            "is_ambiguous_external": False,
+                            "is_ambiguous_faculty_match": False,
+                            "shared_publication_ids": sorted(entry["approved_pubs"]),
                             "approved_publication_ids": sorted(entry["approved_pubs"]),
-                            "raw_count": len(entry["raw_pubs"]),
+                            "raw_count": 0,
                             "approved_count": len(entry["approved_pubs"]),
-                            "association_scope": "RAW_LISTED_ALL",
+                            "association_scope": "APPROVED_FACULTY",
                         })
 
-        out_rows.sort(key=lambda r: (r["hop_distance"], -r["raw_count"], -r["approved_count"], r["PublicationAuthor.author_name"], r["partner_key"]))
+        out_rows.sort(
+            key=lambda r: (
+                r["hop_distance"],
+                -r["approved_count"] if r["hop_distance"] == 2 else -r["raw_count"],
+                -r["approved_count"],
+                r["PublicationAuthor.author_name"],
+                r["partner_key"],
+            )
+        )
         total = len(out_rows)
         sliced = out_rows[:max_intermediate]
-        notes = ["raw_listed_all_with_approved_counts", "external_authors_approved_count_zero"]
-        if ambiguous_external_seen:
-            notes.append("ambiguous_initial_only_external_names_kept_separate")
+        notes = [
+            "raw_listed_all_with_approved_counts",
+            "external_authors_approved_count_zero",
+            "hop2_approved_edges_only",
+        ]
+        if ambiguous_seen:
+            notes.append("ambiguous_names_kept_separate")
         return TraversalOutput(
             target_entity="PublicationAuthor",
             rows=sliced,

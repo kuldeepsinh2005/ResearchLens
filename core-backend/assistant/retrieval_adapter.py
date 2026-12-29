@@ -82,6 +82,15 @@ def _get_embedding_dimensions() -> int:
     return value
 
 
+_CONVERSATIONAL_STOPWORDS: frozenset[str] = frozenset({
+    "find", "show", "list", "get", "give", "me", "the", "a", "an", "of", "for",
+    "in", "on", "to", "by", "with", "about", "related", "regarding", "papers",
+    "paper", "publications", "publication", "research", "articles", "article",
+    "works", "work", "all", "are", "is", "what", "which", "who", "whose", "from",
+    "and", "or",
+})
+
+
 def expand_cs_query_variants(query: str) -> list[str]:
     """Return deduplicated bidirectional acronym/phrase expansions for short CS queries."""
     cleaned = " ".join((query or "").split()).strip()
@@ -90,11 +99,17 @@ def expand_cs_query_variants(query: str) -> list[str]:
     variants = [cleaned]
     lowered = cleaned.lower()
 
-    if lowered in _CS_PHRASE_TO_ACRONYM:
-        variants.append(_CS_PHRASE_TO_ACRONYM[lowered].upper())
+    # Phrase -> acronym inside surrounding words (e.g. "machine learning papers" -> "ML papers")
+    for phrase, acr in _CS_PHRASE_TO_ACRONYM.items():
+        pat = re.compile(rf"(?<!\w){re.escape(phrase)}(?!\w)", re.IGNORECASE)
+        if pat.search(lowered):
+            replaced = pat.sub(acr.upper(), lowered)
+            if replaced not in variants:
+                variants.append(replaced)
 
+    # Acronym -> phrase inside short queries (e.g. "ML papers" -> "machine learning papers")
     tokens = _TOKEN_RE.findall(lowered)
-    if len(tokens) <= 5:
+    if len(tokens) <= 7:
         for tok in tokens:
             if tok in CS_ACRONYM_MAP:
                 expanded = re.sub(rf"\b{re.escape(tok)}\b", CS_ACRONYM_MAP[tok], lowered)
@@ -104,11 +119,11 @@ def expand_cs_query_variants(query: str) -> list[str]:
 
 
 def _build_relaxed_or_websearch(query: str) -> str | None:
-    """Build a safe PostgreSQL websearch OR query from unique alphanumeric tokens."""
+    """Build a safe PostgreSQL websearch OR query stripping conversational stopwords."""
     seen: list[str] = []
     for variant in expand_cs_query_variants(query):
         for tok in _TOKEN_RE.findall(variant.lower()):
-            if len(tok) >= 2 and tok not in seen:
+            if len(tok) >= 2 and tok not in _CONVERSATIONAL_STOPWORDS and tok not in seen:
                 seen.append(tok)
     if len(seen) <= 1:
         return None
@@ -141,6 +156,7 @@ class RetrievalResponse:
     warnings: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
     completeness: dict[str, Any] = field(default_factory=dict)
+    suggestions: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _publication_author_fts_exists(search_query: SearchQuery) -> Exists:
@@ -327,6 +343,7 @@ def search_publications_hybrid_qa3(
     warnings: list[str] = list(lex.warnings)
     notes: list[str] = list(lex.notes)
     status = lex.status
+    vector_items: list[dict[str, Any]] = []
 
     try:
         vec = search_publications_vector_qa3(
@@ -336,6 +353,7 @@ def search_publications_hybrid_qa3(
             limit=pool_limit,
         )
         if vec.items:
+            vector_items = vec.items
             ranked_lists["vector"] = vec.items
         notes.extend(vec.notes)
     except EmbeddingClientError as exc:
@@ -344,36 +362,37 @@ def search_publications_hybrid_qa3(
             f"Embedding service unavailable ({exc.code}); returning lexical-only fallback results."
         )
 
-    fused = reciprocal_rank_fusion(ranked_lists, entity_key="publication", k=RRF_K, limit=limit)
-    if not fused and status == ObservationStatus.PARTIAL_DATA:
+    # Strict separation: when lexical returned ZERO factual hits, do NOT promote vector-only
+    # hits into factual `items`; keep them separate in `suggestions` with factual status EMPTY
+    # (or PARTIAL_DATA if embedding generation failed).
+    if not lex.items:
+        sliced_suggestions = vector_items[:limit]
+        if sliced_suggestions:
+            notes.append("vector_only_hits_isolated_in_suggestions")
         return RetrievalResponse(
             entity_name="Publication",
             items=[],
-            status=ObservationStatus.PARTIAL_DATA,
-            match_quality=lex.match_quality,
-            total_count=0,
-            warnings=tuple(warnings),
-            notes=tuple(notes),
-        )
-    if not fused:
-        return RetrievalResponse(
-            entity_name="Publication",
-            items=[],
-            status=ObservationStatus.EMPTY,
+            status=ObservationStatus.PARTIAL_DATA if status == ObservationStatus.PARTIAL_DATA else ObservationStatus.EMPTY,
             match_quality=None,
             total_count=0,
+            truncated=len(vector_items) > len(sliced_suggestions),
             warnings=tuple(warnings),
             notes=tuple(notes),
+            suggestions=sliced_suggestions,
         )
+
+    fused = reciprocal_rank_fusion(ranked_lists, entity_key="publication", k=RRF_K, limit=limit)
+    total_unique = len({it["id"] for src in ranked_lists.values() for it in src if it.get("id")})
     return RetrievalResponse(
         entity_name="Publication",
         items=fused,
         status=status,
-        match_quality=lex.match_quality or MatchQuality.SEMANTIC_SUGGESTION,
-        total_count=len(fused),
-        truncated=False,
+        match_quality=lex.match_quality,
+        total_count=total_unique,
+        truncated=total_unique > len(fused),
         warnings=tuple(warnings),
         notes=tuple(notes),
+        suggestions=vector_items[:limit],
     )
 
 

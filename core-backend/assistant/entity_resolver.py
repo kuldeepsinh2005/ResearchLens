@@ -15,12 +15,13 @@ import re
 from typing import Any
 import uuid
 
+from django.db.models import Q
 from rest_framework.exceptions import ValidationError as DrfValidationError
 
 from departments.models import Department
 from faculty.identifiers import normalize_openalex_id, normalize_orcid
 from publications.author_matching import author_names_match_for_slot, normalize_person_name
-from publications.models import PublicationAuthor
+from publications.models import ApprovalStatus, PublicationAuthor
 from publications.retrieval import get_active_public_faculty_queryset
 from publications.services import get_public_publications_queryset, normalize_doi, normalize_title
 
@@ -265,7 +266,16 @@ def _resolve_department(raw_query: str) -> ResolutionResultData:
             continue
         sim = max(_similarity(norm_q_alpha, norm_name), _similarity(norm_q_alpha, dept.code.lower()))
         if sim >= SUGGESTED_MIN_SCORE:
-            scored.append(ResolutionCandidate("Department", str(dept.id), label, sim, "fuzzy_department", extra))
+            scored.append(
+                ResolutionCandidate(
+                    "Department",
+                    str(dept.id),
+                    label,
+                    min(sim, HIGH_CONFIDENCE_MIN_SCORE - 0.01),
+                    "fuzzy_department",
+                    extra,
+                )
+            )
 
     return _finalize_scored_candidates("Department", raw_query, exact, normalized, scored)
 
@@ -307,6 +317,7 @@ def _resolve_faculty(raw_query: str) -> ResolutionResultData:
     norm_q = normalize_faculty_query(cleaned)
     q_tokens = norm_q.split()
     single_token = len(q_tokens) == 1
+    first_initial_only = len(q_tokens) >= 2 and len(q_tokens[0]) <= 1
 
     exact: list[ResolutionCandidate] = []
     normalized: list[ResolutionCandidate] = []
@@ -333,7 +344,11 @@ def _resolve_faculty(raw_query: str) -> ResolutionResultData:
             continue
 
         if norm_q and _token_surname_hit(norm_q, norm_name):
-            sim = max(_similarity(norm_q, norm_name), 0.78 if single_token else 0.89)
+            if first_initial_only:
+                # Initial-only queries (e.g. 'A. Patel') must NOT auto-resolve to HIGH_CONFIDENCE.
+                sim = min(max(_similarity(norm_q, norm_name), 0.82), HIGH_CONFIDENCE_MIN_SCORE - 0.01)
+            else:
+                sim = max(_similarity(norm_q, norm_name), 0.78 if single_token else 0.89)
             scored.append(ResolutionCandidate("FacultyProfile", str(prof.id), prof.full_name, sim, "surname_or_initial_token_match", extra))
             continue
 
@@ -413,13 +428,37 @@ def _resolve_publication(raw_query: str) -> ResolutionResultData:
             continue
         sim = _similarity(norm_q_title, pub.normalized_title)
         if sim >= SUGGESTED_MIN_SCORE:
-            scored.append(ResolutionCandidate("Publication", str(pub.id), pub.title, sim, "fuzzy_title", extra))
+            scored.append(
+                ResolutionCandidate(
+                    "Publication",
+                    str(pub.id),
+                    pub.title,
+                    min(sim, HIGH_CONFIDENCE_MIN_SCORE - 0.01),
+                    "fuzzy_title",
+                    extra,
+                )
+            )
 
     return _finalize_scored_candidates("Publication", raw_query, exact, normalized, scored)
 
 
 def _resolve_publication_author(raw_query: str) -> ResolutionResultData:
+    active_fac_ids = set(str(x) for x in get_active_public_faculty_queryset().values_list("id", flat=True))
     qs = _public_author_qs()
+
+    def _safe_author_extra(row: PublicationAuthor) -> dict[str, Any]:
+        is_approved_active = (
+            row.faculty_id is not None
+            and str(row.faculty_id) in active_fac_ids
+            and row.approval_status == ApprovalStatus.APPROVED
+            and not row.is_removed
+        )
+        return {
+            "publication_id": str(row.publication_id),
+            "author_position": row.author_position,
+            "is_approved_faculty": is_approved_active,
+        }
+
     parsed_uuid = _parse_uuid_or_none(raw_query)
     if parsed_uuid is not None:
         row = qs.filter(id=parsed_uuid).first()
@@ -430,23 +469,33 @@ def _resolve_publication_author(raw_query: str) -> ResolutionResultData:
                 row.author_name,
                 1.0,
                 "exact_uuid",
-                {"publication_id": str(row.publication_id), "author_position": row.author_position, "is_external": row.faculty_id is None},
+                _safe_author_extra(row),
             )
             return _finalize_scored_candidates("PublicationAuthor", raw_query, [cand], [], [])
         return ResolutionResultData("PublicationAuthor", raw_query, ResolutionOutcome.NOT_FOUND, None, (), ("UUID not found among public publication authors.",))
 
     norm_q = normalize_faculty_query(raw_query)
+    q_tokens = [tok for tok in norm_q.split() if len(tok) >= 2]
     single_token = len(norm_q.split()) == 1
+    first_initial_only = len(norm_q.split()) >= 2 and len(norm_q.split()[0]) <= 1
+
+    # SQL pre-filter by query substring/tokens before bounded materialization (avoids skipping R-Z rows past 500)
+    pre_q = Q(author_name__icontains=raw_query.strip())
+    for tok in q_tokens:
+        pre_q |= Q(author_name__icontains=tok)
+    candidate_qs = qs.filter(pre_q) if q_tokens or raw_query.strip() else qs
+    budget = 500
+    rows = list(candidate_qs[: budget + 1])
+    truncated = len(rows) > budget
+    if truncated:
+        rows = rows[:budget]
+
     exact: list[ResolutionCandidate] = []
     normalized: list[ResolutionCandidate] = []
     scored: list[ResolutionCandidate] = []
 
-    for row in qs[:500]:
-        extra = {
-            "publication_id": str(row.publication_id),
-            "author_position": row.author_position,
-            "is_external": row.faculty_id is None,
-        }
+    for row in rows:
+        extra = _safe_author_extra(row)
         if row.author_name.strip().lower() == raw_query.strip().lower():
             exact.append(ResolutionCandidate("PublicationAuthor", str(row.id), row.author_name, 1.0, "exact_author_name", extra))
             continue
@@ -456,9 +505,46 @@ def _resolve_publication_author(raw_query: str) -> ResolutionResultData:
             continue
         sim = _similarity(norm_q, norm_name)
         if sim >= SUGGESTED_MIN_SCORE:
-            scored.append(ResolutionCandidate("PublicationAuthor", str(row.id), row.author_name, sim, "fuzzy_author_name", extra))
+            # Fuzzy typo and initial-only matches are always capped below HIGH_CONFIDENCE.
+            capped = min(sim, HIGH_CONFIDENCE_MIN_SCORE - 0.01)
+            scored.append(
+                ResolutionCandidate(
+                    "PublicationAuthor",
+                    str(row.id),
+                    row.author_name,
+                    capped,
+                    "initial_only_match" if first_initial_only else "fuzzy_author_name",
+                    extra,
+                )
+            )
 
-    return _finalize_scored_candidates("PublicationAuthor", raw_query, exact, normalized, scored, single_token_query=single_token)
+    if truncated and len(exact) == 0 and len(normalized) == 0:
+        ordered = tuple(sorted(scored, key=lambda x: (-x.score, x.display_label, x.record_id))[:MAX_CANDIDATES])
+        return ResolutionResultData(
+            entity_name="PublicationAuthor",
+            query=raw_query,
+            outcome=ResolutionOutcome.AMBIGUOUS if len(ordered) > 1 else (ResolutionOutcome.SUGGESTED if ordered else ResolutionOutcome.AMBIGUOUS),
+            resolved_id=None,
+            candidates=ordered,
+            match_evidence=(
+                f"Candidate population exceeded resolution budget ({budget}); result is truncated and not auto-resolved.",
+            ),
+        )
+
+    res = _finalize_scored_candidates("PublicationAuthor", raw_query, exact, normalized, scored, single_token_query=single_token)
+    if truncated and res.outcome in {ResolutionOutcome.EXACT, ResolutionOutcome.NORMALIZED}:
+        # Do not silently assert uniqueness when additional candidates beyond budget exist
+        return ResolutionResultData(
+            entity_name="PublicationAuthor",
+            query=raw_query,
+            outcome=ResolutionOutcome.AMBIGUOUS,
+            resolved_id=None,
+            candidates=res.candidates,
+            match_evidence=(
+                f"Candidate population exceeded resolution budget ({budget}); exact/normalized uniqueness cannot be guaranteed.",
+            ),
+        )
+    return res
 
 
 def resolve_entity(

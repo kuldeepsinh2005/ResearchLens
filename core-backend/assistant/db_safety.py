@@ -58,19 +58,15 @@ def read_only_timeout_block(timeout_ms: int = DB_STATEMENT_TIMEOUT_MS) -> Iterat
                     row = cursor.fetchone()
                     prev_timeout = row[0] if row else "0"
                     cursor.execute("SELECT set_config('statement_timeout', %s, true)", [f"{timeout_ms}ms"])
-            try:
-                yield
-            finally:
-                if is_pg and prev_timeout is not None and _is_connection_usable():
-                    try:
-                        with connection.cursor() as cursor:
-                            cursor.execute(
-                                "SELECT set_config('statement_timeout', %s, true)",
-                                [prev_timeout],
-                            )
-                    except DatabaseError:
-                        # Savepoint is about to roll back anyway.
-                        pass
+            yield
+            # Restore only on normal exit; on exception the savepoint rolls back automatically
+            # without issuing a doomed query inside an aborted PostgreSQL subtransaction.
+            if is_pg and prev_timeout is not None and _is_connection_usable():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT set_config('statement_timeout', %s, true)",
+                        [prev_timeout],
+                    )
     except OperationalError as exc:
         if _is_query_timeout_error(exc):
             raise QueryTimeoutError(

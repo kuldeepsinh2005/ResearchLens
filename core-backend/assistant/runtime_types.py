@@ -169,6 +169,8 @@ class RuntimeResult:
     completeness: dict[str, Any] = field(default_factory=dict)
     # Used internally to support GROUP -> AGGREGATE and pre-date completeness checks
     group_buckets: dict[tuple[Any, ...], list[str]] | None = None
+    group_specs: tuple[Any, ...] = ()
+    group_by_raw: tuple[str, ...] = ()
     relationship_name: str | None = None
 
     def to_dict(self) -> dict[str, Any]:

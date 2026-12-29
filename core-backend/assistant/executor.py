@@ -45,8 +45,20 @@ from assistant.types import (
 
 from .db_safety import elapsed_ms, read_only_timeout_block
 from .entity_resolver import resolve_entity
-from .predicates_exec import build_filter_q, eval_predicate_in_memory, resolve_registered_field
-from .relationships_exec import execute_traverse_relationship
+from .predicates_exec import (
+    build_filter_q,
+    eval_predicate_in_memory,
+    eval_relative_date_in_memory,
+    matches_json_keyword_token,
+    resolve_registered_field,
+)
+from .date_eval import resolve_relative_date_range
+from .relationships_exec import (
+    _external_partner_key,
+    execute_traverse_relationship,
+    is_publicly_approved_author_link,
+)
+from publications.author_matching import author_names_match_for_slot
 from .retrieval_adapter import (
     search_faculty_topic_lexical,
     search_faculty_vector_qa3,
@@ -78,7 +90,16 @@ def _base_public_queryset(entity_name: str):
     raise RuntimeContractError(f"Access to unregistered or denied entity '{entity_name}' is forbidden.")
 
 
-def _serialize_model_row(entity_name: str, obj: Any) -> dict[str, Any]:
+def _active_public_faculty_ids() -> set[str]:
+    return set(str(x) for x in get_active_public_faculty_queryset().values_list("id", flat=True))
+
+
+def _serialize_model_row(
+    entity_name: str,
+    obj: Any,
+    *,
+    active_faculty_ids: set[str] | None = None,
+) -> dict[str, Any]:
     """Serialize strictly allowlisted public fields from FIELD_REGISTRY (never emails/internal)."""
     if entity_name == "Department":
         return {
@@ -122,15 +143,20 @@ def _serialize_model_row(entity_name: str, obj: Any) -> dict[str, Any]:
             "Publication.metadata_source": obj.metadata_source,
         }
     if entity_name == "PublicationAuthor":
-        return {
+        if active_faculty_ids is None:
+            active_faculty_ids = _active_public_faculty_ids()
+        approved = is_publicly_approved_author_link(obj, active_faculty_ids)
+        out: dict[str, Any] = {
             "id": str(obj.id),
             "PublicationAuthor.id": str(obj.id),
             "PublicationAuthor.publication_id": str(obj.publication_id),
-            "PublicationAuthor.faculty_id": str(obj.faculty_id) if obj.faculty_id else None,
+            "PublicationAuthor.faculty_id": str(obj.faculty_id) if approved else None,
             "PublicationAuthor.author_name": obj.author_name,
             "PublicationAuthor.author_position": obj.author_position,
-            "author_type": "DDU_FACULTY" if obj.faculty_id else "EXTERNAL_AUTHOR",
         }
+        if approved:
+            out["author_type"] = "DDU_FACULTY"
+        return out
     raise RuntimeContractError(f"Cannot serialize unregistered entity '{entity_name}'.")
 
 
@@ -280,54 +306,142 @@ def _apply_final_output_cap(result: RuntimeResult, ctx: ExecutionContext) -> Run
     return result
 
 
-def _count_queryset_exact(qs, entity_name: str, count_unit: str | None, field_ref: str | None, assoc_scope: str | None) -> int:
-    """Compute exact SQL totals over the full filtered queryset (never sliced!)."""
+_ALLOWED_COUNT_UNIT_ENTITIES: dict[str, frozenset[str]] = {
+    CountUnit.UNIQUE_PUBLICATIONS.value: frozenset({"Publication"}),
+    CountUnit.FACULTY_MEMBERS.value: frozenset({"FacultyProfile"}),
+    CountUnit.LISTED_AUTHOR_SLOTS.value: frozenset({"Publication", "PublicationAuthor"}),
+    CountUnit.EXTERNAL_AUTHORS.value: frozenset({"Publication", "PublicationAuthor"}),
+    CountUnit.DISTINCT_AUTHORS.value: frozenset({"Publication", "PublicationAuthor"}),
+    CountUnit.FACULTY_ASSOCIATIONS.value: frozenset({"Publication", "FacultyProfile", "PublicationAuthor"}),
+}
+
+
+def _count_queryset_exact(
+    qs,
+    entity_name: str,
+    count_unit: str | None,
+    field_ref: str | None,
+    assoc_scope: str | None,
+) -> int:
+    """Compute exact SQL totals over the full filtered queryset with strict contract checks."""
+    if count_unit is not None:
+        allowed_ents = _ALLOWED_COUNT_UNIT_ENTITIES.get(count_unit)
+        if allowed_ents is None or entity_name not in allowed_ents:
+            raise RuntimeContractError(
+                f"Incompatible count_unit '{count_unit}' for entity '{entity_name}' (fail-closed).",
+                code="incompatible_count_unit",
+            )
+
+    if count_unit == CountUnit.UNIQUE_PUBLICATIONS.value:
+        return qs.distinct().count()
+
+    if count_unit == CountUnit.FACULTY_MEMBERS.value:
+        return qs.distinct().count()
+
     if count_unit == CountUnit.LISTED_AUTHOR_SLOTS.value:
         if entity_name == "Publication":
             return PublicationAuthor.objects.filter(publication_id__in=qs.values("id")).count()
         return qs.count()
+
     if count_unit == CountUnit.FACULTY_ASSOCIATIONS.value:
-        base_pa = PublicationAuthor.objects.filter(faculty__isnull=False)
+        if assoc_scope is not None and assoc_scope != AssociationScope.APPROVED_FACULTY.value:
+            raise RuntimeContractError(
+                f"association_scope '{assoc_scope}' is disallowed for FACULTY_ASSOCIATIONS under PUBLIC scope; "
+                "only APPROVED_FACULTY (or omitted) is permitted.",
+                code="incompatible_association_scope",
+            )
+        base_pa = PublicationAuthor.objects.filter(
+            faculty__isnull=False,
+            approval_status=ApprovalStatus.APPROVED,
+            is_removed=False,
+            faculty__is_active=True,
+            faculty__user__is_active=True,
+            faculty__department__is_active=True,
+        )
         if entity_name == "Publication":
             base_pa = base_pa.filter(publication_id__in=qs.values("id"))
         elif entity_name == "FacultyProfile":
             base_pa = base_pa.filter(faculty_id__in=qs.values("id"))
-        if assoc_scope == AssociationScope.APPROVED_FACULTY.value:
-            base_pa = base_pa.filter(
-                approval_status=ApprovalStatus.APPROVED,
-                is_removed=False,
-                faculty__is_active=True,
-                faculty__user__is_active=True,
-                faculty__department__is_active=True,
-            )
+        else:
+            base_pa = base_pa.filter(id__in=qs.values("id"))
         return base_pa.count()
+
     if count_unit == CountUnit.EXTERNAL_AUTHORS.value:
+        active_fac = list(get_active_public_faculty_queryset())
+        active_fac_ids = {str(f.id) for f in active_fac}
         if entity_name == "Publication":
-            return PublicationAuthor.objects.filter(publication_id__in=qs.values("id"), faculty__isnull=True).count()
-        if entity_name == "PublicationAuthor":
-            return qs.filter(faculty__isnull=True).count()
+            authors = PublicationAuthor.objects.filter(publication_id__in=qs.values("id"))
+        else:
+            authors = qs
+        ext_keys: set[str] = set()
+        for a in authors:
+            if is_publicly_approved_author_link(a, active_fac_ids):
+                continue
+            # Exclude unlinked slots uniquely matching an active public DDU faculty member (B1 consistency)
+            fac_matches = [f for f in active_fac if author_names_match_for_slot(a.author_name, f.full_name)]
+            if len(fac_matches) == 1:
+                continue
+            key, _ = _external_partner_key(a)
+            ext_keys.add(key)
+        return len(ext_keys)
+
+    if count_unit == CountUnit.DISTINCT_AUTHORS.value:
+        active_fac = list(get_active_public_faculty_queryset())
+        active_fac_ids = {str(f.id) for f in active_fac}
+        if entity_name == "Publication":
+            authors = PublicationAuthor.objects.filter(publication_id__in=qs.values("id"))
+        else:
+            authors = qs
+        keys: set[str] = set()
+        for a in authors:
+            if is_publicly_approved_author_link(a, active_fac_ids):
+                keys.add(f"ddu:{a.faculty_id}")
+                continue
+            fac_matches = [f for f in active_fac if author_names_match_for_slot(a.author_name, f.full_name)]
+            if len(fac_matches) == 1:
+                keys.add(f"ddu:{fac_matches[0].id}")
+            else:
+                key, _ = _external_partner_key(a)
+                keys.add(key)
+        return len(keys)
+
     if field_ref:
         spec = resolve_registered_field(field_ref, (entity_name,))
         return qs.values(spec.model_field).distinct().count()
     return qs.distinct().count()
 
 
+def _canonical_id_qs(qs, entity_name: str):
+    """Strip multi-row JOINs (e.g. Publication->authors visibility filter) before SQL GROUP BY/SUM/AVG."""
+    id_sub = qs.values("id")
+    if entity_name == "Publication":
+        return Publication.objects.filter(id__in=id_sub)
+    if entity_name == "FacultyProfile":
+        return FacultyProfile.objects.filter(id__in=id_sub)
+    if entity_name == "Department":
+        return Department.objects.filter(id__in=id_sub)
+    if entity_name == "PublicationAuthor":
+        return PublicationAuthor.objects.filter(id__in=id_sub)
+    return qs
+
+
 def _aggregate_qs_metric(qs, entity_name: str, agg_fn: str, field_ref: str) -> Any:
     spec = resolve_registered_field(field_ref, (entity_name,))
     mf = spec.model_field
+    clean_qs = _canonical_id_qs(qs, entity_name)
     if agg_fn == "count":
-        return qs.count()
+        return clean_qs.count()
     if agg_fn == "count_distinct":
-        return qs.values(mf).distinct().count()
+        return clean_qs.values(mf).distinct().count()
     if agg_fn == "sum":
-        return qs.aggregate(v=Sum(mf))["v"]
+        return clean_qs.aggregate(v=Sum(mf))["v"]
     if agg_fn == "average":
-        v = qs.aggregate(v=Avg(mf))["v"]
+        v = clean_qs.aggregate(v=Avg(mf))["v"]
         return round(float(v), 4) if v is not None else None
     if agg_fn == "minimum":
-        return qs.aggregate(v=Min(mf))["v"]
+        return clean_qs.aggregate(v=Min(mf))["v"]
     if agg_fn == "maximum":
-        return qs.aggregate(v=Max(mf))["v"]
+        return clean_qs.aggregate(v=Max(mf))["v"]
     raise RuntimeContractError(f"Unsupported aggregate_fn '{agg_fn}'.")
 
 
@@ -395,7 +509,8 @@ def _execute_node(
             qs = _base_public_queryset(ent)
             total = qs.count()
             objs = list(qs[: ctx.max_intermediate_records])
-            rows = [_serialize_model_row(ent, o) for o in objs]
+            afids = _active_public_faculty_ids() if ent == "PublicationAuthor" else None
+            rows = [_serialize_model_row(ent, o, active_faculty_ids=afids) for o in objs]
         truncated = total > len(rows)
         status = ObservationStatus.OK if total > 0 else ObservationStatus.EMPTY
         prov = ProvenanceEnvelope(
@@ -497,7 +612,8 @@ def _execute_node(
             with read_only_timeout_block(ctx.db_statement_timeout_ms):
                 qs = base_qs if base_qs is not None else _base_public_queryset(ent)
                 total = qs.count()
-                rows = [_serialize_model_row(ent, o) for o in qs[: ctx.max_intermediate_records]]
+                afids = _active_public_faculty_ids() if ent == "PublicationAuthor" else None
+                rows = [_serialize_model_row(ent, o, active_faculty_ids=afids) for o in qs[: ctx.max_intermediate_records]]
             status = ObservationStatus.OK if total > 0 else ObservationStatus.EMPTY
             prov = ProvenanceEnvelope(
                 operation_id=node.node_id,
@@ -626,7 +742,8 @@ def _execute_node(
                     author_name__icontains=q_str
                 )
                 total = qs.count()
-                rows = [_serialize_model_row("PublicationAuthor", o) for o in qs[: ctx.max_intermediate_records]]
+                afids = _active_public_faculty_ids()
+                rows = [_serialize_model_row("PublicationAuthor", o, active_faculty_ids=afids) for o in qs[: ctx.max_intermediate_records]]
             resp = None
             matched_qs = qs
         else:
@@ -731,8 +848,20 @@ def _execute_node(
                     today=ctx.local_today(),
                 )
                 filtered_qs = pre_qs.filter(q_obj)
+                # H4: Refine JSON string-list `contains` with exact/word-boundary token check
+                # so short queries like "ai" do not falsely match "training".
+                if fspec.data_type.value == "string_list" and pred_op == "contains" and isinstance(val, str):
+                    matched_ids = [
+                        pk for pk, kw_list in filtered_qs.values_list("id", fspec.model_field)
+                        if matches_json_keyword_token(kw_list, val)
+                    ]
+                    filtered_qs = pre_qs.filter(id__in=matched_ids)
                 total = filtered_qs.count()
-                rows = [_serialize_model_row(inp.entity_names[0], o) for o in filtered_qs[: ctx.max_intermediate_records]]
+                afids = _active_public_faculty_ids() if inp.entity_names[0] == "PublicationAuthor" else None
+                rows = [
+                    _serialize_model_row(inp.entity_names[0], o, active_faculty_ids=afids)
+                    for o in filtered_qs[: ctx.max_intermediate_records]
+                ]
 
             trunc = total > len(rows)
             if status_override is not None:
@@ -767,11 +896,64 @@ def _execute_node(
             )
 
         # In-memory path (for composite JOIN rows or RelationshipSet rows)
-        filtered_rows = [
-            r for r in inp.rows
-            if eval_predicate_in_memory(_lookup_row_value(r, f"{fspec.entity}.{fspec.logical_name}", inp.entity_names), pred_op, val)
-        ]
-        status = ObservationStatus.OK if filtered_rows else ObservationStatus.EMPTY
+        completeness = dict(inp.completeness)
+        notes = []
+        status_override = None
+        comp_str = inp.provenance.data_completeness
+        date_range = None
+        filter_desc = f"{fspec.entity}.{fspec.logical_name} {pred_op} {val!r}"
+        if rel_window is not None:
+            date_range = resolve_relative_date_range(
+                rel_window,
+                field_type=fspec.data_type,
+                today=ctx.local_today(),
+                granularity=fspec.granularity,
+            )
+            filter_desc = f"{fspec.entity}.{fspec.logical_name} {pred_op} {date_range.description}"
+
+        if fspec.entity == "Publication" and fspec.logical_name == "publication_date":
+            if inp.rows and any(("Publication.publication_date" in r or "publication_date" in r) for r in inp.rows):
+                total_before = len(inp.rows)
+                avail_before = sum(
+                    1 for r in inp.rows
+                    if _lookup_row_value(r, f"{fspec.entity}.{fspec.logical_name}", inp.entity_names) is not None
+                )
+                completeness["publication_date"] = {
+                    "available": avail_before,
+                    "total": total_before,
+                    "missing": total_before - avail_before,
+                }
+                comp_str = f"publication_date available {avail_before}/{total_before}"
+                if avail_before < total_before:
+                    status_override = ObservationStatus.PARTIAL_DATA
+                    notes.append(
+                        f"Incomplete publication_date coverage ({avail_before}/{total_before}) on composite/in-memory input."
+                    )
+            elif not inp.rows:
+                completeness["publication_date"] = {"available": 0, "total": 0, "missing": 0}
+            else:
+                notes.append("Exact publication_date completeness unavailable on this in-memory result.")
+
+        if date_range is not None:
+            filtered_rows = [
+                r for r in inp.rows
+                if eval_relative_date_in_memory(
+                    _lookup_row_value(r, f"{fspec.entity}.{fspec.logical_name}", inp.entity_names),
+                    pred_op,
+                    date_range,
+                    field_type=fspec.data_type,
+                )
+            ]
+        else:
+            filtered_rows = [
+                r for r in inp.rows
+                if eval_predicate_in_memory(
+                    _lookup_row_value(r, f"{fspec.entity}.{fspec.logical_name}", inp.entity_names),
+                    pred_op,
+                    val,
+                )
+            ]
+        status = status_override if status_override is not None else (ObservationStatus.OK if filtered_rows else ObservationStatus.EMPTY)
         prov = ProvenanceEnvelope(
             operation_id=node.node_id,
             operation_type=op,
@@ -779,10 +961,12 @@ def _execute_node(
             status=status,
             caller_scope=scope,
             source_ids=_typed_source_ids_from_rows(inp.entity_names, filtered_rows),
-            applied_filters=inp.provenance.applied_filters + (f"{fspec.entity}.{fspec.logical_name} {pred_op} {val!r}",),
+            applied_filters=inp.provenance.applied_filters + (filter_desc,),
+            data_completeness=comp_str,
             actual_count=len(filtered_rows),
             truncated=inp.provenance.truncated,
             duration_ms=elapsed_ms(started),
+            notes=tuple(notes),
         )
         return RuntimeResult(
             result_type=ResultType.RECORD_SET,
@@ -793,7 +977,7 @@ def _execute_node(
             rows=filtered_rows,
             projected_fields=inp.projected_fields,
             total_count=len(filtered_rows),
-            completeness=dict(inp.completeness),
+            completeness=completeness,
         )
 
     # ------------------------------------------------------------------
@@ -808,11 +992,17 @@ def _execute_node(
         depth = args.get("depth") or 1
         author_role = args.get("author_role")
 
+        expected_src = rel.target_entity if direction == "reverse" else rel.source_entity
         with read_only_timeout_block(ctx.db_statement_timeout_ms):
             if inp.source_queryset is not None:
                 source_ids = [str(x) for x in inp.source_queryset.values_list("id", flat=True)]
             else:
-                source_ids = [str(r["id"]) for r in inp.rows if r.get("id")]
+                # Resolve composite JOIN rows using qualified `<expected_src>.id` before falling back to `id`
+                source_ids = []
+                for r in inp.rows:
+                    sid = r.get(f"{expected_src}.id") or r.get("id")
+                    if sid:
+                        source_ids.append(str(sid))
             tout = execute_traverse_relationship(
                 rel,
                 source_ids=source_ids,
@@ -881,6 +1071,12 @@ def _execute_node(
 
         left_by_id = {str(r["id"]): r for r in left.rows if r.get("id")}
         right_by_id = {str(r["id"]): r for r in right.rows if r.get("id")}
+        upstream_truncated = (
+            left.provenance.truncated
+            or right.provenance.truncated
+            or (len(left_ids) > len(left_by_id))
+            or (len(right_id_set) > len(right_by_id))
+        )
         src_key_map = {
             "Publication": "source_publication_id",
             "FacultyProfile": "source_faculty_id",
@@ -915,11 +1111,19 @@ def _execute_node(
                 for tr in m_list:
                     rid = tr["id"]
                     rrow = right_by_id.get(rid, tr)
-                    joined_rows.append({**lrow, **rrow})
+                    # Preserve left entity `id` explicitly; both sides keep `<Entity>.id` keys.
+                    merged = {**lrow, **rrow}
+                    if "id" in lrow:
+                        merged["id"] = lrow["id"]
+                    joined_rows.append(merged)
 
         total = len(joined_rows)
         sliced = joined_rows[: ctx.max_intermediate_records]
         combined_entities = tuple(sorted(set(left.entity_names) | set(right.entity_names)))
+        is_truncated = upstream_truncated or tout.truncated or (total > len(sliced))
+        join_notes = [f"join_mode={join_mode}", f"relationship={rel.name}"]
+        if upstream_truncated or tout.truncated:
+            join_notes.append("join_input_truncated")
         status = ObservationStatus.OK if total > 0 else ObservationStatus.EMPTY
         prov = ProvenanceEnvelope(
             operation_id=node.node_id,
@@ -930,9 +1134,9 @@ def _execute_node(
             source_ids=_typed_source_ids_from_rows(combined_entities, sliced),
             association_scope=rel.association_scope,
             actual_count=total,
-            truncated=total > len(sliced),
+            truncated=is_truncated,
             duration_ms=elapsed_ms(started),
-            notes=(f"join_mode={join_mode}", f"relationship={rel.name}"),
+            notes=tuple(join_notes),
         )
         return RuntimeResult(
             result_type=ResultType.RECORD_SET,
@@ -1058,11 +1262,12 @@ def _execute_node(
                         row[sp.logical_name] = val
                     group_rows.append(row)
 
-                # Zero-entity inclusion via population-seeded queryset (no invented members!)
+                # Zero-entity inclusion strictly scoped to upstream population (never re-introduces filtered-out members!)
                 if include_zero and len(group_specs) == 1:
                     sp = group_specs[0]
                     if sp.entity == "FacultyProfile" and sp.logical_name == "department_id":
-                        for dept in Department.objects.filter(is_active=True).order_by("code"):
+                        upstream_dept_ids = set(inp.source_queryset.values_list("department_id", flat=True).distinct())
+                        for dept in Department.objects.filter(is_active=True, id__in=upstream_dept_ids).order_by("code"):
                             kt = (dept.id,)
                             if kt not in seen_keys:
                                 group_rows.append({
@@ -1073,7 +1278,7 @@ def _execute_node(
                                     "Department.code": dept.code,
                                 })
                     elif sp.entity == "FacultyProfile" and sp.logical_name == "id":
-                        for prof in get_active_public_faculty_queryset():
+                        for prof in inp.source_queryset.order_by("full_name", "id"):
                             kt = (prof.id,)
                             if kt not in seen_keys:
                                 group_rows.append({
@@ -1123,8 +1328,11 @@ def _execute_node(
                 provenance=prov,
                 entity_name=inp.entity_name,
                 entity_names=inp.entity_names,
+                source_queryset=inp.source_queryset,
                 rows=sliced,
                 group_by_fields=norm_keys,
+                group_specs=tuple(group_specs),
+                group_by_raw=tuple(group_by_raw),
                 total_count=total,
                 completeness=dict(inp.completeness),
             )
@@ -1136,6 +1344,7 @@ def _execute_node(
             buckets[kt].append(r)
 
         group_rows = []
+        bucket_members: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
         for kt, members in sorted(buckets.items(), key=lambda kv: tuple(_sort_key_for_value(x) for x in kv[0])):
             row = {"count": len(members)}
             for raw_k, sp, val in zip(group_by_raw, group_specs, kt):
@@ -1143,32 +1352,7 @@ def _execute_node(
                 row[f"{sp.entity}.{sp.logical_name}"] = val
                 row[sp.logical_name] = val
             group_rows.append(row)
-
-        if include_zero and len(group_specs) == 1 and group_specs[0].entity == "FacultyProfile" and group_specs[0].logical_name in {"id", "department_id"}:
-            with read_only_timeout_block(ctx.db_statement_timeout_ms):
-                sp = group_specs[0]
-                if sp.logical_name == "id":
-                    existing = {str(kt[0]) for kt in buckets.keys()}
-                    for prof in get_active_public_faculty_queryset():
-                        if str(prof.id) not in existing:
-                            group_rows.append({
-                                "count": 0,
-                                group_by_raw[0]: str(prof.id),
-                                norm_keys[0]: str(prof.id),
-                                "id": str(prof.id),
-                                "FacultyProfile.full_name": prof.full_name,
-                            })
-                else:
-                    existing = {str(kt[0]) for kt in buckets.keys()}
-                    for dept in Department.objects.filter(is_active=True).order_by("code"):
-                        if str(dept.id) not in existing:
-                            group_rows.append({
-                                "count": 0,
-                                group_by_raw[0]: str(dept.id),
-                                norm_keys[0]: str(dept.id),
-                                "department_id": str(dept.id),
-                                "Department.code": dept.code,
-                            })
+            bucket_members[kt] = members
 
         total = len(group_rows)
         sliced = group_rows[: ctx.max_intermediate_records]
@@ -1183,7 +1367,7 @@ def _execute_node(
             count_unit=inp.provenance.count_unit,
             association_scope=inp.provenance.association_scope,
             actual_count=total,
-            truncated=total > len(sliced),
+            truncated=inp.provenance.truncated or (total > len(sliced)),
             duration_ms=elapsed_ms(started),
             notes=(f"include_zero_entities={include_zero}",),
         )
@@ -1195,6 +1379,9 @@ def _execute_node(
             entity_names=inp.entity_names,
             rows=sliced,
             group_by_fields=norm_keys,
+            group_specs=tuple(group_specs),
+            group_by_raw=tuple(group_by_raw),
+            group_buckets=bucket_members,  # type: ignore[arg-type]
             total_count=total,
             completeness=dict(inp.completeness),
         )
@@ -1213,6 +1400,57 @@ def _execute_node(
         if left.entity_names != right.entity_names:
             raise RuntimeContractError(
                 f"set_operation requires matching entity contexts, got {list(left.entity_names)} vs {list(right.entity_names)}."
+            )
+
+        merged_completeness = {**right.completeness, **left.completeness}
+
+        # ORM fast path when both inputs carry unprojected single-entity source_querysets (no 500-cap loss!)
+        if (
+            left.source_queryset is not None
+            and right.source_queryset is not None
+            and len(left.entity_names) == 1
+            and not left.projected_fields
+            and not right.projected_fields
+        ):
+            ent = left.entity_names[0]
+            base = _base_public_queryset(ent)
+            with read_only_timeout_block(ctx.db_statement_timeout_ms):
+                left_ids_qs = left.source_queryset.values("id")
+                right_ids_qs = right.source_queryset.values("id")
+                if set_op == "union":
+                    out_qs = base.filter(Q(id__in=left_ids_qs) | Q(id__in=right_ids_qs))
+                elif set_op == "intersection":
+                    out_qs = base.filter(id__in=left_ids_qs).filter(id__in=right_ids_qs)
+                elif set_op == "difference":
+                    out_qs = base.filter(id__in=left_ids_qs).exclude(id__in=right_ids_qs)
+                else:
+                    raise RuntimeContractError(f"Unsupported set_op '{set_op}'.")
+                total = out_qs.count()
+                afids = _active_public_faculty_ids() if ent == "PublicationAuthor" else None
+                sliced = [_serialize_model_row(ent, o, active_faculty_ids=afids) for o in out_qs[: ctx.max_intermediate_records]]
+            status = ObservationStatus.OK if total > 0 else ObservationStatus.EMPTY
+            prov = ProvenanceEnvelope(
+                operation_id=node.node_id,
+                operation_type=op,
+                result_type=ResultType.RECORD_SET,
+                status=status,
+                caller_scope=scope,
+                source_ids=_merge_source_ids(left.provenance.source_ids, right.provenance.source_ids),
+                actual_count=total,
+                truncated=total > len(sliced),
+                duration_ms=elapsed_ms(started),
+                notes=(f"set_op={set_op}", "orm_set_operation"),
+            )
+            return RuntimeResult(
+                result_type=ResultType.RECORD_SET,
+                status=status,
+                provenance=prov,
+                entity_name=left.entity_name,
+                entity_names=left.entity_names,
+                source_queryset=out_qs,
+                rows=sliced,
+                total_count=total,
+                completeness=merged_completeness,
             )
 
         def _row_key(r: dict[str, Any]) -> tuple[Any, ...]:
@@ -1238,6 +1476,10 @@ def _execute_node(
 
         total = len(out_rows)
         sliced = out_rows[: ctx.max_intermediate_records]
+        upstream_trunc = left.provenance.truncated or right.provenance.truncated
+        set_notes = [f"set_op={set_op}"]
+        if upstream_trunc:
+            set_notes.append("computed_on_bounded_materialized_inputs")
         status = ObservationStatus.OK if total > 0 else ObservationStatus.EMPTY
         prov = ProvenanceEnvelope(
             operation_id=node.node_id,
@@ -1247,9 +1489,9 @@ def _execute_node(
             caller_scope=scope,
             source_ids=_merge_source_ids(left.provenance.source_ids, right.provenance.source_ids),
             actual_count=total,
-            truncated=total > len(sliced),
+            truncated=upstream_trunc or (total > len(sliced)),
             duration_ms=elapsed_ms(started),
-            notes=(f"set_op={set_op}",),
+            notes=tuple(set_notes),
         )
         return RuntimeResult(
             result_type=ResultType.RECORD_SET,
@@ -1260,6 +1502,7 @@ def _execute_node(
             rows=sliced,
             projected_fields=left.projected_fields,
             total_count=total,
+            completeness=merged_completeness,
         )
 
     # ------------------------------------------------------------------
@@ -1282,17 +1525,82 @@ def _execute_node(
                 "aggregate with metric_unit='DURATION_YEARS' requires explicit valid 'aggregate_fn' and 'field' (fail-closed)."
             )
 
-        # Case A: GroupedResult -> preserve per-group rows & zero-count rows
+        # Case A: GroupedResult -> exact SQL per-group aggregates (or in-memory bucket aggregates)
         if inp.result_type == ResultType.GROUPED_RESULT:
+            alias = afn or ("count" if cu is not None else "value")
             out_rows = []
-            for r in inp.rows:
-                nr = dict(r)
+            if inp.source_queryset is not None and inp.group_specs and len(inp.entity_names) == 1:
+                g_mfs = [sp.model_field for sp in inp.group_specs]
+                agg_expr = None
                 if afn and fref:
-                    alias = afn
-                    nr[alias] = nr.get("count", 0) if afn in {"count", "count_distinct"} else _lookup_row_value(nr, fref, inp.entity_names)
+                    target_spec = resolve_registered_field(fref, inp.entity_names)
+                    tmf = target_spec.model_field
+                    if afn == "count":
+                        agg_expr = Count(tmf)
+                    elif afn == "count_distinct":
+                        agg_expr = Count(tmf, distinct=True)
+                    elif afn == "sum":
+                        agg_expr = Sum(tmf)
+                    elif afn == "average":
+                        agg_expr = Avg(tmf)
+                    elif afn == "minimum":
+                        agg_expr = Min(tmf)
+                    elif afn == "maximum":
+                        agg_expr = Max(tmf)
+                    else:
+                        raise RuntimeContractError(f"Unsupported aggregate_fn '{afn}'.")
                 else:
-                    nr["value"] = nr.get("count", 0)
-                out_rows.append(nr)
+                    agg_expr = Count("id", distinct=True)
+
+                with read_only_timeout_block(ctx.db_statement_timeout_ms):
+                    clean_group_qs = _canonical_id_qs(inp.source_queryset, inp.entity_names[0])
+                    db_aggs = list(clean_group_qs.values(*g_mfs).annotate(_qa3_agg=agg_expr))
+                agg_map: dict[tuple[Any, ...], Any] = {}
+                for row_a in db_aggs:
+                    kt = tuple(str(row_a[mf]) if hasattr(row_a[mf], "hex") and not isinstance(row_a[mf], (str, bytes)) else row_a[mf] for mf in g_mfs)
+                    val_a = row_a["_qa3_agg"]
+                    if afn == "average" and val_a is not None:
+                        val_a = round(float(val_a), 4)
+                    agg_map[kt] = val_a
+
+                for r in inp.rows:
+                    nr = dict(r)
+                    kt = tuple(str(nr.get(sp.logical_name)) if hasattr(nr.get(sp.logical_name), "hex") and not isinstance(nr.get(sp.logical_name), (str, bytes)) else nr.get(sp.logical_name) for sp in inp.group_specs)
+                    if kt in agg_map:
+                        gv = agg_map[kt]
+                    elif afn in {None, "count", "count_distinct"}:
+                        gv = 0
+                    else:
+                        gv = None
+                    nr[alias] = gv
+                    nr["value"] = gv
+                    out_rows.append(nr)
+            elif inp.group_buckets is not None and inp.group_specs:
+                for r in inp.rows:
+                    nr = dict(r)
+                    kt = tuple(nr.get(sp.logical_name) for sp in inp.group_specs)
+                    members = inp.group_buckets.get(kt, [])
+                    if afn and fref:
+                        gv = _aggregate_rows_metric(members, inp.entity_names, afn, fref)  # type: ignore[arg-type]
+                    else:
+                        gv = len(members)
+                    if gv is None and afn in {None, "count", "count_distinct"}:
+                        gv = 0
+                    nr[alias] = gv
+                    nr["value"] = gv
+                    out_rows.append(nr)
+            else:
+                if afn and afn not in {"count", "count_distinct"}:
+                    raise RuntimeContractError(
+                        f"Cannot safely compute grouped '{afn}' without underlying group source queryset or buckets (fail-closed)."
+                    )
+                for r in inp.rows:
+                    nr = dict(r)
+                    gv = nr.get("count", 0)
+                    nr[alias] = gv
+                    nr["value"] = gv
+                    out_rows.append(nr)
+
             status = ObservationStatus.OK if out_rows else ObservationStatus.EMPTY
             prov = ProvenanceEnvelope(
                 operation_id=node.node_id,
@@ -1316,8 +1624,8 @@ def _execute_node(
                 entity_name=inp.entity_name,
                 entity_names=inp.entity_names,
                 rows=out_rows,
-                scalar_value=out_rows[0].get("count") if len(out_rows) == 1 else None,
-                scalar_alias=afn or "count",
+                scalar_value=out_rows[0].get(alias) if len(out_rows) == 1 else None,
+                scalar_alias=alias,
                 group_by_fields=inp.group_by_fields,
                 total_count=len(out_rows),
                 completeness=dict(inp.completeness),
@@ -1407,9 +1715,14 @@ def _execute_node(
             provenance=prov,
             entity_name=inp.entity_name,
             entity_names=inp.entity_names,
+            source_queryset=inp.source_queryset,
             rows=kept,
             group_by_fields=inp.group_by_fields,
+            group_specs=inp.group_specs,
+            group_by_raw=inp.group_by_raw,
+            group_buckets=inp.group_buckets,
             total_count=len(kept),
+            completeness=dict(inp.completeness),
         )
 
     # ------------------------------------------------------------------
@@ -1426,32 +1739,25 @@ def _execute_node(
         def _basis_val(r: dict[str, Any]) -> Any:
             return _lookup_row_value(r, basis, inp.entity_names)
 
-        # Sort by primary basis (placing None last) then secondary display tie-breaker
-        def _rank_sort_key(r: dict[str, Any]):
-            bv = _basis_val(r)
-            if bv is None:
-                primary_key = (1, 0.0, "")
-            elif isinstance(bv, (int, float)) and not isinstance(bv, bool):
-                primary_key = (0, -float(bv) if descending else float(bv), "")
-            else:
-                primary_key = (0, 0.0, str(bv).lower())
-            sec_key = _sort_key_for_value(_lookup_row_value(r, secondary, inp.entity_names)) if secondary else (0, "")
-            id_key = str(r.get("id") or "")
-            return (primary_key, sec_key, id_key)
+        # Sort by primary basis (splitting None strictly last even on descending strings!)
+        non_null_rows = [r for r in inp.rows if _basis_val(r) is not None]
+        null_rows = [r for r in inp.rows if _basis_val(r) is None]
 
-        sorted_rows = sorted(inp.rows, key=_rank_sort_key)
-        if not descending and any(isinstance(_basis_val(r), str) for r in sorted_rows if _basis_val(r) is not None):
-            pass  # strings already ascending when primary_key[1]==0.0
-        elif descending and all(isinstance(_basis_val(r), str) for r in sorted_rows if _basis_val(r) is not None):
-            sorted_rows = sorted(
-                inp.rows,
-                key=lambda r: (
-                    (1, "") if _basis_val(r) is None else (0, ""),
-                    _sort_key_for_value(_lookup_row_value(r, secondary, inp.entity_names)) if secondary else (0, ""),
-                    str(r.get("id") or ""),
-                ),
+        def _sec_id_key(r: dict[str, Any]):
+            sec_key = _sort_key_for_value(_lookup_row_value(r, secondary, inp.entity_names)) if secondary else (0, "")
+            return (sec_key, str(r.get("id") or ""))
+
+        if all(isinstance(_basis_val(r), (int, float)) and not isinstance(_basis_val(r), bool) for r in non_null_rows):
+            non_null_rows.sort(
+                key=lambda r: (-float(_basis_val(r)) if descending else float(_basis_val(r)), _sec_id_key(r))
             )
-            sorted_rows.sort(key=lambda r: "" if _basis_val(r) is None else str(_basis_val(r)).lower(), reverse=True)
+        else:
+            # First sort by secondary display tie-breaker ascending, then stable sort by primary basis.
+            non_null_rows.sort(key=_sec_id_key)
+            non_null_rows.sort(key=lambda r: str(_basis_val(r)).lower(), reverse=descending)
+
+        null_rows.sort(key=_sec_id_key)
+        sorted_rows = non_null_rows + null_rows
 
         ranked_rows: list[dict[str, Any]] = []
         prev_val: Any = object()
