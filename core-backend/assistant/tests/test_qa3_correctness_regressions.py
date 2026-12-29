@@ -929,14 +929,20 @@ class TestQA3FinalCorrections(TestCase):
         ])))
         self.assertEqual(obs_da.final_result.scalar_value, 9)
 
-        # Pending/raw-only hop-1 (Alice <-> Bob on P1) MUST NOT unlock approved hop-2 (Bob <-> Esha on P2)
+        # Pending/raw-only hop-1 (Alice <-> Bob on P1) MUST exist at hop-1 (raw_count=1, approved_count=0)
+        # and MUST NOT unlock approved hop-2 (Bob <-> Esha on P2)
         co2 = execute_traverse_relationship(
             get_relationship("coauthored_with"),
             source_ids=[str(self.fac_a.id)],
             direction="symmetric",
             depth=2,
         )
-        self.assertNotIn(str(self.fac_e.id), {r["id"] for r in co2.rows})
+        co2_by_id = {r["id"]: r for r in co2.rows}
+        self.assertIn(str(self.fac_b.id), co2_by_id)
+        self.assertEqual(co2_by_id[str(self.fac_b.id)]["hop_distance"], 1)
+        self.assertEqual(co2_by_id[str(self.fac_b.id)]["raw_count"], 1)
+        self.assertEqual(co2_by_id[str(self.fac_b.id)]["approved_count"], 0)
+        self.assertNotIn(str(self.fac_e.id), co2_by_id)
 
         col2 = execute_traverse_relationship(
             get_relationship("coauthored_with_listed"),
@@ -944,10 +950,17 @@ class TestQA3FinalCorrections(TestCase):
             direction="forward",
             depth=2,
         )
-        self.assertNotIn(f"ddu:{self.fac_e.id}", {r["partner_key"] for r in col2.rows})
+        col2_by_key = {r["partner_key"]: r for r in col2.rows}
+        self.assertIn(f"ddu:{self.fac_b.id}", col2_by_key)
+        self.assertEqual(col2_by_key[f"ddu:{self.fac_b.id}"]["hop_distance"], 1)
+        self.assertEqual(col2_by_key[f"ddu:{self.fac_b.id}"]["raw_count"], 1)
+        self.assertEqual(col2_by_key[f"ddu:{self.fac_b.id}"]["approved_count"], 0)
+        self.assertNotIn(f"ddu:{self.fac_e.id}", col2_by_key)
 
         # Unlinked own author slot ("Dr. Alice K. Patel" on P3 pos 2) MUST be excluded from Alice's partners
-        self.assertNotIn(f"ddu:{self.fac_a.id}", {r["partner_key"] for r in col2.rows})
+        # while Ravi Guest on the same pub IS returned.
+        self.assertIn("ext:ravi guest", col2_by_key)
+        self.assertNotIn(f"ddu:{self.fac_a.id}", col2_by_key)
         self.assertFalse(any("alice" in r["PublicationAuthor.author_name"].lower() for r in col2.rows))
 
     # --- Correction F: Honorific-prefixed anchor fallback + overflow NOT_FOUND + PARTIAL_DATA ---
@@ -1058,3 +1071,430 @@ class TestQA3FinalCorrections(TestCase):
             ])))
         self.assertTrue(obs_s.final_result.provenance.truncated)
         self.assertEqual(obs_s.final_result.provenance.actual_count, 1)
+
+
+class TestQA3CorrectnessIV(TestCase):
+    """Focused PostgreSQL regression tests for QA-3 Correctness IV (Workstreams A–C)."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.dept_ce = Department.objects.create(code="CE4", name="Computer Engineering IV", is_active=True)
+
+        def _fac(email: str, name: str):
+            u = User.objects.create_user(email=email, password="pw", role="FACULTY", is_active=True)
+            return FacultyProfile.objects.create(
+                user=u, department=cls.dept_ce, full_name=name, designation="Professor", is_active=True,
+            )
+
+        # Case 1 (isolated): unlinked raw-only hop-1 (RawSeed1 -> RawBridge1) + approved hop-2 (RawBridge1 -> RawTarget1)
+        cls.raw_seed_1 = _fac("rs1@ddu.ac.in", "Dr. Raw Seed One")
+        cls.raw_bridge_1 = _fac("rb1@ddu.ac.in", "Dr. Raw Bridge One")
+        cls.raw_target_1 = _fac("rt1@ddu.ac.in", "Dr. Raw Target One")
+
+        cls.pub_unlinked_hop1 = Publication.objects.create(
+            title="Isolated Unlinked Hop1 Paper", publication_year=2025, venue_type="JOURNAL",
+        )
+        PublicationAuthor.objects.create(
+            publication=cls.pub_unlinked_hop1, faculty=cls.raw_seed_1,
+            author_name="Raw Seed One", author_position=1, approval_status=ApprovalStatus.APPROVED,
+        )
+        # faculty=None raw-only name match to RawBridge1; NO approved RawSeed1<->RawBridge1 edge exists anywhere.
+        PublicationAuthor.objects.create(
+            publication=cls.pub_unlinked_hop1, faculty=None,
+            author_name="Raw Bridge One", author_position=2,
+        )
+
+        cls.pub_unlinked_bridge_target = Publication.objects.create(
+            title="Isolated Bridge1 Target1 Approved", publication_year=2025, venue_type="JOURNAL",
+        )
+        PublicationAuthor.objects.create(
+            publication=cls.pub_unlinked_bridge_target, faculty=cls.raw_bridge_1,
+            author_name="Raw Bridge One", author_position=1, approval_status=ApprovalStatus.APPROVED,
+        )
+        PublicationAuthor.objects.create(
+            publication=cls.pub_unlinked_bridge_target, faculty=cls.raw_target_1,
+            author_name="Raw Target One", author_position=2, approval_status=ApprovalStatus.APPROVED,
+        )
+
+        # Case 2 (isolated): pending-FK raw-only hop-1 (PendSeed -> PendBridge) + approved hop-2 (PendBridge -> PendTarget)
+        cls.pend_seed = _fac("ps2@ddu.ac.in", "Dr. Pend Seed Two")
+        cls.pend_bridge = _fac("pb2@ddu.ac.in", "Dr. Pend Bridge Two")
+        cls.pend_target = _fac("pt2@ddu.ac.in", "Dr. Pend Target Two")
+
+        cls.pub_pending_hop1 = Publication.objects.create(
+            title="Isolated Pending Hop1 Paper", publication_year=2025, venue_type="JOURNAL",
+        )
+        PublicationAuthor.objects.create(
+            publication=cls.pub_pending_hop1, faculty=cls.pend_seed,
+            author_name="Pend Seed Two", author_position=1, approval_status=ApprovalStatus.APPROVED,
+        )
+        PublicationAuthor.objects.create(
+            publication=cls.pub_pending_hop1, faculty=cls.pend_bridge,
+            author_name="Pend Bridge Two", author_position=2, approval_status=ApprovalStatus.PENDING,
+        )
+
+        cls.pub_pending_bridge_target = Publication.objects.create(
+            title="Isolated Bridge2 Target2 Approved", publication_year=2025, venue_type="JOURNAL",
+        )
+        PublicationAuthor.objects.create(
+            publication=cls.pub_pending_bridge_target, faculty=cls.pend_bridge,
+            author_name="Pend Bridge Two", author_position=1, approval_status=ApprovalStatus.APPROVED,
+        )
+        PublicationAuthor.objects.create(
+            publication=cls.pub_pending_bridge_target, faculty=cls.pend_target,
+            author_name="Pend Target Two", author_position=2, approval_status=ApprovalStatus.APPROVED,
+        )
+
+        # Case 3 (isolated positive control): APPROVED hop-1 (PosSeed -> PosBridge) + APPROVED hop-2 (PosBridge -> PosTarget)
+        cls.pos_seed = _fac("pos_s@ddu.ac.in", "Dr. Pos Seed Three")
+        cls.pos_bridge = _fac("pos_b@ddu.ac.in", "Dr. Pos Bridge Three")
+        cls.pos_target = _fac("pos_t@ddu.ac.in", "Dr. Pos Target Three")
+
+        cls.pub_pos_1 = Publication.objects.create(
+            title="Positive Approved Hop1", publication_year=2025, venue_type="JOURNAL",
+        )
+        PublicationAuthor.objects.create(
+            publication=cls.pub_pos_1, faculty=cls.pos_seed,
+            author_name="Pos Seed Three", author_position=1, approval_status=ApprovalStatus.APPROVED,
+        )
+        PublicationAuthor.objects.create(
+            publication=cls.pub_pos_1, faculty=cls.pos_bridge,
+            author_name="Pos Bridge Three", author_position=2, approval_status=ApprovalStatus.APPROVED,
+        )
+
+        cls.pub_pos_2 = Publication.objects.create(
+            title="Positive Approved Hop2", publication_year=2025, venue_type="JOURNAL",
+        )
+        PublicationAuthor.objects.create(
+            publication=cls.pub_pos_2, faculty=cls.pos_bridge,
+            author_name="Pos Bridge Three", author_position=1, approval_status=ApprovalStatus.APPROVED,
+        )
+        PublicationAuthor.objects.create(
+            publication=cls.pub_pos_2, faculty=cls.pos_target,
+            author_name="Pos Target Three", author_position=2, approval_status=ApprovalStatus.APPROVED,
+        )
+
+        # Dedicated faculty for bulk bounded-materialization tests
+        cls.bulk_seed = _fac("bulk_s@ddu.ac.in", "Dr. Bulk Seed Owner")
+        cls.bulk_partner = _fac("bulk_p@ddu.ac.in", "Dr. Bulk Partner DDU")
+        cls.extra_ddu = [_fac(f"xd{i}@ddu.ac.in", f"Dr. Extra DDU {i:02d}") for i in range(5)]
+
+    def test_corr4_raw_only_hop1_never_unlocks_approved_hop2_positive_and_negative(self):
+        co_rel = get_relationship("coauthored_with")
+        col_rel = get_relationship("coauthored_with_listed")
+
+        for label, seed, bridge, target in (
+            ("unlinked_raw_hop1", self.raw_seed_1, self.raw_bridge_1, self.raw_target_1),
+            ("pending_raw_hop1", self.pend_seed, self.pend_bridge, self.pend_target),
+        ):
+            # Precondition A: bridge genuinely has an approved direct edge to target
+            bridge_co = execute_traverse_relationship(co_rel, source_ids=[str(bridge.id)], direction="symmetric", depth=1)
+            bridge_map = {r["id"]: r for r in bridge_co.rows}
+            self.assertIn(str(target.id), bridge_map, msg=f"{label}: bridge->target missing")
+            self.assertEqual(bridge_map[str(target.id)]["approved_count"], 1, msg=label)
+
+            # coauthored_with: seed sees bridge at hop-1 (raw=1, approved=0) and MUST NOT see target at hop-2
+            co2 = execute_traverse_relationship(co_rel, source_ids=[str(seed.id)], direction="symmetric", depth=2)
+            co2_map = {r["id"]: r for r in co2.rows}
+            self.assertIn(str(bridge.id), co2_map, msg=f"{label}: coauthored_with missing raw hop-1 bridge")
+            self.assertEqual(co2_map[str(bridge.id)]["hop_distance"], 1, msg=label)
+            self.assertEqual(co2_map[str(bridge.id)]["raw_count"], 1, msg=label)
+            self.assertEqual(co2_map[str(bridge.id)]["approved_count"], 0, msg=label)
+            self.assertNotIn(str(target.id), co2_map, msg=f"{label}: raw hop-1 leaked hop-2 in coauthored_with")
+
+            # coauthored_with_listed: seed sees bridge at hop-1 (raw=1, approved=0, faculty_id redacted) and MUST NOT see target
+            col2 = execute_traverse_relationship(col_rel, source_ids=[str(seed.id)], direction="forward", depth=2)
+            col2_map = {r["partner_key"]: r for r in col2.rows}
+            self.assertIn(f"ddu:{bridge.id}", col2_map, msg=f"{label}: coauthored_with_listed missing raw hop-1 bridge")
+            self.assertEqual(col2_map[f"ddu:{bridge.id}"]["hop_distance"], 1, msg=label)
+            self.assertEqual(col2_map[f"ddu:{bridge.id}"]["raw_count"], 1, msg=label)
+            self.assertEqual(col2_map[f"ddu:{bridge.id}"]["approved_count"], 0, msg=label)
+            self.assertIsNone(col2_map[f"ddu:{bridge.id}"]["PublicationAuthor.faculty_id"], msg=label)
+            self.assertNotIn(f"ddu:{target.id}", col2_map, msg=f"{label}: raw hop-1 leaked hop-2 in coauthored_with_listed")
+
+        # Positive control: approved hop-1 -> approved hop-2 MUST return PosTarget at hop_distance=2 in BOTH paths
+        pos_co2 = execute_traverse_relationship(co_rel, source_ids=[str(self.pos_seed.id)], direction="symmetric", depth=2)
+        pos_co2_map = {r["id"]: r for r in pos_co2.rows}
+        self.assertIn(str(self.pos_target.id), pos_co2_map)
+        self.assertEqual(pos_co2_map[str(self.pos_target.id)]["hop_distance"], 2)
+        self.assertEqual(pos_co2_map[str(self.pos_target.id)]["via_faculty_id"], str(self.pos_bridge.id))
+        self.assertEqual(pos_co2_map[str(self.pos_target.id)]["approved_count"], 1)
+        self.assertEqual(pos_co2_map[str(self.pos_target.id)]["raw_count"], 0)
+
+        pos_col2 = execute_traverse_relationship(col_rel, source_ids=[str(self.pos_seed.id)], direction="forward", depth=2)
+        pos_col2_map = {r["partner_key"]: r for r in pos_col2.rows}
+        self.assertIn(f"ddu:{self.pos_target.id}", pos_col2_map)
+        self.assertEqual(pos_col2_map[f"ddu:{self.pos_target.id}"]["hop_distance"], 2)
+        self.assertEqual(pos_col2_map[f"ddu:{self.pos_target.id}"]["via_faculty_id"], str(self.pos_bridge.id))
+        self.assertEqual(pos_col2_map[f"ddu:{self.pos_target.id}"]["approved_count"], 1)
+        self.assertEqual(pos_col2_map[f"ddu:{self.pos_target.id}"]["raw_count"], 0)
+
+    def test_corr4_bounded_retained_rows_exact_total_for_pub_author_relationships(self):
+        # Create 520 public publications spanning 6 keyset batches of 100 pubs each.
+        bulk_pubs = [
+            Publication(
+                title=f"Bounded Pub {i:04d}",
+                publication_year=2000 + (i % 25),
+                normalized_title=f"bounded pub {i:04d}",
+                venue_type="JOURNAL",
+            )
+            for i in range(520)
+        ]
+        Publication.objects.bulk_create(bulk_pubs)
+        bulk_authors = []
+        for i, p in enumerate(bulk_pubs):
+            bulk_authors.append(PublicationAuthor(
+                publication=p, faculty=self.bulk_seed, author_name="Bulk Seed Owner",
+                author_position=1, approval_status=ApprovalStatus.APPROVED,
+            ))
+            # Duplicate raw-before-approved slot on every 10th pub to verify per-pub merge across batches
+            if i % 10 == 0:
+                bulk_authors.append(PublicationAuthor(
+                    publication=p, faculty=None, author_name="Dr. Bulk Partner DDU", author_position=2,
+                ))
+                bulk_authors.append(PublicationAuthor(
+                    publication=p, faculty=self.bulk_partner, author_name="Bulk Partner DDU",
+                    author_position=3, approval_status=ApprovalStatus.APPROVED,
+                ))
+        PublicationAuthor.objects.bulk_create(bulk_authors)
+        all_bulk_ids = [str(p.id) for p in bulk_pubs]
+
+        # 1. listed_authors forward: 520 + 52*2 = 624 slots -> exact total=624, retained=500, scan_incomplete=False
+        la_fwd = execute_traverse_relationship(
+            get_relationship("listed_authors"), source_ids=all_bulk_ids, direction="forward", max_intermediate=500,
+        )
+        self.assertFalse(la_fwd.scan_incomplete)
+        self.assertTrue(la_fwd.truncated)
+        self.assertEqual(la_fwd.total_count, 624)
+        self.assertEqual(len(la_fwd.rows), 500)
+
+        # 2. listed_authors reverse (streaming O(1) dedup across multiple authors per pub): exact total=520
+        all_author_ids = list(
+            PublicationAuthor.objects.filter(publication_id__in=all_bulk_ids).values_list("id", flat=True)
+        )
+        la_rev = execute_traverse_relationship(
+            get_relationship("listed_authors"),
+            source_ids=[str(aid) for aid in all_author_ids],
+            direction="reverse",
+            max_intermediate=500,
+        )
+        self.assertFalse(la_rev.scan_incomplete)
+        self.assertTrue(la_rev.truncated)
+        self.assertEqual(la_rev.total_count, 520)
+        self.assertEqual(len(la_rev.rows), 500)
+        self.assertEqual(len({r["id"] for r in la_rev.rows}), 500)
+
+        # 3. approved_faculty forward: 520 + 52 = 572 links -> exact total=572, retained=500
+        af_fwd = execute_traverse_relationship(
+            get_relationship("approved_faculty"), source_ids=all_bulk_ids, direction="forward", max_intermediate=500,
+        )
+        self.assertFalse(af_fwd.scan_incomplete)
+        self.assertTrue(af_fwd.truncated)
+        self.assertEqual(af_fwd.total_count, 572)
+        self.assertEqual(len(af_fwd.rows), 500)
+
+        # 4. approved_faculty reverse (_BoundedTopK): exact total=520, retained=500, matches global top-500 order
+        af_rev = execute_traverse_relationship(
+            get_relationship("approved_faculty"),
+            source_ids=[str(self.bulk_seed.id)],
+            direction="reverse",
+            max_intermediate=500,
+        )
+        self.assertFalse(af_rev.scan_incomplete)
+        self.assertTrue(af_rev.truncated)
+        self.assertEqual(af_rev.total_count, 520)
+        self.assertEqual(len(af_rev.rows), 500)
+        expected_top_500 = list(
+            Publication.objects.filter(id__in=all_bulk_ids)
+            .order_by("-publication_year", "title", "id")
+            .values_list("id", flat=True)[:500]
+        )
+        self.assertEqual([r["id"] for r in af_rev.rows], [str(pid) for pid in expected_top_500])
+
+        # 5. raw_matched_faculty forward: per-pub merge collapses raw+approved duplicate -> exact total=572, approved wins
+        rmf_fwd = execute_traverse_relationship(
+            get_relationship("raw_matched_faculty"), source_ids=all_bulk_ids, direction="forward", max_intermediate=500,
+        )
+        self.assertFalse(rmf_fwd.scan_incomplete)
+        self.assertTrue(rmf_fwd.truncated)
+        self.assertEqual(rmf_fwd.total_count, 572)
+        self.assertEqual(len(rmf_fwd.rows), 500)
+        partner_rows = [r for r in rmf_fwd.rows if r["id"] == str(self.bulk_partner.id)]
+        self.assertTrue(partner_rows)
+        self.assertTrue(all(r["is_approved"] for r in partner_rows))
+
+        # 6. raw_matched_faculty reverse (_BoundedTopK): exact total=520, exact global top-500 order
+        rmf_rev = execute_traverse_relationship(
+            get_relationship("raw_matched_faculty"),
+            source_ids=[str(self.bulk_seed.id)],
+            direction="reverse",
+            max_intermediate=500,
+        )
+        self.assertFalse(rmf_rev.scan_incomplete)
+        self.assertTrue(rmf_rev.truncated)
+        self.assertEqual(rmf_rev.total_count, 520)
+        self.assertEqual(len(rmf_rev.rows), 500)
+        self.assertEqual([r["id"] for r in rmf_rev.rows], [str(pid) for pid in expected_top_500])
+
+        # 7. Exact vs incomplete scan distinction on the same >500-pub population
+        la_cap = execute_traverse_relationship(
+            get_relationship("listed_authors"),
+            source_ids=all_bulk_ids,
+            direction="forward",
+            max_intermediate=500,
+            max_scanned_pubs=150,
+        )
+        self.assertTrue(la_cap.scan_incomplete)
+        self.assertTrue(la_cap.truncated)
+        self.assertIn("scan_incomplete", la_cap.notes)
+        self.assertIn("total_count_is_lower_bound", la_cap.notes)
+        self.assertLess(la_cap.total_count, 624)
+
+    def test_corr4_coauthored_partner_budget_overflow_and_fail_closed_hop2(self):
+        # 26 public publications x 20 distinct external authors = 520 distinct external partners for bulk_seed
+        pubs = [
+            Publication(title=f"Fanout Pub {i:02d}", publication_year=2024, normalized_title=f"fanout pub {i:02d}", venue_type="JOURNAL")
+            for i in range(26)
+        ]
+        Publication.objects.bulk_create(pubs)
+        authors = []
+        ext_idx = 0
+        for p in pubs:
+            authors.append(PublicationAuthor(
+                publication=p, faculty=self.bulk_seed, author_name="Bulk Seed Owner",
+                author_position=1, approval_status=ApprovalStatus.APPROVED,
+            ))
+            for pos in range(2, 22):
+                authors.append(PublicationAuthor(
+                    publication=p, faculty=None,
+                    author_name=f"External Collaborator {ext_idx:04d}",
+                    author_position=pos,
+                ))
+                ext_idx += 1
+        PublicationAuthor.objects.bulk_create(authors)
+
+        # coauthored_with_listed with max_intermediate=500: strictly caps retained rows at 500 and reports lower-bound PARTIAL
+        col = execute_traverse_relationship(
+            get_relationship("coauthored_with_listed"),
+            source_ids=[str(self.bulk_seed.id)],
+            direction="forward",
+            depth=1,
+            max_intermediate=500,
+        )
+        self.assertEqual(len(col.rows), 500)
+        self.assertEqual(col.total_count, 500)
+        self.assertTrue(col.scan_incomplete)
+        self.assertTrue(col.truncated)
+        self.assertIn("intermediate_partner_budget_exceeded", col.notes)
+        self.assertIn("scan_incomplete", col.notes)
+        self.assertIn("total_count_is_lower_bound", col.notes)
+
+        # Executor TRAVERSE propagates scan_incomplete as PARTIAL_DATA + truncated=True
+        obs = execute_plan(
+            compile_plan(_plan([
+                _n("n1", "scan", [], "EntitySet", entity="FacultyProfile"),
+                _n("n2", "filter", ["n1"], "RecordSet", field="id", predicate_op="eq", value=str(self.bulk_seed.id)),
+                _n("n3", "traverse", ["n2"], "RelationshipSet", relationship="coauthored_with_listed", direction="forward", depth=1),
+            ])),
+            context=ExecutionContext(max_intermediate_records=500),
+        )
+        self.assertEqual(obs.status, ObservationStatus.PARTIAL_DATA)
+        self.assertTrue(obs.final_result.provenance.truncated)
+        self.assertIn("intermediate_partner_budget_exceeded", obs.final_result.provenance.notes)
+
+        # coauthored_with depth=2 with small max_intermediate=2 across 5 DDU co-authors fails closed (skips hop-2!)
+        p_ddu = Publication.objects.create(title="Five DDU Coauthors", publication_year=2025, venue_type="JOURNAL")
+        PublicationAuthor.objects.create(
+            publication=p_ddu, faculty=self.bulk_seed, author_name="Bulk Seed Owner",
+            author_position=1, approval_status=ApprovalStatus.APPROVED,
+        )
+        for idx, fac in enumerate(self.extra_ddu):
+            PublicationAuthor.objects.create(
+                publication=p_ddu, faculty=fac, author_name=fac.full_name,
+                author_position=idx + 2, approval_status=ApprovalStatus.APPROVED,
+            )
+        # Approved hop-2 edge from extra_ddu[0] -> pos_target
+        p_h2 = Publication.objects.create(title="Would Be Hop2", publication_year=2025, venue_type="JOURNAL")
+        PublicationAuthor.objects.create(
+            publication=p_h2, faculty=self.extra_ddu[0], author_name=self.extra_ddu[0].full_name,
+            author_position=1, approval_status=ApprovalStatus.APPROVED,
+        )
+        PublicationAuthor.objects.create(
+            publication=p_h2, faculty=self.pos_target, author_name=self.pos_target.full_name,
+            author_position=2, approval_status=ApprovalStatus.APPROVED,
+        )
+
+        co_ov = execute_traverse_relationship(
+            get_relationship("coauthored_with"),
+            source_ids=[str(self.bulk_seed.id)],
+            direction="symmetric",
+            depth=2,
+            max_intermediate=2,
+        )
+        self.assertLessEqual(len(co_ov.rows), 2)
+        self.assertTrue(co_ov.scan_incomplete)
+        self.assertTrue(co_ov.truncated)
+        self.assertIn("intermediate_partner_budget_exceeded", co_ov.notes)
+        self.assertIn("hop2_skipped_incomplete_hop1_exclusion", co_ov.notes)
+        self.assertIn("total_count_is_lower_bound", co_ov.notes)
+        self.assertFalse(any(r["hop_distance"] == 2 for r in co_ov.rows))
+
+    def test_corr4_cross_batch_dedup_and_bounded_shared_pub_ids(self):
+        # 505 publications spanning 6 keyset batches; every pub has duplicate raw + approved slots for bulk_partner
+        pubs = [
+            Publication(title=f"Shared Batch {i:04d}", publication_year=2023, normalized_title=f"shared batch {i:04d}", venue_type="JOURNAL")
+            for i in range(505)
+        ]
+        Publication.objects.bulk_create(pubs)
+        authors = []
+        for p in pubs:
+            authors.append(PublicationAuthor(
+                publication=p, faculty=self.bulk_seed, author_name="Bulk Seed Owner",
+                author_position=1, approval_status=ApprovalStatus.APPROVED,
+            ))
+            authors.append(PublicationAuthor(
+                publication=p, faculty=None, author_name="Dr. Bulk Partner DDU", author_position=2,
+            ))
+            authors.append(PublicationAuthor(
+                publication=p, faculty=self.bulk_partner, author_name="Bulk Partner DDU",
+                author_position=3, approval_status=ApprovalStatus.APPROVED,
+            ))
+        PublicationAuthor.objects.bulk_create(authors)
+
+        # With max_intermediate=5, partner count (1) fits completely -> exact raw_count=505 & approved_count=505,
+        # NO duplicates across batches, while shared_publication_ids is bounded at 5!
+        co = execute_traverse_relationship(
+            get_relationship("coauthored_with"),
+            source_ids=[str(self.bulk_seed.id)],
+            direction="symmetric",
+            depth=1,
+            max_intermediate=5,
+        )
+        self.assertFalse(co.scan_incomplete)
+        self.assertFalse(co.truncated)
+        self.assertEqual(len(co.rows), 1)
+        row = co.rows[0]
+        self.assertEqual(row["id"], str(self.bulk_partner.id))
+        self.assertEqual(row["raw_count"], 505)
+        self.assertEqual(row["approved_count"], 505)
+        self.assertEqual(len(row["shared_publication_ids"]), 5)
+        self.assertEqual(len(row["approved_publication_ids"]), 5)
+        self.assertIn("shared_pub_ids_capped", co.notes)
+
+        col = execute_traverse_relationship(
+            get_relationship("coauthored_with_listed"),
+            source_ids=[str(self.bulk_seed.id)],
+            direction="forward",
+            depth=1,
+            max_intermediate=5,
+        )
+        self.assertFalse(col.scan_incomplete)
+        self.assertFalse(col.truncated)
+        self.assertEqual(len(col.rows), 1)
+        crow = col.rows[0]
+        self.assertEqual(crow["partner_key"], f"ddu:{self.bulk_partner.id}")
+        self.assertEqual(crow["raw_count"], 505)
+        self.assertEqual(crow["approved_count"], 505)
+        self.assertEqual(len(crow["shared_publication_ids"]), 5)
+        self.assertEqual(len(crow["approved_publication_ids"]), 5)
+        self.assertIn("shared_pub_ids_capped", col.notes)
