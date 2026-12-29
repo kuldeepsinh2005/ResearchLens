@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import {
+  buildClarificationFollowUp,
   extractTableSpec,
   formatExplainRow,
   formatMetricValue,
   getAuthorBadge,
+  getClarificationCandidateLabel,
   getDomainStateLabel,
   getSafeExternalUrl,
   getSafeInternalPath,
@@ -242,19 +244,15 @@ export default function AssistantV2ResponseCard({
           )}
           <div className="flex flex-wrap gap-2">
             {clarification.candidates.map((cand, idx) => {
-              const label =
-                cand.display_label ||
-                cand["FacultyProfile.full_name"] ||
-                cand["Publication.title"] ||
-                cand["Department.name"] ||
-                cand.name ||
-                `Option ${idx + 1}`;
+              const label = getClarificationCandidateLabel(cand);
+              const followUp = buildClarificationFollowUp(question, cand);
+              if (!label || !followUp) return null;
               return (
                 <button
                   key={cand.id || idx}
                   type="button"
                   disabled={submitting}
-                  onClick={() => onSelectClarification?.(`${question} (${label})`)}
+                  onClick={() => onSelectClarification?.(followUp)}
                   className="text-xs px-2.5 py-1.5 rounded-md bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 disabled:opacity-50"
                 >
                   {label}

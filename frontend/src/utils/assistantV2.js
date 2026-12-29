@@ -275,6 +275,45 @@ export function tokenizeInlineCitations(text, citations = []) {
   return tokens;
 }
 
+export function getClarificationCandidateLabel(cand) {
+  if (!cand || typeof cand !== "object") return null;
+  const raw =
+    cand.display_label ??
+    cand["FacultyProfile.full_name"] ??
+    cand["Publication.title"] ??
+    cand["Department.name"] ??
+    cand.name ??
+    null;
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.replace(/\s+/g, " ").trim();
+  return cleaned || null;
+}
+
+/**
+ * Build a concise, intent-preserving fresh follow-up question for a clarification candidate.
+ * Avoids unbounded `${question} (${label})` growth and never invents an unsupported API field.
+ */
+export function buildClarificationFollowUp(originalQuestion, candidate) {
+  const label = getClarificationCandidateLabel(candidate);
+  if (!label) return null;
+  const safeLabel = label.slice(0, 120);
+  const rawBase = typeof originalQuestion === "string" ? originalQuestion : "";
+  // Strip a prior clarification prefix/suffix so chained selections stay concise.
+  const withoutPrefix = rawBase.replace(/^Regarding\s+"[^"]{1,140}":\s*/i, "").trim();
+  const cleanBase = withoutPrefix.replace(/\s+/g, " ").trim();
+  if (!cleanBase) {
+    return `Show details for "${safeLabel}".`;
+  }
+  const maxBase = 220;
+  let compactBase = cleanBase;
+  if (compactBase.length > maxBase) {
+    const sliced = compactBase.slice(0, maxBase);
+    const lastSpace = sliced.lastIndexOf(" ");
+    compactBase = (lastSpace > 80 ? sliced.slice(0, lastSpace) : sliced).trim() + "...";
+  }
+  return `Regarding "${safeLabel}": ${compactBase}`.slice(0, V2_MAX_MESSAGE_CHARS);
+}
+
 export function getFriendlyHttpError(err) {
   const httpStatus = typeof err?.status === "number" ? err.status : null;
   const data = err?.data && typeof err.data === "object" ? err.data : null;

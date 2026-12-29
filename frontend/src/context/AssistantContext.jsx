@@ -61,6 +61,11 @@ export function AssistantProvider({ children }) {
     return { epoch, signal: controller.signal };
   }, [abortActiveRequest]);
 
+  const cancelActiveRequest = useCallback(() => {
+    requestEpochRef.current += 1;
+    abortActiveRequest();
+  }, [abortActiveRequest]);
+
   const finishRequest = useCallback((epoch) => {
     if (requestEpochRef.current === epoch) {
       activeAbortRef.current = null;
@@ -70,29 +75,26 @@ export function AssistantProvider({ children }) {
   const isCurrentEpoch = useCallback((epoch) => requestEpochRef.current === epoch, []);
 
   const clearConversation = useCallback(() => {
-    requestEpochRef.current += 1;
-    abortActiveRequest();
+    cancelActiveRequest();
     setMessages([]);
     setReferencedPublicationIds([]);
     setReferencedFacultyIds([]);
-  }, [abortActiveRequest]);
+  }, [cancelActiveRequest]);
 
   const clearV2Conversation = useCallback(() => {
-    requestEpochRef.current += 1;
-    abortActiveRequest();
+    cancelActiveRequest();
     setV2Context({ ...EMPTY_V2_CONTEXT });
     setV2Turns([]);
-  }, [abortActiveRequest]);
+  }, [cancelActiveRequest]);
 
   const clearAllConversations = useCallback(() => {
-    requestEpochRef.current += 1;
-    abortActiveRequest();
+    cancelActiveRequest();
     setMessages([]);
     setReferencedPublicationIds([]);
     setReferencedFacultyIds([]);
     setV2Context({ ...EMPTY_V2_CONTEXT });
     setV2Turns([]);
-  }, [abortActiveRequest]);
+  }, [cancelActiveRequest]);
 
   // Reset all conversation state & cancel in-flight requests whenever auth identity changes.
   useEffect(() => {
@@ -162,6 +164,7 @@ export function AssistantProvider({ children }) {
         clearAllConversations,
         // Race-safety helpers
         beginRequest,
+        cancelActiveRequest,
         finishRequest,
         isCurrentEpoch,
         abortActiveRequest,

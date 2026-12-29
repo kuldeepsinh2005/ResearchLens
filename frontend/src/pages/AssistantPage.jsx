@@ -50,6 +50,7 @@ export default function AssistantPage() {
     recordV2Turn,
     clearV2Conversation,
     beginRequest,
+    cancelActiveRequest,
     finishRequest,
     isCurrentEpoch,
   } = useAssistantContext();
@@ -73,6 +74,7 @@ export default function AssistantPage() {
   }, [userId]);
 
   const handleClear = () => {
+    setSubmitting(false);
     setErrorState(null);
     if (mode === "v2") {
       clearV2Conversation();
@@ -83,6 +85,8 @@ export default function AssistantPage() {
   };
 
   const switchToLegacyV1 = (preservedQuestion = "") => {
+    cancelActiveRequest();
+    setSubmitting(false);
     setErrorState(null);
     if (typeof preservedQuestion === "string" && preservedQuestion.trim()) {
       setQuestion(preservedQuestion.trim());
@@ -229,6 +233,8 @@ export default function AssistantPage() {
             <button
               type="button"
               onClick={() => {
+                cancelActiveRequest();
+                setSubmitting(false);
                 setErrorState(null);
                 setMode("v2");
               }}

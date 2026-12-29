@@ -449,6 +449,231 @@ class TestQA5AnswerVerifier(SimpleTestCase):
         b_ex = build_evidence_bundle(ask_ex)
         self.assertIn("PUBLIC scope", build_deterministic_answer(ask_ex, b_ex))
 
+    def test_citation_enforcement_and_missing_citation_numeric_scope(self):
+        ask = _base_ask(
+            result_type="RelationshipSet",
+            data={
+                "entity_name": "FacultyProfile",
+                "rows": [
+                    {"FacultyProfile.id": FAC_1, "FacultyProfile.full_name": "Dr. Alice Patel", "raw_count": 3, "approved_count": 0, "hop_distance": 1, "match_kind": "raw_name_match"},
+                    {"FacultyProfile.id": FAC_2, "FacultyProfile.full_name": "Dr. Bob Shah", "raw_count": 8, "approved_count": 8, "hop_distance": 1},
+                ],
+                "total_count": 8,  # Deliberately matches FAC_2 to verify global_nums NEVER leaks into FAC_1!
+            },
+        )
+        bundle = build_evidence_bundle(ask)
+
+        # Global numeric scope leak blocked: 8 matches total_count & FAC_2, NOT FAC_1!
+        leak = verify_generated_answer(
+            raw_output={"segments": [{"text": "Dr. Alice Patel has 8 publications [F1].", "citations": ["F1"]}]},
+            bundle=bundle,
+            ask_body=ask,
+        )
+        self.assertEqual(leak.verification_status, "fallback_deterministic")
+        self.assertTrue(any(i["code"] == "unsupported_number" for i in leak.issues))
+
+        # Positive control for FAC_1
+        ok_f1 = verify_generated_answer(
+            raw_output={"segments": [{"text": "Dr. Alice Patel has 3 raw publications (not an approved association) [F1].", "citations": ["F1"]}]},
+            bundle=bundle,
+            ask_body=ask,
+        )
+        self.assertEqual(ok_f1.verification_status, "verified")
+
+        # Unambiguous missing citation attaches [F1] deterministically and verifies against [F1]
+        auto_att = verify_generated_answer(
+            raw_output={"segments": [{"text": "Dr. Alice Patel has 3 raw matches (not approved).", "citations": []}]},
+            bundle=bundle,
+            ask_body=ask,
+        )
+        self.assertEqual(auto_att.verification_status, "partially_verified")
+        self.assertIn("[F1]", auto_att.answer)
+        self.assertTrue(any(i["code"] == "missing_citation_attached" for i in auto_att.issues))
+
+        # Unambiguous missing citation with WRONG number still triggers fallback_deterministic!
+        auto_bad = verify_generated_answer(
+            raw_output={"segments": [{"text": "Dr. Alice Patel has 8 publications.", "citations": []}]},
+            bundle=bundle,
+            ask_body=ask,
+        )
+        self.assertEqual(auto_bad.verification_status, "fallback_deterministic")
+
+        # Multiple entities named without citations -> rejected as missing_citation
+        multi_uncited = verify_generated_answer(
+            raw_output={"segments": [{"text": "Dr. Alice Patel and Dr. Bob Shah were returned.", "citations": []}]},
+            bundle=bundle,
+            ask_body=ask,
+        )
+        self.assertEqual(multi_uncited.verification_status, "fallback_deterministic")
+        self.assertTrue(any(i["code"] == "missing_citation" for i in multi_uncited.issues))
+
+        # Uncited row-level numeric claim cannot fall through to all bundle.items!
+        uncited_item_num = verify_generated_answer(
+            raw_output={"segments": [{"text": "One faculty member has 3 publications.", "citations": []}]},
+            bundle=bundle,
+            ask_body=ask,
+        )
+        self.assertEqual(uncited_item_num.verification_status, "fallback_deterministic")
+        self.assertTrue(any(i["code"] == "missing_citation" for i in uncited_item_num.issues))
+
+        # Positive control: citation-free summary count using total_count passes!
+        sum_ok = verify_generated_answer(
+            raw_output={"segments": [{"text": "Found 8 matching records overall.", "citations": []}]},
+            bundle=bundle,
+            ask_body=ask,
+        )
+        self.assertEqual(sum_ok.verification_status, "verified")
+
+        # Positive control: citation-free AggregateResult summary passes!
+        ask_agg = _base_ask(result_type="AggregateResult", data={"scalar_value": 14, "total_count": 1})
+        b_agg = build_evidence_bundle(ask_agg)
+        self.assertEqual(
+            verify_generated_answer(raw_output={"segments": [{"text": "There are 14 unique publications.", "citations": []}]}, bundle=b_agg, ask_body=ask_agg).verification_status,
+            "verified",
+        )
+
+    def test_grouped_result_scoping_and_rounding_tolerance(self):
+        ask_grp = _base_ask(
+            result_type="GroupedResult",
+            data={
+                "group_by_fields": ["venue_type"],
+                "rows": [
+                    {"venue_type": "JOURNAL", "count": 5},
+                    {"venue_type": "CONFERENCE", "count": 2},
+                ],
+                "total_count": 2,
+            },
+        )
+        b_grp = build_evidence_bundle(ask_grp)
+        # Negative: borrowing JOURNAL's 5 for CONFERENCE
+        bad_grp = verify_generated_answer(
+            raw_output={"segments": [{"text": "CONFERENCE has 5 publications.", "citations": []}]},
+            bundle=b_grp,
+            ask_body=ask_grp,
+        )
+        self.assertEqual(bad_grp.verification_status, "fallback_deterministic")
+
+        # Positive control: each group checked in its own sentence
+        ok_grp = verify_generated_answer(
+            raw_output={"segments": [{"text": "JOURNAL has 5 publications. CONFERENCE has 2 publications.", "citations": []}]},
+            bundle=b_grp,
+            ask_body=ask_grp,
+        )
+        self.assertEqual(ok_grp.verification_status, "verified")
+
+        # Rounding tolerance: 33.33% matches 33.3333%; 34% fails
+        ask_pct = _base_ask(result_type="ComparisonResult", data={"comparison": {"mode": "percentage_change", "left": 4, "right": 3, "value": 33.3333}, "total_count": 1})
+        b_pct = build_evidence_bundle(ask_pct)
+        self.assertEqual(
+            verify_generated_answer(raw_output={"segments": [{"text": "Left is higher than right by 33.33%.", "citations": []}]}, bundle=b_pct, ask_body=ask_pct).verification_status,
+            "verified",
+        )
+        self.assertEqual(
+            verify_generated_answer(raw_output={"segments": [{"text": "Left is higher than right by 34%.", "citations": []}]}, bundle=b_pct, ask_body=ask_pct).verification_status,
+            "fallback_deterministic",
+        )
+
+    def test_negation_is_strictly_sentence_scoped(self):
+        ask_pub = _base_ask(
+            result_type="EntitySet",
+            data={"entity_name": "Publication", "rows": [{"Publication.id": PUB_1, "Publication.title": "Systems", "Publication.publication_year": 2025}], "total_count": 1},
+        )
+        b_pub = build_evidence_bundle(ask_pub)
+        # Negation in previous sentence MUST NOT suppress positive claim in next sentence!
+        prev_neg = verify_generated_answer(
+            raw_output={"segments": [{"text": "ResearchLens does not store h-index. Dr. X has an h-index of 5 [P1].", "citations": ["P1"]}]},
+            bundle=b_pub,
+            ask_body=ask_pub,
+        )
+        self.assertEqual(prev_neg.verification_status, "fallback_deterministic")
+
+        # Negation in later sentence MUST NOT suppress positive claim in earlier sentence!
+        later_neg = verify_generated_answer(
+            raw_output={"segments": [{"text": "Dr. X has an h-index of 5 [P1]. ResearchLens does not store h-index.", "citations": ["P1"]}]},
+            bundle=b_pub,
+            ask_body=ask_pub,
+        )
+        self.assertEqual(later_neg.verification_status, "fallback_deterministic")
+
+        # Ambiguous match in sentence 1 cannot negate confirmed claim in sentence 2
+        ask_amb = _base_ask(
+            result_type="RelationshipSet",
+            data={"entity_name": "FacultyProfile", "rows": [{"PublicationAuthor.id": AUTH_1, "PublicationAuthor.publication_id": PUB_1, "PublicationAuthor.author_name": "A. Patel", "is_ambiguous_faculty_match": True}], "total_count": 1},
+        )
+        b_amb = build_evidence_bundle(ask_amb)
+        self.assertEqual(
+            verify_generated_answer(raw_output={"segments": [{"text": "The match is ambiguous. This is a confirmed DDU faculty association [A1].", "citations": ["A1"]}]}, bundle=b_amb, ask_body=ask_amb).verification_status,
+            "fallback_deterministic",
+        )
+
+        # Lower-bound in sentence 1 cannot negate "Exactly 500" in sentence 2
+        ask_lb = _base_ask(
+            result_type="AggregateResult",
+            data={"scalar_value": 500, "total_count": 1},
+            provenance={"operation_id": "n1", "operation_type": "aggregate", "result_type": "AggregateResult", "status": "PARTIAL_DATA", "notes": ["total_count_is_lower_bound"]},
+        )
+        b_lb = build_evidence_bundle(ask_lb)
+        self.assertEqual(
+            verify_generated_answer(raw_output={"segments": [{"text": "The total is a lower bound. Exactly 500 records exist.", "citations": []}]}, bundle=b_lb, ask_body=ask_lb).verification_status,
+            "fallback_deterministic",
+        )
+        self.assertEqual(
+            verify_generated_answer(raw_output={"segments": [{"text": "The total is at least 500, not an exact count.", "citations": []}]}, bundle=b_lb, ask_body=ask_lb).verification_status,
+            "verified",
+        )
+
+    def test_limitations_note_undergoes_full_verification(self):
+        ask = _base_ask(
+            result_type="EntitySet",
+            data={
+                "entity_name": "FacultyProfile",
+                "rows": [
+                    {"FacultyProfile.id": FAC_1, "FacultyProfile.full_name": "Dr. Alice Patel", "raw_count": 3, "approved_count": 0},
+                    {"FacultyProfile.id": FAC_2, "FacultyProfile.full_name": "Dr. Bob Shah", "raw_count": 9, "approved_count": 9},
+                ],
+                "completeness": {"publication_date": {"available": 1, "total": 2, "missing": 1}},
+                "total_count": 2,
+            },
+        )
+        bundle = build_evidence_bundle(ask)
+        base_seg = [{"text": "Found 2 faculty records.", "citations": []}]
+
+        # 1. Valid limitations note
+        self.assertEqual(
+            verify_generated_answer(raw_output={"segments": base_seg, "limitations_note": "Results are limited to publicly visible records."}, bundle=bundle, ask_body=ask).verification_status,
+            "verified",
+        )
+        # 2. Unsupported metric with positive numeric claim
+        self.assertEqual(
+            verify_generated_answer(raw_output={"segments": base_seg, "limitations_note": "ResearchLens does not store citation counts. Faculty X has 500 citations."}, bundle=bundle, ask_body=ask).verification_status,
+            "fallback_deterministic",
+        )
+        # 3. Correct negative metric disclosure
+        self.assertEqual(
+            verify_generated_answer(raw_output={"segments": base_seg, "limitations_note": "ResearchLens does not store citation counts."}, bundle=bundle, ask_body=ask).verification_status,
+            "verified",
+        )
+        # 4. Unknown citation tag
+        self.assertEqual(
+            verify_generated_answer(raw_output={"segments": base_seg, "limitations_note": "See [P99] for details."}, bundle=bundle, ask_body=ask).verification_status,
+            "fallback_deterministic",
+        )
+        # 5. Incorrect entity-specific number
+        self.assertEqual(
+            verify_generated_answer(raw_output={"segments": base_seg, "limitations_note": "Dr. Alice Patel has 9 publications [F1]."}, bundle=bundle, ask_body=ask).verification_status,
+            "fallback_deterministic",
+        )
+        # 6. Valid numeric completeness disclosure
+        self.assertEqual(
+            verify_generated_answer(raw_output={"segments": base_seg, "limitations_note": "Exact publication dates are recorded for 1/2 matching publications."}, bundle=bundle, ask_body=ask).verification_status,
+            "verified",
+        )
+        # 7. Mixed valid and invalid statements
+        self.assertEqual(
+            verify_generated_answer(raw_output={"segments": base_seg, "limitations_note": "Exact publication dates are recorded for 1/2 publications. Dr. Alice Patel has an h-index of 7."}, bundle=bundle, ask_body=ask).verification_status,
+            "fallback_deterministic",
+        )
+
 
 class TestQA5AnswerGenerator(SimpleTestCase):
     def test_answer_schema_separate_from_planner_and_prompt_injection_framed(self):

@@ -137,7 +137,12 @@ class TestQA4APIs(TestCase):
                 {"id": "n2", "op": "aggregate", "inputs": ["n1"], "output_type": "AggregateResult", "args": {"count_unit": "UNIQUE_PUBLICATIONS", "field": None}},
             ],
         }
-        with patch("assistant.planner.call_ollama_planner", return_value=fake_plan):
+        fake_answer = (
+            {"segments": [{"text": "There is 1 public publication in ResearchLens.", "citations": []}], "limitations_note": None},
+            {"prompt_eval_count": 120, "eval_count": 16},
+        )
+        with patch("assistant.planner.call_ollama_planner", return_value=fake_plan), \
+             patch("assistant.answer_generator.call_ollama_chat_json", return_value=fake_answer):
             resp = self.client.post(ASK_URL, {"question": "How many public publications are in ResearchLens?"}, format="json")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(set(resp.data.keys()), EXPECTED_ASK_KEYS)

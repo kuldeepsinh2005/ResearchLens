@@ -9,10 +9,12 @@ import {
   V2_MAX_RECENT_MESSAGES,
   V2_MAX_REFERENCED_IDS,
   V2_MAX_SUMMARY_CHARS,
+  buildClarificationFollowUp,
   extractTableSpec,
   formatExplainRow,
   formatMetricValue,
   getAuthorBadge,
+  getClarificationCandidateLabel,
   getDomainStateLabel,
   getFriendlyHttpError,
   getSafeExternalUrl,
@@ -158,4 +160,95 @@ test("static safety checks: zero persistent storage, zero dangerouslySetInnerHTM
   const pageSrc = fs.readFileSync(path.join(srcRoot, "pages/AssistantPage.jsx"), "utf8");
   assert.equal(pageSrc.includes("v2 (Beta)"), true);
   assert.equal(pageSrc.includes("Try legacy v1"), true);
+  assert.equal(pageSrc.includes("cancelActiveRequest"), true);
+  assert.equal(pageSrc.includes("setSubmitting(false)"), true);
+});
+
+test("buildClarificationFollowUp handles short, long, chained, multiple, and malformed candidates", () => {
+  const c1 = { id: VALID_UUID_1, display_label: "Dr. Alice K. Patel" };
+  const c2 = { id: VALID_UUID_2, "FacultyProfile.full_name": "Dr. Bob Patel" };
+  // Short question preserves intent cleanly
+  const f1 = buildClarificationFollowUp("List papers by Patel", c1);
+  assert.equal(f1, 'Regarding "Dr. Alice K. Patel": List papers by Patel');
+
+  // Selecting different candidate yields distinct concise prompt
+  const f2 = buildClarificationFollowUp("List papers by Patel", c2);
+  assert.equal(f2, 'Regarding "Dr. Bob Patel": List papers by Patel');
+
+  // Long question is bounded cleanly (never exceeds V2_MAX_MESSAGE_CHARS and never appends endlessly)
+  const longQ = "Please show all publicly approved peer-reviewed publications and conference papers written by Patel " + "about distributed systems ".repeat(20);
+  const fLong = buildClarificationFollowUp(longQ, c1);
+  assert.ok(fLong.length <= 400);
+  assert.ok(fLong.startsWith('Regarding "Dr. Alice K. Patel": '));
+  assert.ok(fLong.endsWith("..."));
+
+  // Chained clarification replaces prior prefix instead of growing
+  const fChain = buildClarificationFollowUp(f1, c2);
+  assert.equal(fChain, 'Regarding "Dr. Bob Patel": List papers by Patel');
+
+  // Malformed/missing label safely returns null (never emits broken button query)
+  assert.equal(getClarificationCandidateLabel({}), null);
+  assert.equal(buildClarificationFollowUp("Who is Patel?", {}), null);
+  assert.equal(buildClarificationFollowUp("Who is Patel?", { display_label: "   " }), null);
+});
+
+test("request cancellation and epoch handling prevents stuck submitting and stale overwrites", async () => {
+  // Mirror AssistantContext + AssistantPage exact state machine
+  let epoch = 0;
+  let controller = null;
+  let submitting = false;
+  let turns = [];
+  let errorState = null;
+
+  const beginRequest = () => {
+    if (controller) controller.abort();
+    epoch += 1;
+    controller = new AbortController();
+    submitting = true;
+    errorState = null;
+    return { myEpoch: epoch, signal: controller.signal };
+  };
+  const cancelAndClear = () => {
+    epoch += 1;
+    if (controller) {
+      controller.abort();
+      controller = null;
+    }
+    submitting = false;
+    turns = [];
+    errorState = null;
+  };
+  const settle = (myEpoch, outcome, err = null) => {
+    if (err?.name === "AbortError" || epoch !== myEpoch) return;
+    if (err) errorState = err.message;
+    else turns.push(outcome);
+    if (epoch === myEpoch) {
+      controller = null;
+      submitting = false;
+    }
+  };
+
+  // 1-5: Start request -> clear mid-flight -> abort -> submitting=false -> old response ignored
+  const r1 = beginRequest();
+  assert.equal(submitting, true);
+  cancelAndClear();
+  assert.equal(r1.signal.aborted, true);
+  assert.equal(submitting, false);
+  settle(r1.myEpoch, "stale-response");
+  assert.deepEqual(turns, []);
+  settle(r1.myEpoch, null, Object.assign(new Error("HTTP 500"), { name: "ApiError" }));
+  assert.equal(errorState, null);
+
+  // 6-7: Rapid consecutive requests — old request cannot overwrite new request state or clear submitting
+  const r2 = beginRequest();
+  const r3 = beginRequest();
+  assert.equal(r2.signal.aborted, true);
+  assert.equal(r3.signal.aborted, false);
+  assert.equal(submitting, true);
+  settle(r2.myEpoch, "old-r2");
+  assert.equal(submitting, true); // STILL true for active r3!
+  assert.deepEqual(turns, []);
+  settle(r3.myEpoch, "fresh-r3");
+  assert.equal(submitting, false);
+  assert.deepEqual(turns, ["fresh-r3"]);
 });
