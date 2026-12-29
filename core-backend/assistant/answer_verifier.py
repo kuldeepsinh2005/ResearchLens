@@ -107,6 +107,14 @@ def _issue(code: str, severity: str, message: str, segment_index: int | None = N
 _HONORIFIC_DOT_RE = re.compile(r"\b(Dr|Prof|Mr|Mrs|Ms|Shri|Smt|Er)\.", re.IGNORECASE)
 _PERIOD_BOUNDARY = r"\.(?=\s|$|[\"'\u201d\u2019\)\]}])"
 _SENTENCE_SPLIT_RE = re.compile(rf"[;?!]|{_PERIOD_BOUNDARY}")
+# Conservative claim-local splitter for negation scoping only (never splits plain commas,
+# decimals, honorifics, ISO dates, "and", "or", or "which").
+_CLAUSE_SPLIT_RE = re.compile(
+    r",\s*(?:but|yet|however|although|though|even\s+though|whereas|while|nevertheless|nonetheless)\b"
+    r"|\b(?:but|however|although|even\s+though|whereas|nevertheless|nonetheless)\b"
+    r"|\s*(?:\u2014|--)\s*",
+    re.IGNORECASE,
+)
 
 
 def _split_sentences(masked_text: str) -> list[str]:
@@ -114,6 +122,12 @@ def _split_sentences(masked_text: str) -> list[str]:
     protected = _HONORIFIC_DOT_RE.sub(r"\1<DOT>", masked_text)
     parts = [p.replace("<DOT>", ".").strip() for p in _SENTENCE_SPLIT_RE.split(protected)]
     return [p for p in parts if p]
+
+
+def _split_clauses(sentence_text: str) -> list[str]:
+    """Split a sentence on explicit contrastive/concessive clause markers for claim-local negation."""
+    parts = [p.strip() for p in _CLAUSE_SPLIT_RE.split(sentence_text)]
+    return [p for p in parts if p] or [sentence_text]
 
 
 def _is_negated_locally(sentence_text: str, start: int, end: int) -> bool:
@@ -130,17 +144,58 @@ def _is_negated_locally(sentence_text: str, start: int, end: int) -> bool:
     )
 
 
+_ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_COMPLETENESS_FRACTION_RE = re.compile(r"(?<![A-Za-z0-9_.,])(\d+)\s*/\s*(\d+)(?![A-Za-z0-9_.,])")
+_NUMERIC_CUE_LEFT_STOP_RE = re.compile(r"[,;()\[\]]|\b(?:and|but|yet|while|whereas|although|though|vs\.?)\b", re.IGNORECASE)
+_NUMERIC_CUE_RIGHT_STOP_RE = re.compile(
+    r"[,;()\[\]]|\b(?:and|but|yet|while|whereas|although|though|vs\.?|with|from|in|on|during|since|via|of|for)\b",
+    re.IGNORECASE,
+)
+_RAW_RIGHT_RE = re.compile(r"^\s*raw\b", re.IGNORECASE)
+_RAW_LEFT_RE = re.compile(r"\braw(?:[_\s]+count)?\s*(?:=|:|is|of|has)?\s*$", re.IGNORECASE)
+_APPROVED_RIGHT_RE = re.compile(r"^\s*(?:approved|confirmed|verified)\b", re.IGNORECASE)
+_APPROVED_LEFT_RE = re.compile(r"\b(?:approved|confirmed|verified)(?:[_\s]+count)?\s*(?:=|:|is|of|has)?\s*$", re.IGNORECASE)
+_HOP_RIGHT_RE = re.compile(r"^\s*[-\s]?hop\b", re.IGNORECASE)
+_HOP_LEFT_RE = re.compile(r"\b(?:hop(?:[_\s]+distance)?|distance|indirect)\s*(?:=|:|is|of)?\s*$", re.IGNORECASE)
+_AUTHOR_POS_LEFT_RE = re.compile(r"\bauthor\s+position\s*(?:=|:|is|at|#)?\s*$", re.IGNORECASE)
+_AUTHOR_POS_RIGHT_RE = re.compile(r"^\s*(?:st|nd|rd|th)\s+author\b", re.IGNORECASE)
+_RANK_LEFT_RE = re.compile(r"(?:\brank(?:ed)?\s*(?:=|:|is|at|#)?\s*|#\s*)$", re.IGNORECASE)
+_POSITION_LEFT_RE = re.compile(r"\bposition\s*(?:=|:|is|at|#)?\s*$", re.IGNORECASE)
+_RANK_RIGHT_RE = re.compile(r"^\s*(?:(?:st|nd|rd|th)\s+place|rank)\b", re.IGNORECASE)
+_TOP_LEFT_RE = re.compile(r"\b(?:requested\s+)?top\s*$", re.IGNORECASE)
+_OMITTED_RIGHT_RE = re.compile(r"^\s*(?:row(?:\(s\)|s)?\s+)?omitted\b", re.IGNORECASE)
+_OMITTED_LEFT_RE = re.compile(r"\bomitted\s*(?:=|:|is)?\s*$", re.IGNORECASE)
+_COMPLETENESS_RIGHT_RE = re.compile(
+    r"^\s*(?:faculty|profiles?|records?|publications?|papers?)\s+(?:lack|lacks|missing|without|have\s+no)\b",
+    re.IGNORECASE,
+)
+_COMPLETENESS_LEFT_RE = re.compile(r"\b(?:missing|recorded|available)(?:\s+for)?\s*(?:=|:|is)?\s*$", re.IGNORECASE)
+_YEAR_LEFT_RE = re.compile(
+    r"\b(?:in|from|during|since|after|before|until|year|published(?:\s+in|\s+on)?|for)\s*(?:=|:|is)?\s*$",
+    re.IGNORECASE,
+)
+_YEAR_RIGHT_RE = re.compile(r"^\s*year\b", re.IGNORECASE)
+_COUNT_NOUN_RIGHT_RE = re.compile(
+    r"^\s*(?:matching|unique|public|listed|returned|retrieved)?\s*"
+    r"(?:publications?|papers?|records?|matches?|items?|results?|profiles?|faculty|authors?|co[-\s]?authors?|counts?)\b",
+    re.IGNORECASE,
+)
+_RETRIEVED_LEFT_RE = re.compile(
+    r"\b(?:found|retrieved|returned|showing|shows?|listed|displays?|displaying|only)\s*(?:only\s+)?$",
+    re.IGNORECASE,
+)
+
+
+def _add_if_num(value: Any, out: set[float]) -> None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        out.add(float(value))
+
+
 def _collect_numbers_from_value(value: Any, out: set[float]) -> None:
     if isinstance(value, bool) or value is None:
         return
     if isinstance(value, (int, float)):
         out.add(float(value))
-        return
-    if isinstance(value, str):
-        # Extract date parts (e.g. "2026-02-01") safely as allowed metadata numbers.
-        if re.match(r"^\d{4}-\d{2}-\d{2}$", value):
-            for part in value.split("-"):
-                out.add(float(int(part)))
         return
     if isinstance(value, list):
         for v in value:
@@ -151,33 +206,299 @@ def _collect_numbers_from_value(value: Any, out: set[float]) -> None:
             _collect_numbers_from_value(v, out)
 
 
-def _allowed_numbers_for_item(item: dict[str, Any]) -> set[float]:
-    nums: set[float] = set()
-    for k, v in item.items():
-        if k in {"citation_tag", "entity_name", "id", "Publication.id", "FacultyProfile.id", "Department.id", "PublicationAuthor.id", "shared_publication_ids", "approved_publication_ids"}:
-            continue
-        _collect_numbers_from_value(v, nums)
-    return nums
+def _item_dates(item: dict[str, Any]) -> set[str]:
+    dates: set[str] = set()
+    for key in ("Publication.publication_date", "publication_date"):
+        val = item.get(key)
+        if isinstance(val, str) and _ISO_DATE_RE.fullmatch(val.strip()):
+            dates.add(val.strip())
+    return dates
+
+
+def _item_numeric_buckets(item: dict[str, Any], bundle: EvidenceBundle) -> dict[str, set[float]]:
+    """Build field-typed numeric allowlists for a single evidence item (never flattened together)."""
+    buckets: dict[str, set[float]] = {
+        "raw_count": set(),
+        "approved_count": set(),
+        "agreed_rel_count": set(),
+        "hop_distance": set(),
+        "rank": set(),
+        "author_position": set(),
+        "year": set(),
+        "group_key": set(),
+        "group_value": set(),
+    }
+    _add_if_num(item.get("raw_count"), buckets["raw_count"])
+    _add_if_num(item.get("approved_count"), buckets["approved_count"])
+    if (
+        "raw_count" in item
+        and "approved_count" in item
+        and isinstance(item.get("raw_count"), (int, float))
+        and isinstance(item.get("approved_count"), (int, float))
+        and not isinstance(item.get("raw_count"), bool)
+        and not isinstance(item.get("approved_count"), bool)
+        and float(item["raw_count"]) == float(item["approved_count"])
+    ):
+        buckets["agreed_rel_count"].add(float(item["raw_count"]))
+    _add_if_num(item.get("hop_distance"), buckets["hop_distance"])
+    _add_if_num(item.get("rank"), buckets["rank"])
+    _add_if_num(item.get("PublicationAuthor.author_position"), buckets["author_position"])
+    _add_if_num(item.get("author_position"), buckets["author_position"])
+    _add_if_num(item.get("Publication.publication_year"), buckets["year"])
+    _add_if_num(item.get("publication_year"), buckets["year"])
+    for d in _item_dates(item):
+        buckets["year"].add(float(int(d[:4])))
+
+    if bundle.result_type == "GroupedResult":
+        group_keys = set(bundle.group_by_fields)
+        group_bare = {g.split(".", 1)[1] if "." in g else g for g in group_keys}
+        for k, v in item.items():
+            if k in {"citation_tag", "entity_name", "id"}:
+                continue
+            bare = k.split(".", 1)[1] if "." in k else k
+            if k in group_keys or bare in group_bare:
+                _add_if_num(v, buckets["group_key"])
+                if bare == "publication_year":
+                    _add_if_num(v, buckets["year"])
+            else:
+                _add_if_num(v, buckets["group_value"])
+    return buckets
+
+
+def _merge_buckets(items: list[dict[str, Any]], bundle: EvidenceBundle) -> dict[str, set[float]]:
+    merged: dict[str, set[float]] = {
+        "raw_count": set(),
+        "approved_count": set(),
+        "agreed_rel_count": set(),
+        "hop_distance": set(),
+        "rank": set(),
+        "author_position": set(),
+        "year": set(),
+        "group_key": set(),
+        "group_value": set(),
+    }
+    for it in items:
+        cur = _item_numeric_buckets(it, bundle)
+        for k, vals in cur.items():
+            merged[k].update(vals)
+    return merged
 
 
 def _bundle_summary_numbers(bundle: EvidenceBundle) -> set[float]:
-    """Numbers valid ONLY for citation-free repository/aggregate summary or limitation statements."""
+    """Numbers valid ONLY for citation-free aggregate/scalar/comparison results."""
     nums: set[float] = set()
-    for val in (
-        bundle.total_count,
-        bundle.requested_count,
-        bundle.actual_count,
-        len(bundle.items),
-        bundle.omitted_row_count if bundle.evidence_truncated else None,
-        bundle.scalar_display if isinstance(bundle.scalar_display, (int, float)) else None,
-    ):
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            nums.add(float(val))
-    if isinstance(bundle.comparison, dict):
+    if bundle.result_type in {"AggregateResult", "ScalarResult"}:
+        _add_if_num(bundle.scalar_display, nums)
+        return nums
+    if bundle.result_type == "ComparisonResult" and isinstance(bundle.comparison, dict):
         for k in ("left", "right", "value", "raw_value"):
             _collect_numbers_from_value(bundle.comparison.get(k), nums)
+        return nums
+    return nums
+
+
+def _bundle_retrieved_count_numbers(bundle: EvidenceBundle, cited_items: list[dict[str, Any]]) -> set[float]:
+    nums: set[float] = set()
+    if cited_items:
+        nums.add(float(len(cited_items)))
+    else:
+        nums.add(float(len(bundle.items)))
+        _add_if_num(bundle.total_count, nums)
+        _add_if_num(bundle.actual_count, nums)
+    return nums
+
+
+def _bundle_completeness_numbers(bundle: EvidenceBundle) -> set[float]:
+    nums: set[float] = set()
     _collect_numbers_from_value(bundle.completeness, nums)
     return nums
+
+
+def _classify_numeric_cue(
+    sent: str,
+    start: int,
+    end: int,
+    val: float,
+    bundle: EvidenceBundle,
+) -> str:
+    """Classify the semantic evidence field referenced by a number at `[start, end)`."""
+    left_raw = sent[max(0, start - 36):start]
+    left_parts = _NUMERIC_CUE_LEFT_STOP_RE.split(left_raw)
+    left = left_parts[-1] if left_parts else left_raw
+
+    right_raw = sent[end:min(len(sent), end + 36)]
+    right_parts = _NUMERIC_CUE_RIGHT_STOP_RE.split(right_raw)
+    right = right_parts[0] if right_parts else right_raw
+
+    if _RAW_RIGHT_RE.search(right) or _RAW_LEFT_RE.search(left):
+        return "raw_count"
+    if _APPROVED_RIGHT_RE.search(right) or _APPROVED_LEFT_RE.search(left):
+        return "approved_count"
+    if _HOP_RIGHT_RE.search(right) or _HOP_LEFT_RE.search(left):
+        return "hop_distance"
+    if _AUTHOR_POS_LEFT_RE.search(left) or _AUTHOR_POS_RIGHT_RE.search(right):
+        return "author_position"
+    if _POSITION_LEFT_RE.search(left):
+        return "rank" if bundle.result_type == "RankedResult" else "author_position"
+    if _RANK_LEFT_RE.search(left) or _RANK_RIGHT_RE.search(right):
+        return "rank"
+    if _TOP_LEFT_RE.search(left):
+        return "requested_top"
+    if _OMITTED_RIGHT_RE.search(right) or _OMITTED_LEFT_RE.search(left):
+        return "omitted_count"
+    if _COMPLETENESS_RIGHT_RE.search(right) or _COMPLETENESS_LEFT_RE.search(left):
+        return "completeness"
+    is_int_year = 1900 <= val <= 2100 and abs(val - round(val)) == 0
+    if is_int_year and not _COUNT_NOUN_RIGHT_RE.search(right):
+        if _YEAR_LEFT_RE.search(left) or _YEAR_RIGHT_RE.search(right) or (
+            left_raw.rstrip().endswith("(") and right_raw.lstrip().startswith(")")
+        ):
+            return "year"
+    if _RETRIEVED_LEFT_RE.search(left) and _COUNT_NOUN_RIGHT_RE.search(right):
+        return "retrieved_count"
+    return "generic_count"
+
+
+def _validate_sentence_numbers(
+    sent: str,
+    *,
+    cited_items: list[dict[str, Any]],
+    valid_seg_tags: list[str],
+    bundle: EvidenceBundle,
+    summary_nums: set[float],
+    is_limitation: bool,
+) -> tuple[str | None, str | None]:
+    """Validate ISO dates, completeness fractions, and field-typed numbers inside one sentence."""
+    # 1. Validate full ISO dates (YYYY-MM-DD) directly so month/day never leak as counts.
+    date_pool_items = cited_items if (cited_items or bundle.citations) else bundle.items
+    allowed_dates: set[str] = set()
+    for it in date_pool_items:
+        allowed_dates.update(_item_dates(it))
+
+    def _check_iso(match: re.Match[str]) -> str:
+        if match.group(1) not in allowed_dates:
+            if not valid_seg_tags and bundle.citations and not is_limitation:
+                raise _NumericCheckError("missing_citation", f"Uncited factual claim contains date '{match.group(1)}'.")
+            raise _NumericCheckError("unsupported_number", f"Date '{match.group(1)}' is not supported by the cited evidence record(s).")
+        return " [DATE] "
+
+    try:
+        scrubbed = _ISO_DATE_RE.sub(_check_iso, sent)
+    except _NumericCheckError as exc:
+        return exc.code, exc.message
+
+    # 2. Validate explicit completeness fractions (e.g. "1/2 matching publications").
+    pd_comp = bundle.completeness.get("publication_date") if isinstance(bundle.completeness, dict) else None
+
+    def _check_fraction(match: re.Match[str]) -> str:
+        num = int(match.group(1))
+        den = int(match.group(2))
+        if isinstance(pd_comp, dict) and pd_comp.get("available") == num and pd_comp.get("total") == den:
+            return " [FRACTION] "
+        raise _NumericCheckError(
+            "unsupported_number",
+            f"Fraction '{match.group(0).strip()}' does not match completeness metadata.",
+        )
+
+    try:
+        scrubbed = _COMPLETENESS_FRACTION_RE.sub(_check_fraction, scrubbed)
+    except _NumericCheckError as exc:
+        return exc.code, exc.message
+
+    # 3. Validate each remaining numeric token against its semantic evidence bucket only.
+    if cited_items:
+        buckets = _merge_buckets(cited_items, bundle)
+    elif bundle.result_type == "GroupedResult":
+        grp_matches = _matching_group_items(bundle, scrubbed)
+        buckets = _merge_buckets(grp_matches, bundle) if grp_matches else {}
+    else:
+        buckets = {}
+
+    comp_nums = _bundle_completeness_numbers(bundle)
+    retrieved_nums = _bundle_retrieved_count_numbers(bundle, cited_items)
+
+    for nm in _NUMBER_RE.finditer(scrubbed):
+        raw_num = nm.group(1).replace(",", "")
+        is_pct = nm.group(2) == "%"
+        try:
+            val = float(raw_num)
+        except ValueError:
+            continue
+        cue = _classify_numeric_cue(scrubbed, nm.start(), nm.end(), val, bundle)
+        allowed: set[float] = set()
+        if cue == "raw_count":
+            allowed = buckets.get("raw_count", set())
+        elif cue == "approved_count":
+            allowed = buckets.get("approved_count", set())
+        elif cue == "hop_distance":
+            allowed = buckets.get("hop_distance", set())
+        elif cue == "author_position":
+            allowed = buckets.get("author_position", set())
+        elif cue == "rank":
+            allowed = buckets.get("rank", set())
+        elif cue == "requested_top":
+            if bundle.result_type == "RankedResult" and bundle.requested_count is not None:
+                allowed = {float(bundle.requested_count)}
+        elif cue == "omitted_count":
+            if bundle.evidence_truncated:
+                allowed = {float(bundle.omitted_row_count)}
+        elif cue == "completeness":
+            allowed = comp_nums
+        elif cue == "year":
+            if cited_items:
+                allowed = buckets.get("year", set())
+            elif bundle.result_type == "GroupedResult":
+                allowed = buckets.get("year", set()) | buckets.get("group_key", set())
+            else:
+                allowed = set(summary_nums)
+        elif cue == "retrieved_count":
+            if cited_items:
+                # Never validate a RelationshipSet claim's entity count with len(cited_items).
+                if bundle.result_type != "RelationshipSet":
+                    allowed = {float(len(cited_items))}
+                else:
+                    allowed = buckets.get("agreed_rel_count", set())
+            elif bundle.result_type in {"AggregateResult", "ScalarResult", "ComparisonResult"}:
+                allowed = set(summary_nums)
+            elif bundle.result_type == "GroupedResult":
+                allowed = buckets.get("group_value", set()) if buckets else retrieved_nums
+            else:
+                allowed = retrieved_nums
+        else:
+            # Generic / unqualified numeric claim: strict bucket lookup (no year/rank/hop/len leaks).
+            if cited_items:
+                if bundle.result_type == "RelationshipSet":
+                    allowed = buckets.get("agreed_rel_count", set())
+                elif is_limitation:
+                    allowed = comp_nums | ({float(bundle.omitted_row_count)} if bundle.evidence_truncated else set())
+                else:
+                    allowed = set()
+            elif bundle.result_type == "GroupedResult":
+                allowed = buckets.get("group_value", set())
+            elif bundle.result_type in {"AggregateResult", "ScalarResult", "ComparisonResult"}:
+                allowed = set(summary_nums)
+            elif is_limitation:
+                allowed = comp_nums | ({float(bundle.omitted_row_count)} if bundle.evidence_truncated else set())
+            else:
+                allowed = set()
+
+        if not _number_matches_allowed(val, is_pct, allowed):
+            if (
+                not valid_seg_tags
+                and bundle.citations
+                and not is_limitation
+                and bundle.result_type not in {"AggregateResult", "ScalarResult", "ComparisonResult", "GroupedResult"}
+            ):
+                return "missing_citation", f"Uncited factual claim contains unsupported value '{nm.group(0).strip()}'."
+            return "unsupported_number", f"Numeric value '{nm.group(0).strip()}' is not supported by the cited evidence field(s)."
+    return None, None
+
+
+class _NumericCheckError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
 
 
 def _matching_group_items(bundle: EvidenceBundle, sentence: str) -> list[dict[str, Any]]:
@@ -500,8 +821,12 @@ def _verify_segment_unit(
 ) -> tuple[str | None, list[dict[str, Any]], bool]:
     """Verify one answer segment (or `limitations_note`) with strict scoping and per-sentence negation."""
     issues: list[dict[str, Any]] = []
-    quote_masked = _mask_quotes(text, bundle.quoted_literals)
-    inline_tags = _TAG_RE.findall(quote_masked)
+    # Mask double-quoted titles first (preserving entity labels and inline tags for sentence scoping).
+    title_masked = _mask_quotes(text, ())
+    # Also respect verbatim evidence literals when extracting inline tags so an unquoted title
+    # containing "[P99]" never creates a fake citation error.
+    literal_masked = _mask_quotes(text, bundle.quoted_literals)
+    inline_tags = _TAG_RE.findall(literal_masked)
     all_tags = list(dict.fromkeys(inline_tags + list_tags))
 
     # 1. Citation validation (never allow unknown tags or suggestions as fact).
@@ -530,8 +855,9 @@ def _verify_segment_unit(
         ))
         for bad in invalid_seg_tags:
             text = text.replace(f"[{bad}]", "").strip()
+            title_masked = title_masked.replace(f"[{bad}]", "").strip()
 
-    if bundle.suggestions_count > 0 and re.search(r"\[\s*S\d+\s*\]", text):
+    if bundle.suggestions_count > 0 and re.search(r"\[\s*S\d+\s*\]", literal_masked):
         issues.append(_issue(
             "suggestion_cited_as_fact",
             "core",
@@ -540,9 +866,15 @@ def _verify_segment_unit(
         ))
         return None, issues, True
 
-    # 1b. Semantic missing-citation enforcement when factual citation records exist.
-    mentioned_tags = _mentioned_citation_tags(bundle, text) if bundle.citations else []
-    if not valid_seg_tags and bundle.citations:
+    # 1b. Split into sentences keeping inline tags and entity labels aligned per sentence.
+    raw_sentences = _split_sentences(title_masked) or [title_masked]
+    is_single_sentence = len(raw_sentences) == 1
+    valid_inline_tags = [t for t in inline_tags if t in valid_tags]
+    has_any_inline_tag = bool(valid_inline_tags)
+
+    # Single coherent uncited claim mentioning exactly one record -> auto-attach deterministically.
+    if is_single_sentence and not valid_seg_tags and bundle.citations:
+        mentioned_tags = _mentioned_citation_tags(bundle, title_masked)
         if len(mentioned_tags) == 1:
             valid_seg_tags = [mentioned_tags[0]]
             issues.append(_issue(
@@ -560,93 +892,63 @@ def _verify_segment_unit(
             ))
             return None, issues, True
 
-    cited_items = _items_for_tags(bundle, valid_seg_tags) if valid_seg_tags else []
+    # 2. Verify each sentence with strictly sentence-local citation scope.
+    for raw_sent in raw_sentences:
+        sent_literal_masked = _mask_quotes(raw_sent, bundle.quoted_literals)
+        sent_inline_tags = list(dict.fromkeys(t for t in _TAG_RE.findall(sent_literal_masked) if t in valid_tags))
+        sent_mentioned = _mentioned_citation_tags(bundle, raw_sent) if bundle.citations else []
 
-    # 2. Entity-association check: reject any record label NOT covered by valid_seg_tags.
-    if valid_seg_tags and len(bundle.citations) > 1:
-        covered_labels = {
-            str(bundle.citation_map[t]["label"]).lower() for t in valid_seg_tags if t in bundle.citation_map
-        }
-        text_lower = text.lower()
-        for other_tag, other_cit in bundle.citation_map.items():
-            if other_tag in valid_seg_tags:
-                continue
-            other_lbl = str(other_cit["label"]).lower()
-            if len(other_lbl) >= 6 and other_lbl not in covered_labels and other_lbl in text_lower:
-                issues.append(_issue(
-                    "entity_citation_mismatch",
-                    "core",
-                    f"Segment referenced '{other_cit['label']}' without citing [{other_tag}].",
-                    idx,
-                ))
-                return None, issues, True
-
-    # 3. Mask tags and split into sentences so negation and group scoping stay strictly local.
-    masked_full = _TAG_RE.sub(" ", quote_masked)
-    sentences = _split_sentences(masked_full) or [masked_full]
-
-    for sent in sentences:
-        if cited_items:
-            seg_allowed: set[float] = {float(len(cited_items))}
-            for ci in cited_items:
-                seg_allowed.update(_allowed_numbers_for_item(ci))
-            if bundle.evidence_truncated:
-                seg_allowed.add(float(bundle.omitted_row_count))
-            if bundle.result_type == "RankedResult" and bundle.requested_count is not None:
-                seg_allowed.add(float(bundle.requested_count))
-            if is_limitation:
-                _collect_numbers_from_value(bundle.completeness, seg_allowed)
-        elif bundle.result_type == "GroupedResult":
-            grp_matches = _matching_group_items(bundle, sent)
-            if grp_matches:
-                seg_allowed = set()
-                for gi in grp_matches:
-                    seg_allowed.update(_allowed_numbers_for_item(gi))
-            else:
-                seg_allowed = set(summary_nums)
+        if is_single_sentence:
+            sent_tags = list(valid_seg_tags)
+        elif sent_inline_tags:
+            # Inline tag(s) in this sentence scope ONLY this sentence.
+            sent_tags = sent_inline_tags
+        elif has_any_inline_tag:
+            # Another sentence carried inline tag(s): NEVER broadcast them onto an uncited sentence.
+            sent_tags = []
+        elif valid_seg_tags and sent_mentioned and set(sent_mentioned).issubset(set(valid_seg_tags)):
+            # Structured citations array with no inline tags anywhere: scope to the mentioned entity tag(s).
+            sent_tags = list(dict.fromkeys(sent_mentioned))
         else:
-            seg_allowed = set(summary_nums)
+            sent_tags = []
 
-        for nm in _NUMBER_RE.finditer(sent):
-            raw_num = nm.group(1).replace(",", "")
-            is_pct = nm.group(2) == "%"
-            try:
-                val = float(raw_num)
-            except ValueError:
-                continue
-            if not _number_matches_allowed(val, is_pct, seg_allowed):
-                if (
-                    not valid_seg_tags
-                    and bundle.citations
-                    and not is_limitation
-                    and bundle.result_type not in {"AggregateResult", "ScalarResult", "ComparisonResult", "GroupedResult"}
-                ):
-                    issues.append(_issue(
-                        "missing_citation",
-                        "core",
-                        f"Uncited factual claim contains unsupported value '{nm.group(0).strip()}'.",
-                        idx,
-                    ))
-                else:
-                    issues.append(_issue(
-                        "unsupported_number",
-                        "core",
-                        f"Numeric value '{nm.group(0).strip()}' is not supported by the cited evidence record(s).",
-                        idx,
-                    ))
-                return None, issues, True
+        # Reject an uncited sentence that names record(s) when factual citations exist.
+        if not sent_tags and bundle.citations and sent_mentioned:
+            issues.append(_issue(
+                "missing_citation",
+                "core",
+                "Sentence referenced record(s) without its own citation tag.",
+                idx,
+            ))
+            return None, issues, True
 
-        for m in _UNSUPPORTED_METRIC_RE.finditer(sent):
-            if not _is_negated_locally(sent, m.start(), m.end()):
-                if re.search(r"\d", sent[max(0, m.start() - 20):min(len(sent), m.end() + 25)]):
+        # Entity-association check strictly inside THIS sentence's citation set.
+        if sent_tags and len(bundle.citations) > 1:
+            covered_labels = {
+                str(bundle.citation_map[t]["label"]).lower() for t in sent_tags if t in bundle.citation_map
+            }
+            sent_lower = raw_sent.lower()
+            for other_tag, other_cit in bundle.citation_map.items():
+                if other_tag in sent_tags:
+                    continue
+                other_lbl = str(other_cit["label"]).lower()
+                if len(other_lbl) >= 6 and other_lbl not in covered_labels and other_lbl in sent_lower:
                     issues.append(_issue(
-                        "unsupported_metric_claim",
+                        "entity_citation_mismatch",
                         "core",
-                        "Claimed a value for an unsupported metric (such as h-index, citation count, or impact factor).",
+                        f"Segment referenced '{other_cit['label']}' without citing [{other_tag}].",
                         idx,
                     ))
                     return None, issues, True
 
+        cited_items = _items_for_tags(bundle, sent_tags) if sent_tags else []
+        sent = _TAG_RE.sub(" ", sent_literal_masked).strip()
+        if not sent:
+            continue
+
+        # Evaluate negation-sensitive semantic assertions strictly inside each contrastive clause
+        # so negation in one clause cannot suppress an independent positive claim in another.
+        clauses = _split_clauses(sent)
         scope_items = cited_items or bundle.items
         has_unverified_assoc = any(
             it.get("is_ambiguous_faculty_match")
@@ -654,86 +956,114 @@ def _verify_segment_unit(
             or (it.get("approved_count") == 0 and (it.get("raw_count") or 0) > 0)
             for it in scope_items
         )
-        if has_unverified_assoc:
-            for m in _APPROVED_CLAIM_RE.finditer(sent):
-                if not _is_negated_locally(sent, m.start(), m.end()):
-                    issues.append(_issue(
-                        "approval_semantics_contradiction",
-                        "core",
-                        "Described a raw or ambiguous match as an approved/confirmed DDU faculty association.",
-                        idx,
-                    ))
-                    return None, issues, True
-
-        if any(it.get("hop_distance") == 2 for it in scope_items):
-            for m in _DIRECT_COAUTHOR_RE.finditer(sent):
-                if not _is_negated_locally(sent, m.start(), m.end()):
-                    issues.append(_issue(
-                        "hop_distance_contradiction",
-                        "core",
-                        "Described a 2-hop relationship as a direct co-authorship.",
-                        idx,
-                    ))
-                    return None, issues, True
-
-        if bundle.flags.get("missing_research_interests") or any(
+        has_hop2 = any(it.get("hop_distance") == 2 for it in scope_items)
+        has_missing_ri = bool(bundle.flags.get("missing_research_interests")) or any(
             it.get("entity_name") == "FacultyProfile"
             and not it.get("FacultyProfile.research_interests")
             and not it.get("research_interests")
             for it in scope_items
-        ):
-            for m in _NO_EXPERTISE_RE.finditer(sent):
-                if not _is_negated_locally(sent, m.start(), m.end()):
-                    issues.append(_issue(
-                        "missing_data_negative_claim",
-                        "core",
-                        "Interpreted missing research interests as absence of expertise.",
-                        idx,
-                    ))
-                    return None, issues, True
-
-        if bundle.flags.get("total_count_is_lower_bound"):
-            for m in _EXACT_TOTAL_RE.finditer(sent):
-                if not _is_negated_locally(sent, m.start(), m.end()):
-                    issues.append(_issue(
-                        "lower_bound_claimed_exact",
-                        "core",
-                        "Described a lower-bound total as an exact count.",
-                        idx,
-                    ))
-                    return None, issues, True
-
-        if (
+        )
+        has_truncated = bool(
             bundle.evidence_truncated
             or bundle.flags.get("shared_pub_ids_capped")
             or bundle.flags.get("scan_incomplete")
-        ):
-            for m in _COMPLETE_LIST_RE.finditer(sent):
-                if not _is_negated_locally(sent, m.start(), m.end()):
-                    issues.append(_issue(
-                        "truncated_claimed_complete",
-                        "core",
-                        "Described a truncated, capped, or incomplete result as a complete list.",
-                        idx,
-                    ))
+        )
+
+        for clause in clauses:
+            for m in _UNSUPPORTED_METRIC_RE.finditer(clause):
+                if not _is_negated_locally(clause, m.start(), m.end()):
+                    if re.search(r"\d", clause[max(0, m.start() - 20):min(len(clause), m.end() + 25)]):
+                        issues.append(_issue(
+                            "unsupported_metric_claim",
+                            "core",
+                            "Claimed a value for an unsupported metric (such as h-index, citation count, or impact factor).",
+                            idx,
+                        ))
+                        return None, issues, True
+
+            if has_unverified_assoc:
+                for m in _APPROVED_CLAIM_RE.finditer(clause):
+                    if not _is_negated_locally(clause, m.start(), m.end()):
+                        issues.append(_issue(
+                            "approval_semantics_contradiction",
+                            "core",
+                            "Described a raw or ambiguous match as an approved/confirmed DDU faculty association.",
+                            idx,
+                        ))
+                        return None, issues, True
+
+            if has_hop2:
+                for m in _DIRECT_COAUTHOR_RE.finditer(clause):
+                    if not _is_negated_locally(clause, m.start(), m.end()):
+                        issues.append(_issue(
+                            "hop_distance_contradiction",
+                            "core",
+                            "Described a 2-hop relationship as a direct co-authorship.",
+                            idx,
+                        ))
+                        return None, issues, True
+
+            if has_missing_ri:
+                for m in _NO_EXPERTISE_RE.finditer(clause):
+                    if not _is_negated_locally(clause, m.start(), m.end()):
+                        issues.append(_issue(
+                            "missing_data_negative_claim",
+                            "core",
+                            "Interpreted missing research interests as absence of expertise.",
+                            idx,
+                        ))
+                        return None, issues, True
+
+            if bundle.flags.get("total_count_is_lower_bound"):
+                for m in _EXACT_TOTAL_RE.finditer(clause):
+                    if not _is_negated_locally(clause, m.start(), m.end()):
+                        issues.append(_issue(
+                            "lower_bound_claimed_exact",
+                            "core",
+                            "Described a lower-bound total as an exact count.",
+                            idx,
+                        ))
+                        return None, issues, True
+
+            if has_truncated:
+                for m in _COMPLETE_LIST_RE.finditer(clause):
+                    if not _is_negated_locally(clause, m.start(), m.end()):
+                        issues.append(_issue(
+                            "truncated_claimed_complete",
+                            "core",
+                            "Described a truncated, capped, or incomplete result as a complete list.",
+                            idx,
+                        ))
+                        return None, issues, True
+
+            if bundle.has_null_numeric_value:
+                for m in _ZERO_AGG_RE.finditer(clause):
+                    if not _is_negated_locally(clause, m.start(), m.end()):
+                        issues.append(_issue(
+                            "null_aggregate_claimed_zero",
+                            "core",
+                            "Stated zero for an undefined/null numeric aggregate (must be N/A).",
+                            idx,
+                        ))
+                        return None, issues, True
+
+            if bundle.result_type == "ComparisonResult" and isinstance(bundle.comparison, dict):
+                comp_err = _check_comparison_direction(clause, bundle.comparison)
+                if comp_err:
+                    issues.append(_issue("comparison_direction_contradiction", "core", comp_err, idx))
                     return None, issues, True
 
-        if bundle.has_null_numeric_value:
-            for m in _ZERO_AGG_RE.finditer(sent):
-                if not _is_negated_locally(sent, m.start(), m.end()):
-                    issues.append(_issue(
-                        "null_aggregate_claimed_zero",
-                        "core",
-                        "Stated zero for an undefined/null numeric aggregate (must be N/A).",
-                        idx,
-                    ))
-                    return None, issues, True
-
-        if bundle.result_type == "ComparisonResult" and isinstance(bundle.comparison, dict):
-            comp_err = _check_comparison_direction(sent, bundle.comparison)
-            if comp_err:
-                issues.append(_issue("comparison_direction_contradiction", "core", comp_err, idx))
-                return None, issues, True
+        num_err_code, num_err_msg = _validate_sentence_numbers(
+            sent,
+            cited_items=cited_items,
+            valid_seg_tags=sent_tags,
+            bundle=bundle,
+            summary_nums=summary_nums,
+            is_limitation=is_limitation,
+        )
+        if num_err_code is not None:
+            issues.append(_issue(num_err_code, "core", num_err_msg or "Unsupported numeric claim.", idx))
+            return None, issues, True
 
         if bundle.result_type == "RankedResult" and cited_items:
             rank_err = _check_ranking_positions(sent, cited_items)

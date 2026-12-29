@@ -763,3 +763,646 @@ class TestQA5AnswerGenerator(SimpleTestCase):
                 self.assertEqual(ver.verification_status, "not_applicable", msg=ask["status"])
                 self.assertEqual(warns, [], msg=ask["status"])
         mock_chat.assert_not_called()
+
+
+class TestQA5CorrectnessIIRegressions(SimpleTestCase):
+    """Regression suite for QA-5 Correctness II (Findings A, B, and C)."""
+
+    def _rel_bundle(self):
+        ask = _base_ask(
+            result_type="RelationshipSet",
+            data={
+                "entity_name": "FacultyProfile",
+                "rows": [
+                    {
+                        "FacultyProfile.id": FAC_1,
+                        "FacultyProfile.full_name": "Dr. Alice Patel",
+                        "raw_count": 3,
+                        "approved_count": 0,
+                        "hop_distance": 1,
+                        "match_kind": "raw_name_match",
+                    },
+                    {
+                        "FacultyProfile.id": FAC_2,
+                        "FacultyProfile.full_name": "Dr. Bob Shah",
+                        "raw_count": 8,
+                        "approved_count": 8,
+                        "hop_distance": 1,
+                    },
+                ],
+                "total_count": 2,
+            },
+        )
+        return ask, build_evidence_bundle(ask)
+
+    def test_finding_a_metric_aware_numeric_validation(self):
+        ask, b_rel = self._rel_bundle()
+        # Cross-field & len(cited_items) leaks on [F1] (raw_count=3, approved_count=0, hop_distance=1)
+        for bad_text in (
+            "Dr. Alice Patel has 1 approved publication [F1].",
+            "Dr. Alice Patel has 3 approved publications [F1].",
+            "Dr. Alice Patel has 0 raw matches [F1].",
+            "Dr. Alice Patel has 1 publication [F1].",
+            "Dr. Alice Patel has 8 approved associations [F1].",
+        ):
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": bad_text, "citations": ["F1"]}]},
+                bundle=b_rel,
+                ask_body=ask,
+            )
+            self.assertEqual(res.verification_status, "fallback_deterministic", msg=bad_text)
+            self.assertTrue(any(i["code"] == "unsupported_number" for i in res.issues), msg=f"{bad_text}: {res.issues}")
+
+        # Positive controls on [F1]
+        for good_text in (
+            "Dr. Alice Patel has 3 raw matches (not approved) [F1].",
+            "Dr. Alice Patel has 0 approved associations [F1].",
+            "Dr. Alice Patel is a 1-hop connection with 3 raw matches [F1].",
+        ):
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": good_text, "citations": ["F1"]}]},
+                bundle=b_rel,
+                ask_body=ask,
+            )
+            self.assertEqual(res.verification_status, "verified", msg=good_text)
+
+        # Publication year / date parts must NOT validate publication count
+        ask_pub = _base_ask(
+            result_type="EntitySet",
+            data={
+                "entity_name": "Publication",
+                "rows": [
+                    {
+                        "Publication.id": PUB_1,
+                        "Publication.title": "Verified Compilers",
+                        "Publication.publication_year": 2025,
+                        "Publication.publication_date": "2025-05-10",
+                    }
+                ],
+                "total_count": 1,
+            },
+        )
+        b_pub = build_evidence_bundle(ask_pub)
+        for bad_text in (
+            "Found 2025 publications [P1].",
+            "There are 5 publications [P1].",
+            "There are 10 matching papers [P1].",
+        ):
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": bad_text, "citations": ["P1"]}]},
+                bundle=b_pub,
+                ask_body=ask_pub,
+            )
+            self.assertEqual(res.verification_status, "fallback_deterministic", msg=bad_text)
+
+        for good_text in (
+            "Found 1 publication from 2025 [P1].",
+            "Found 1 matching publication published on 2025-05-10 [P1].",
+            "Published in 2025 [P1].",
+        ):
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": good_text, "citations": ["P1"]}]},
+                bundle=b_pub,
+                ask_body=ask_pub,
+            )
+            self.assertEqual(res.verification_status, "verified", msg=good_text)
+
+        # Rank must NOT validate a count
+        ask_rank = _base_ask(
+            result_type="RankedResult",
+            data={
+                "entity_name": "Publication",
+                "rows": [
+                    {"Publication.id": PUB_1, "Publication.title": "Alpha", "rank": 2, "Publication.publication_year": 2026},
+                ],
+                "total_count": 5,
+            },
+            provenance={
+                "operation_id": "n1",
+                "operation_type": "rank",
+                "result_type": "RankedResult",
+                "status": "OK",
+                "requested_count": 5,
+                "actual_count": 1,
+                "notes": [],
+            },
+        )
+        b_rank = build_evidence_bundle(ask_rank)
+        bad_rank_cnt = verify_generated_answer(
+            raw_output={"segments": [{"text": "Alpha has 2 publications [P1].", "citations": ["P1"]}]},
+            bundle=b_rank,
+            ask_body=ask_rank,
+        )
+        self.assertEqual(bad_rank_cnt.verification_status, "fallback_deterministic")
+        good_rank = verify_generated_answer(
+            raw_output={"segments": [{"text": "Alpha is ranked 2 (2026) [P1].", "citations": ["P1"]}]},
+            bundle=b_rank,
+            ask_body=ask_rank,
+        )
+        self.assertEqual(good_rank.verification_status, "verified")
+
+        # Author position must NOT validate a count
+        ask_auth = _base_ask(
+            result_type="EntitySet",
+            data={
+                "entity_name": "PublicationAuthor",
+                "rows": [
+                    {
+                        "PublicationAuthor.id": AUTH_1,
+                        "PublicationAuthor.publication_id": PUB_1,
+                        "PublicationAuthor.author_name": "Alice Patel",
+                        "PublicationAuthor.author_position": 3,
+                    }
+                ],
+                "total_count": 1,
+            },
+        )
+        b_auth = build_evidence_bundle(ask_auth)
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Alice Patel has 3 publications [A1].", "citations": ["A1"]}]},
+                bundle=b_auth,
+                ask_body=ask_auth,
+            ).verification_status,
+            "fallback_deterministic",
+        )
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Alice Patel is at author position 3 [A1].", "citations": ["A1"]}]},
+                bundle=b_auth,
+                ask_body=ask_auth,
+            ).verification_status,
+            "verified",
+        )
+
+        # GroupedResult group key (2025) must NOT validate count (4)
+        ask_grp_yr = _base_ask(
+            result_type="GroupedResult",
+            data={
+                "group_by_fields": ["publication_year"],
+                "rows": [
+                    {"publication_year": 2025, "count": 4},
+                    {"publication_year": 2024, "count": 2},
+                ],
+                "total_count": 2,
+            },
+        )
+        b_grp_yr = build_evidence_bundle(ask_grp_yr)
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "For 2025, there are 2025 publications.", "citations": []}]},
+                bundle=b_grp_yr,
+                ask_body=ask_grp_yr,
+            ).verification_status,
+            "fallback_deterministic",
+        )
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "For 2025, there are 4 publications.", "citations": []}]},
+                bundle=b_grp_yr,
+                ask_body=ask_grp_yr,
+            ).verification_status,
+            "verified",
+        )
+
+        # Wrong ISO date and swapped completeness fraction must fail
+        bad_iso = verify_generated_answer(
+            raw_output={"segments": [{"text": "Published on 2025-05-11 [P1].", "citations": ["P1"]}]},
+            bundle=b_pub,
+            ask_body=ask_pub,
+        )
+        self.assertEqual(bad_iso.verification_status, "fallback_deterministic")
+        self.assertTrue(any(i["code"] == "unsupported_number" for i in bad_iso.issues))
+
+        ask_comp_meta = _base_ask(
+            result_type="EntitySet",
+            data={
+                "entity_name": "Publication",
+                "rows": [
+                    {"Publication.id": PUB_1, "Publication.title": "A", "Publication.publication_year": 2025},
+                    {"Publication.id": PUB_2, "Publication.title": "B", "Publication.publication_year": 2025},
+                ],
+                "completeness": {"publication_date": {"available": 1, "total": 2, "missing": 1}},
+                "total_count": 2,
+            },
+        )
+        b_comp_meta = build_evidence_bundle(ask_comp_meta)
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Found 2 matching publications.", "citations": []}], "limitations_note": "Exact publication dates are recorded for 2/1 matching publications."},
+                bundle=b_comp_meta,
+                ask_body=ask_comp_meta,
+            ).verification_status,
+            "fallback_deterministic",
+        )
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Found 2 matching publications.", "citations": []}], "limitations_note": "Exact publication dates are recorded for 1/2 matching publications."},
+                bundle=b_comp_meta,
+                ask_body=ask_comp_meta,
+            ).verification_status,
+            "verified",
+        )
+
+        # AggregateResult total_count=1 must NOT leak as the aggregate scalar (14)
+        ask_agg = _base_ask(result_type="AggregateResult", data={"scalar_value": 14, "total_count": 1})
+        b_agg = build_evidence_bundle(ask_agg)
+        bad_agg = verify_generated_answer(
+            raw_output={"segments": [{"text": "There is 1 unique publication.", "citations": []}]},
+            bundle=b_agg,
+            ask_body=ask_agg,
+        )
+        self.assertEqual(bad_agg.verification_status, "fallback_deterministic")
+        self.assertTrue(any(i["code"] == "unsupported_number" for i in bad_agg.issues))
+
+        # ScalarResult positive and negative controls
+        ask_scalar = _base_ask(result_type="ScalarResult", data={"scalar_value": 2.5, "total_count": 1})
+        b_scalar = build_evidence_bundle(ask_scalar)
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "The computed average is 2.5.", "citations": []}]},
+                bundle=b_scalar,
+                ask_body=ask_scalar,
+            ).verification_status,
+            "verified",
+        )
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "The computed average is 1.0.", "citations": []}]},
+                bundle=b_scalar,
+                ask_body=ask_scalar,
+            ).verification_status,
+            "fallback_deterministic",
+        )
+
+    def test_finding_b_claim_local_negation(self):
+        # A. Unsupported metrics across contrastive clauses inside one sentence
+        ask_pub = _base_ask(
+            result_type="EntitySet",
+            data={
+                "entity_name": "Publication",
+                "rows": [
+                    {"Publication.id": PUB_1, "Publication.title": "Systems", "Publication.publication_year": 2025}
+                ],
+                "total_count": 1,
+            },
+        )
+        b_pub = build_evidence_bundle(ask_pub)
+        for bad_text in (
+            "ResearchLens does not store h-index, but Dr. X has an h-index of 5 [P1].",
+            "Dr. X has an h-index of 5, although ResearchLens does not store h-index [P1].",
+        ):
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": bad_text, "citations": ["P1"]}]},
+                bundle=b_pub,
+                ask_body=ask_pub,
+            )
+            self.assertEqual(res.verification_status, "fallback_deterministic", msg=bad_text)
+            self.assertTrue(any(i["code"] == "unsupported_metric_claim" for i in res.issues), msg=f"{bad_text}: {res.issues}")
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "ResearchLens does not store h-index [P1].", "citations": ["P1"]}]},
+                bundle=b_pub,
+                ask_body=ask_pub,
+            ).verification_status,
+            "verified",
+        )
+
+        # B. Approval semantics across contrastive clauses inside one sentence
+        ask_amb = _base_ask(
+            result_type="RelationshipSet",
+            data={
+                "entity_name": "FacultyProfile",
+                "rows": [
+                    {
+                        "PublicationAuthor.id": AUTH_1,
+                        "PublicationAuthor.publication_id": PUB_1,
+                        "PublicationAuthor.author_name": "A. Patel",
+                        "is_ambiguous_faculty_match": True,
+                    }
+                ],
+                "total_count": 1,
+            },
+        )
+        b_amb = build_evidence_bundle(ask_amb)
+        for bad_text in (
+            "The match is ambiguous, but this is a confirmed DDU faculty association [A1].",
+            "The association is not approved, but it is an approved association [A1].",
+        ):
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": bad_text, "citations": ["A1"]}]},
+                bundle=b_amb,
+                ask_body=ask_amb,
+            )
+            self.assertEqual(res.verification_status, "fallback_deterministic", msg=bad_text)
+            self.assertTrue(any(i["code"] == "approval_semantics_contradiction" for i in res.issues), msg=f"{bad_text}: {res.issues}")
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "The match is ambiguous and is not an approved association [A1].", "citations": ["A1"]}]},
+                bundle=b_amb,
+                ask_body=ask_amb,
+            ).verification_status,
+            "verified",
+        )
+
+        # C. Direct vs indirect 2-hop co-authorship across clauses
+        ask_h2 = _base_ask(
+            result_type="RelationshipSet",
+            data={
+                "entity_name": "FacultyProfile",
+                "rows": [
+                    {
+                        "FacultyProfile.id": FAC_2,
+                        "FacultyProfile.full_name": "Dr. Bob Shah",
+                        "hop_distance": 2,
+                        "via_faculty_id": FAC_1,
+                        "raw_count": 0,
+                        "approved_count": 2,
+                    }
+                ],
+                "total_count": 1,
+            },
+        )
+        b_h2 = build_evidence_bundle(ask_h2)
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "It is not direct co-authorship, but Dr. Bob Shah is a direct co-author [F1].", "citations": ["F1"]}]},
+                bundle=b_h2,
+                ask_body=ask_h2,
+            ).verification_status,
+            "fallback_deterministic",
+        )
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Dr. Bob Shah is a 2-hop connection and not a direct co-author [F1].", "citations": ["F1"]}]},
+                bundle=b_h2,
+                ask_body=ask_h2,
+            ).verification_status,
+            "verified",
+        )
+
+        # D. Missing research interests across clauses
+        ask_ri = _base_ask(
+            result_type="EntitySet",
+            data={
+                "entity_name": "FacultyProfile",
+                "rows": [
+                    {
+                        "FacultyProfile.id": FAC_1,
+                        "FacultyProfile.full_name": "Dr. Alice Patel",
+                        "FacultyProfile.research_interests": "",
+                    }
+                ],
+                "completeness": {"missing_research_interests": 1},
+                "total_count": 1,
+            },
+        )
+        b_ri = build_evidence_bundle(ask_ri)
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Research interests are not recorded, but Dr. Alice Patel has no expertise [F1].", "citations": ["F1"]}]},
+                bundle=b_ri,
+                ask_body=ask_ri,
+            ).verification_status,
+            "fallback_deterministic",
+        )
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Research interests are not recorded for Dr. Alice Patel [F1].", "citations": ["F1"]}]},
+                bundle=b_ri,
+                ask_body=ask_ri,
+            ).verification_status,
+            "verified",
+        )
+
+        # E & F. Lower-bound + truncated claims across clauses
+        ask_lb = _base_ask(
+            result_type="AggregateResult",
+            data={"scalar_value": 500, "total_count": 1},
+            provenance={
+                "operation_id": "n1",
+                "operation_type": "aggregate",
+                "result_type": "AggregateResult",
+                "status": "PARTIAL_DATA",
+                "notes": ["total_count_is_lower_bound", "scan_incomplete"],
+                "truncated": True,
+            },
+        )
+        b_lb = build_evidence_bundle(ask_lb)
+        for bad_text in (
+            "The total is not an exact count, but exactly 500 records exist.",
+            "The total is a lower bound, but exactly 500 records exist.",
+            "The list is incomplete, but this is a complete list of 500 records.",
+        ):
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": bad_text, "citations": []}]},
+                bundle=b_lb,
+                ask_body=ask_lb,
+            )
+            self.assertEqual(res.verification_status, "fallback_deterministic", msg=bad_text)
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "The total is at least 500 and is not an exact count.", "citations": []}]},
+                bundle=b_lb,
+                ask_body=ask_lb,
+            ).verification_status,
+            "verified",
+        )
+
+        # G. Null aggregate across clauses
+        ask_null = _base_ask(result_type="AggregateResult", data={"scalar_value": None, "total_count": 1})
+        b_null = build_evidence_bundle(ask_null)
+        for bad_text in (
+            "The aggregate is undefined, but the ratio is 0.",
+            "The value is not zero, however the total is 0.",
+        ):
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": bad_text, "citations": []}]},
+                bundle=b_null,
+                ask_body=ask_null,
+            )
+            self.assertEqual(res.verification_status, "fallback_deterministic", msg=bad_text)
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "The aggregate is undefined (N/A) and is not zero.", "citations": []}]},
+                bundle=b_null,
+                ask_body=ask_null,
+            ).verification_status,
+            "verified",
+        )
+
+        # H. Comparison direction across contrastive clauses
+        ask_comp = _base_ask(
+            result_type="ComparisonResult",
+            data={"comparison": {"mode": "percentage_change", "left": 10, "right": 20, "value": -50.0}, "total_count": 1},
+        )
+        b_comp = build_evidence_bundle(ask_comp)
+        bad_comp = verify_generated_answer(
+            raw_output={"segments": [{"text": "Left is not higher than right, but left is higher than right.", "citations": []}]},
+            bundle=b_comp,
+            ask_body=ask_comp,
+        )
+        self.assertEqual(bad_comp.verification_status, "fallback_deterministic")
+        self.assertTrue(any(i["code"] == "comparison_direction_contradiction" for i in bad_comp.issues))
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Left is not higher than right; left is lower than right (-50.0%).", "citations": []}]},
+                bundle=b_comp,
+                ask_body=ask_comp,
+            ).verification_status,
+            "verified",
+        )
+
+    def test_finding_c_citation_scope_across_claims(self):
+        ask, b_rel = self._rel_bundle()
+
+        # 1. True citation-scope leaks where metric values match [F1] or are swapped across [F1]/[F2]
+        scope_leak_cases = (
+            # Same metric (raw_count=3) repeated on an uncited second sentence — [F1] must NOT carry over!
+            ("Dr. Alice Patel has 3 raw matches (not approved) [F1]. Another faculty member has 3 raw matches.", ["F1"]),
+            ("Dr. Alice Patel has 3 raw matches (not approved) [F1]. Another faculty member has 3 raw matches.", []),
+            # Swapped metrics between two separately cited sentences ([F1] has raw=3, [F2] has raw=8)
+            ("Dr. Alice Patel has 8 raw matches [F1]. Dr. Bob Shah has 3 raw matches [F2].", ["F1", "F2"]),
+            # Separate sentences: [F1] on sentence 1, uncited named entity on sentence 2
+            ("Dr. Alice Patel has 3 raw matches (not approved) [F1]. Dr. Bob Shah has 8 approved matches.", ["F1"]),
+            ("Dr. Alice Patel has 3 raw matches (not approved) [F1]. Dr. Bob Shah has 8 approved matches.", []),
+            # Same sentence: two entities, only one cited
+            ("Dr. Alice Patel has 3 raw matches (not approved) [F1], and Dr. Bob Shah has 8 approved matches.", ["F1"]),
+        )
+        for bad_text, cits in scope_leak_cases:
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": bad_text, "citations": cits}]},
+                bundle=b_rel,
+                ask_body=ask,
+            )
+            self.assertEqual(res.verification_status, "fallback_deterministic", msg=f"{bad_text} cits={cits}")
+            self.assertTrue(
+                any(i["code"] in {"missing_citation", "entity_citation_mismatch", "unsupported_number"} for i in res.issues),
+                msg=f"{bad_text}: {res.issues}",
+            )
+
+        # Publication citation-scope leak: [P1] on sentence 1 must NOT validate an uncited second sentence
+        ask_2pub = _base_ask(
+            result_type="EntitySet",
+            data={
+                "entity_name": "Publication",
+                "rows": [
+                    {"Publication.id": PUB_1, "Publication.title": "Paper Alpha", "Publication.publication_year": 2025, "Publication.publication_date": "2025-05-10"},
+                    {"Publication.id": PUB_2, "Publication.title": "Paper Beta", "Publication.publication_year": 2025, "Publication.publication_date": "2025-05-10"},
+                ],
+                "total_count": 2,
+            },
+        )
+        b_2pub = build_evidence_bundle(ask_2pub)
+        for bad_text, cits in (
+            ("Paper Alpha was published in 2025 [P1]. Another paper was published in 2025.", ["P1"]),
+            ("Paper Alpha was published on 2025-05-10 [P1]. Another paper was published on 2025-05-10.", ["P1"]),
+        ):
+            pub_leak = verify_generated_answer(
+                raw_output={"segments": [{"text": bad_text, "citations": cits}]},
+                bundle=b_2pub,
+                ask_body=ask_2pub,
+            )
+            self.assertEqual(pub_leak.verification_status, "fallback_deterministic", msg=bad_text)
+            self.assertTrue(any(i["code"] == "missing_citation" for i in pub_leak.issues), msg=pub_leak.issues)
+
+        # No inline tags + single structured citation must NOT broadcast onto an unrelated uncited sentence
+        no_inline_broadcast = verify_generated_answer(
+            raw_output={
+                "segments": [
+                    {
+                        "text": "Dr. Alice Patel has 3 raw matches (not approved). Another faculty member has 3 raw matches.",
+                        "citations": ["F1"],
+                    }
+                ]
+            },
+            bundle=b_rel,
+            ask_body=ask,
+        )
+        self.assertEqual(no_inline_broadcast.verification_status, "fallback_deterministic")
+        self.assertTrue(any(i["code"] == "missing_citation" for i in no_inline_broadcast.issues))
+
+        # Positive control: structured citations array with no inline tags, each sentence naming its cited record
+        no_inline_ok = verify_generated_answer(
+            raw_output={
+                "segments": [
+                    {
+                        "text": "Dr. Alice Patel has 3 raw matches (not approved). Dr. Bob Shah has 8 approved matches.",
+                        "citations": ["F1", "F2"],
+                    }
+                ]
+            },
+            bundle=b_rel,
+            ask_body=ask,
+        )
+        self.assertEqual(no_inline_ok.verification_status, "verified")
+
+        # 2. Separate sentences where BOTH are explicitly cited in their own sentence -> PASS
+        good_two_sent = verify_generated_answer(
+            raw_output={
+                "segments": [
+                    {
+                        "text": "Dr. Alice Patel has 3 raw matches (not approved) [F1]. Dr. Bob Shah has 8 approved matches [F2].",
+                        "citations": ["F1", "F2"],
+                    }
+                ]
+            },
+            bundle=b_rel,
+            ask_body=ask,
+        )
+        self.assertEqual(good_two_sent.verification_status, "verified")
+
+        # 3. Single coherent claim using structured citations array -> PASS
+        good_struct = verify_generated_answer(
+            raw_output={"segments": [{"text": "Dr. Alice Patel has 3 raw matches (not approved).", "citations": ["F1"]}]},
+            bundle=b_rel,
+            ask_body=ask,
+        )
+        self.assertEqual(good_struct.verification_status, "verified")
+        self.assertIn("[F1]", good_struct.answer)
+
+        # 4. Multi-record coherent claim citing both -> PASS
+        good_multi = verify_generated_answer(
+            raw_output={
+                "segments": [
+                    {
+                        "text": "Dr. Alice Patel (3 raw, not approved) and Dr. Bob Shah (8 approved) [F1] [F2].",
+                        "citations": ["F1", "F2"],
+                    }
+                ]
+            },
+            bundle=b_rel,
+            ask_body=ask,
+        )
+        self.assertEqual(good_multi.verification_status, "verified")
+        self.assertIn("[F1]", good_multi.answer)
+        self.assertIn("[F2]", good_multi.answer)
+
+        # 5. Uncited unambiguous single-entity claim auto-attaches [F1] -> partially_verified
+        auto_ok = verify_generated_answer(
+            raw_output={"segments": [{"text": "Dr. Alice Patel has 3 raw matches (not approved).", "citations": []}]},
+            bundle=b_rel,
+            ask_body=ask,
+        )
+        self.assertEqual(auto_ok.verification_status, "partially_verified")
+        self.assertIn("[F1]", auto_ok.answer)
+
+        # 6. Ambiguous duplicate labels: two records share the exact same label -> MUST NOT auto-attach!
+        ask_dup = _base_ask(
+            result_type="EntitySet",
+            data={
+                "entity_name": "Publication",
+                "rows": [
+                    {"Publication.id": PUB_1, "Publication.title": "Annual Survey", "Publication.publication_year": 2024},
+                    {"Publication.id": PUB_2, "Publication.title": "Annual Survey", "Publication.publication_year": 2025},
+                ],
+                "total_count": 2,
+            },
+        )
+        b_dup = build_evidence_bundle(ask_dup)
+        amb_dup = verify_generated_answer(
+            raw_output={"segments": [{"text": "Annual Survey was published in 2025.", "citations": []}]},
+            bundle=b_dup,
+            ask_body=ask_dup,
+        )
+        self.assertEqual(amb_dup.verification_status, "fallback_deterministic")
