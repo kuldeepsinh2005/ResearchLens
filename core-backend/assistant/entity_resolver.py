@@ -1,0 +1,520 @@
+"""Confidence-gated entity resolution for allowlisted ResearchLens entities (QA-3).
+
+Supports all 6 QA-2 ResolutionOutcome values:
+  EXACT, NORMALIZED, HIGH_CONFIDENCE, AMBIGUOUS, SUGGESTED, NOT_FOUND.
+
+Enforces public visibility in DB querysets, strips honorific prefixes and conversational
+suffixes, applies explicit top-1 vs. top-2 ambiguity margins, and never silently selects
+an uncertain or typo candidate.
+"""
+
+from __future__ import annotations
+
+from difflib import SequenceMatcher
+import re
+from typing import Any
+import uuid
+
+from rest_framework.exceptions import ValidationError as DrfValidationError
+
+from departments.models import Department
+from faculty.identifiers import normalize_openalex_id, normalize_orcid
+from publications.author_matching import author_names_match_for_slot, normalize_person_name
+from publications.models import PublicationAuthor
+from publications.retrieval import get_active_public_faculty_queryset
+from publications.services import get_public_publications_queryset, normalize_doi, normalize_title
+
+from assistant.registries import get_entity
+from assistant.types import CallerScope, ResolutionOutcome
+
+from .runtime_types import (
+    ResolutionCandidate,
+    ResolutionResultData,
+    RuntimeContractError,
+    TrustedResolutionBinding,
+)
+
+# Explicit, documented similarity and ambiguity-margin thresholds.
+HIGH_CONFIDENCE_MIN_SCORE: float = 0.88
+HIGH_CONFIDENCE_MIN_MARGIN: float = 0.08
+SUGGESTED_MIN_SCORE: float = 0.65
+MAX_CANDIDATES: int = 10
+
+_CONVERSATIONAL_SUFFIX_RE = re.compile(
+    r"(?:\s+(?:sir|ma['’]?am|madam|ji))+$",
+    re.IGNORECASE,
+)
+
+
+def _strip_conversational_suffix(text: str) -> str:
+    cleaned = " ".join((text or "").split()).strip()
+    return _CONVERSATIONAL_SUFFIX_RE.sub("", cleaned).strip()
+
+
+def normalize_faculty_query(raw: str | None) -> str:
+    """Strip conversational suffixes and honorific prefixes via normalize_person_name()."""
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    without_suffix = _strip_conversational_suffix(raw)
+    return normalize_person_name(without_suffix)
+
+
+def _parse_uuid_or_none(raw: str) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(raw.strip())
+    except (ValueError, AttributeError):
+        return None
+
+
+def _public_department_qs():
+    return Department.objects.filter(is_active=True).order_by("code", "id")
+
+
+def _public_author_qs():
+    public_pub_ids = get_public_publications_queryset().values("id")
+    return (
+        PublicationAuthor.objects.select_related("publication")
+        .filter(publication_id__in=public_pub_ids)
+        .order_by("author_name", "author_position", "id")
+    )
+
+
+def _similarity(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    return SequenceMatcher(None, a, b).ratio()
+
+
+def _token_surname_hit(norm_query: str, norm_target: str) -> bool:
+    """Return True if query matches surname token or first/last initial variant."""
+    qt = norm_query.split()
+    tt = norm_target.split()
+    if not qt or not tt:
+        return False
+    if len(qt) == 1:
+        return qt[0] == tt[-1] or qt[0] == tt[0]
+    if qt[-1] == tt[-1] and (qt[0] == tt[0] or (len(qt[0]) == 1 and tt[0].startswith(qt[0]))):
+        return True
+    return False
+
+
+def _finalize_scored_candidates(
+    entity_name: str,
+    raw_query: str,
+    exact_hits: list[ResolutionCandidate],
+    normalized_hits: list[ResolutionCandidate],
+    scored_hits: list[ResolutionCandidate],
+    *,
+    single_token_query: bool = False,
+) -> ResolutionResultData:
+    if len(exact_hits) == 1:
+        c = exact_hits[0]
+        return ResolutionResultData(
+            entity_name=entity_name,
+            query=raw_query,
+            outcome=ResolutionOutcome.EXACT,
+            resolved_id=c.record_id,
+            candidates=(c,),
+            match_evidence=(c.match_reason,),
+        )
+    if len(exact_hits) > 1:
+        ordered = tuple(sorted(exact_hits, key=lambda x: (x.display_label, x.record_id))[:MAX_CANDIDATES])
+        return ResolutionResultData(
+            entity_name=entity_name,
+            query=raw_query,
+            outcome=ResolutionOutcome.AMBIGUOUS,
+            resolved_id=None,
+            candidates=ordered,
+            match_evidence=(f"Multiple exact matches ({len(exact_hits)}) found.",),
+        )
+
+    if len(normalized_hits) == 1:
+        c = normalized_hits[0]
+        return ResolutionResultData(
+            entity_name=entity_name,
+            query=raw_query,
+            outcome=ResolutionOutcome.NORMALIZED,
+            resolved_id=c.record_id,
+            candidates=(c,),
+            match_evidence=(c.match_reason,),
+        )
+    if len(normalized_hits) > 1:
+        ordered = tuple(sorted(normalized_hits, key=lambda x: (x.display_label, x.record_id))[:MAX_CANDIDATES])
+        return ResolutionResultData(
+            entity_name=entity_name,
+            query=raw_query,
+            outcome=ResolutionOutcome.AMBIGUOUS,
+            resolved_id=None,
+            candidates=ordered,
+            match_evidence=(f"Multiple normalized matches ({len(normalized_hits)}) found.",),
+        )
+
+    ranked = sorted(scored_hits, key=lambda x: (-round(x.score, 6), x.display_label, x.record_id))
+    # Deduplicate by record_id keeping best score
+    deduped: list[ResolutionCandidate] = []
+    seen: set[str] = set()
+    for item in ranked:
+        if item.record_id not in seen:
+            seen.add(item.record_id)
+            deduped.append(item)
+
+    if not deduped:
+        return ResolutionResultData(
+            entity_name=entity_name,
+            query=raw_query,
+            outcome=ResolutionOutcome.NOT_FOUND,
+            resolved_id=None,
+            candidates=(),
+            match_evidence=("No publicly visible candidate matched the query.",),
+        )
+
+    top1 = deduped[0]
+    top2 = deduped[1] if len(deduped) > 1 else None
+    margin = (top1.score - top2.score) if top2 is not None else 1.0
+
+    # Multiple strong candidates (or single-token surname ambiguity) -> AMBIGUOUS
+    strong_candidates = [c for c in deduped if c.score >= HIGH_CONFIDENCE_MIN_SCORE]
+    if len(strong_candidates) > 1:
+        return ResolutionResultData(
+            entity_name=entity_name,
+            query=raw_query,
+            outcome=ResolutionOutcome.AMBIGUOUS,
+            resolved_id=None,
+            candidates=tuple(strong_candidates[:MAX_CANDIDATES]),
+            match_evidence=(f"Multiple high-scoring candidates ({len(strong_candidates)}); explicit selection required.",),
+        )
+
+    if top1.score >= HIGH_CONFIDENCE_MIN_SCORE and margin >= HIGH_CONFIDENCE_MIN_MARGIN and not single_token_query:
+        return ResolutionResultData(
+            entity_name=entity_name,
+            query=raw_query,
+            outcome=ResolutionOutcome.HIGH_CONFIDENCE,
+            resolved_id=top1.record_id,
+            candidates=(top1,),
+            match_evidence=(f"{top1.match_reason} (score={top1.score:.3f}, margin={margin:.3f}).",),
+        )
+
+    # Single-token surname/first-name hit(s) without full name -> AMBIGUOUS (if >= 2) or SUGGESTED (if 1)
+    if single_token_query and len(deduped) > 1:
+        return ResolutionResultData(
+            entity_name=entity_name,
+            query=raw_query,
+            outcome=ResolutionOutcome.AMBIGUOUS,
+            resolved_id=None,
+            candidates=tuple(deduped[:MAX_CANDIDATES]),
+            match_evidence=("Single-token query matched multiple candidates.",),
+        )
+
+    if top1.score >= HIGH_CONFIDENCE_MIN_SCORE and top2 is not None and margin < HIGH_CONFIDENCE_MIN_MARGIN:
+        return ResolutionResultData(
+            entity_name=entity_name,
+            query=raw_query,
+            outcome=ResolutionOutcome.AMBIGUOUS,
+            resolved_id=None,
+            candidates=tuple(deduped[:MAX_CANDIDATES]),
+            match_evidence=(
+                f"Top candidates within ambiguity margin ({margin:.3f} < {HIGH_CONFIDENCE_MIN_MARGIN:.2f}).",
+            ),
+        )
+
+    return ResolutionResultData(
+        entity_name=entity_name,
+        query=raw_query,
+        outcome=ResolutionOutcome.SUGGESTED,
+        resolved_id=None,
+        candidates=tuple(deduped[:MAX_CANDIDATES]),
+        match_evidence=("Lower-confidence candidate(s) returned as suggestions only; never silently selected.",),
+    )
+
+
+def _resolve_department(raw_query: str) -> ResolutionResultData:
+    qs = _public_department_qs()
+    parsed_uuid = _parse_uuid_or_none(raw_query)
+    if parsed_uuid is not None:
+        row = qs.filter(id=parsed_uuid).first()
+        if row is not None:
+            cand = ResolutionCandidate(
+                "Department",
+                str(row.id),
+                f"{row.code} — {row.name}",
+                1.0,
+                "exact_uuid",
+                {"code": row.code, "name": row.name},
+            )
+            return _finalize_scored_candidates("Department", raw_query, [cand], [], [])
+        return ResolutionResultData("Department", raw_query, ResolutionOutcome.NOT_FOUND, None, (), ("UUID not found among active departments.",))
+
+    cleaned = " ".join(raw_query.split()).strip()
+    norm_q = cleaned.lower()
+    exact: list[ResolutionCandidate] = []
+    normalized: list[ResolutionCandidate] = []
+    scored: list[ResolutionCandidate] = []
+
+    for dept in qs:
+        label = f"{dept.code} — {dept.name}"
+        extra = {"code": dept.code, "name": dept.name}
+        if dept.code.lower() == norm_q or dept.name.lower() == norm_q:
+            exact.append(ResolutionCandidate("Department", str(dept.id), label, 1.0, "exact_code_or_name", extra))
+            continue
+        norm_name = " ".join(re.sub(r"[^\w\s]", " ", dept.name.lower()).split())
+        norm_q_alpha = " ".join(re.sub(r"[^\w\s]", " ", norm_q).split())
+        if norm_q_alpha and (norm_name == norm_q_alpha or dept.code.lower() == norm_q_alpha):
+            normalized.append(ResolutionCandidate("Department", str(dept.id), label, 1.0, "normalized_name", extra))
+            continue
+        sim = max(_similarity(norm_q_alpha, norm_name), _similarity(norm_q_alpha, dept.code.lower()))
+        if sim >= SUGGESTED_MIN_SCORE:
+            scored.append(ResolutionCandidate("Department", str(dept.id), label, sim, "fuzzy_department", extra))
+
+    return _finalize_scored_candidates("Department", raw_query, exact, normalized, scored)
+
+
+def _safe_normalize_orcid(raw: str) -> str | None:
+    try:
+        return normalize_orcid(raw)
+    except (DrfValidationError, ValueError):
+        return None
+
+
+def _safe_normalize_openalex_id(raw: str) -> str | None:
+    try:
+        return normalize_openalex_id(raw)
+    except (DrfValidationError, ValueError):
+        return None
+
+
+def _resolve_faculty(raw_query: str) -> ResolutionResultData:
+    qs = get_active_public_faculty_queryset()
+    parsed_uuid = _parse_uuid_or_none(raw_query)
+    if parsed_uuid is not None:
+        row = qs.filter(id=parsed_uuid).first()
+        if row is not None:
+            cand = ResolutionCandidate(
+                "FacultyProfile",
+                str(row.id),
+                row.full_name,
+                1.0,
+                "exact_uuid",
+                {"department_code": row.department.code, "designation": row.designation},
+            )
+            return _finalize_scored_candidates("FacultyProfile", raw_query, [cand], [], [])
+        return ResolutionResultData("FacultyProfile", raw_query, ResolutionOutcome.NOT_FOUND, None, (), ("UUID not found among active public faculty.",))
+
+    cleaned = " ".join(raw_query.split()).strip()
+    norm_orcid = _safe_normalize_orcid(cleaned)
+    norm_openalex = _safe_normalize_openalex_id(cleaned)
+    norm_q = normalize_faculty_query(cleaned)
+    q_tokens = norm_q.split()
+    single_token = len(q_tokens) == 1
+
+    exact: list[ResolutionCandidate] = []
+    normalized: list[ResolutionCandidate] = []
+    scored: list[ResolutionCandidate] = []
+
+    for prof in qs:
+        extra = {"department_code": prof.department.code, "designation": prof.designation}
+        if (
+            (prof.orcid and norm_orcid and prof.orcid.lower() == norm_orcid.lower())
+            or (prof.scholar_id and prof.scholar_id.strip().lower() == cleaned.lower())
+            or (prof.openalex_id and norm_openalex and prof.openalex_id.lower() == norm_openalex.lower())
+            or prof.full_name.strip().lower() == cleaned.lower()
+        ):
+            exact.append(ResolutionCandidate("FacultyProfile", str(prof.id), prof.full_name, 1.0, "exact_name_or_identifier", extra))
+            continue
+
+        norm_name = normalize_person_name(prof.full_name)
+        if norm_q and norm_name == norm_q:
+            normalized.append(ResolutionCandidate("FacultyProfile", str(prof.id), prof.full_name, 1.0, "normalized_person_name", extra))
+            continue
+
+        if norm_q and not single_token and author_names_match_for_slot(norm_q, norm_name):
+            scored.append(ResolutionCandidate("FacultyProfile", str(prof.id), prof.full_name, 0.93, "initial_or_middle_variant", extra))
+            continue
+
+        if norm_q and _token_surname_hit(norm_q, norm_name):
+            sim = max(_similarity(norm_q, norm_name), 0.78 if single_token else 0.89)
+            scored.append(ResolutionCandidate("FacultyProfile", str(prof.id), prof.full_name, sim, "surname_or_initial_token_match", extra))
+            continue
+
+        sim = _similarity(norm_q, norm_name)
+        if sim >= SUGGESTED_MIN_SCORE:
+            # Typo/fuzzy matches are always SUGGESTED only — never silently resolved as HIGH_CONFIDENCE.
+            scored.append(
+                ResolutionCandidate(
+                    "FacultyProfile",
+                    str(prof.id),
+                    prof.full_name,
+                    min(sim, HIGH_CONFIDENCE_MIN_SCORE - 0.01),
+                    "fuzzy_person_name",
+                    extra,
+                )
+            )
+
+    return _finalize_scored_candidates(
+        "FacultyProfile",
+        raw_query,
+        exact,
+        normalized,
+        scored,
+        single_token_query=single_token,
+    )
+
+
+def _resolve_publication(raw_query: str) -> ResolutionResultData:
+    qs = get_public_publications_queryset()
+    parsed_uuid = _parse_uuid_or_none(raw_query)
+    if parsed_uuid is not None:
+        row = qs.filter(id=parsed_uuid).first()
+        if row is not None:
+            cand = ResolutionCandidate(
+                "Publication",
+                str(row.id),
+                row.title,
+                1.0,
+                "exact_uuid",
+                {"publication_year": row.publication_year, "doi": row.doi},
+            )
+            return _finalize_scored_candidates("Publication", raw_query, [cand], [], [])
+        return ResolutionResultData("Publication", raw_query, ResolutionOutcome.NOT_FOUND, None, (), ("UUID not found among public publications.",))
+
+    cleaned = " ".join(raw_query.split()).strip()
+    norm_doi = normalize_doi(cleaned)
+    norm_q_title = normalize_title(cleaned)
+
+    # Fast exact DOI check first
+    if norm_doi and ("10." in norm_doi):
+        doi_rows = list(qs.filter(normalized_doi=norm_doi)[:MAX_CANDIDATES])
+        if doi_rows:
+            cands = [
+                ResolutionCandidate(
+                    "Publication",
+                    str(p.id),
+                    p.title,
+                    1.0,
+                    "exact_normalized_doi",
+                    {"publication_year": p.publication_year, "doi": p.doi},
+                )
+                for p in doi_rows
+            ]
+            return _finalize_scored_candidates("Publication", raw_query, cands, [], [])
+
+    exact: list[ResolutionCandidate] = []
+    normalized: list[ResolutionCandidate] = []
+    scored: list[ResolutionCandidate] = []
+
+    for pub in qs.only("id", "title", "normalized_title", "publication_year", "doi"):
+        extra = {"publication_year": pub.publication_year, "doi": pub.doi}
+        if pub.title.strip().lower() == cleaned.lower():
+            exact.append(ResolutionCandidate("Publication", str(pub.id), pub.title, 1.0, "exact_title", extra))
+            continue
+        if norm_q_title and pub.normalized_title == norm_q_title:
+            normalized.append(ResolutionCandidate("Publication", str(pub.id), pub.title, 1.0, "normalized_title", extra))
+            continue
+        sim = _similarity(norm_q_title, pub.normalized_title)
+        if sim >= SUGGESTED_MIN_SCORE:
+            scored.append(ResolutionCandidate("Publication", str(pub.id), pub.title, sim, "fuzzy_title", extra))
+
+    return _finalize_scored_candidates("Publication", raw_query, exact, normalized, scored)
+
+
+def _resolve_publication_author(raw_query: str) -> ResolutionResultData:
+    qs = _public_author_qs()
+    parsed_uuid = _parse_uuid_or_none(raw_query)
+    if parsed_uuid is not None:
+        row = qs.filter(id=parsed_uuid).first()
+        if row is not None:
+            cand = ResolutionCandidate(
+                "PublicationAuthor",
+                str(row.id),
+                row.author_name,
+                1.0,
+                "exact_uuid",
+                {"publication_id": str(row.publication_id), "author_position": row.author_position, "is_external": row.faculty_id is None},
+            )
+            return _finalize_scored_candidates("PublicationAuthor", raw_query, [cand], [], [])
+        return ResolutionResultData("PublicationAuthor", raw_query, ResolutionOutcome.NOT_FOUND, None, (), ("UUID not found among public publication authors.",))
+
+    norm_q = normalize_faculty_query(raw_query)
+    single_token = len(norm_q.split()) == 1
+    exact: list[ResolutionCandidate] = []
+    normalized: list[ResolutionCandidate] = []
+    scored: list[ResolutionCandidate] = []
+
+    for row in qs[:500]:
+        extra = {
+            "publication_id": str(row.publication_id),
+            "author_position": row.author_position,
+            "is_external": row.faculty_id is None,
+        }
+        if row.author_name.strip().lower() == raw_query.strip().lower():
+            exact.append(ResolutionCandidate("PublicationAuthor", str(row.id), row.author_name, 1.0, "exact_author_name", extra))
+            continue
+        norm_name = normalize_person_name(row.author_name)
+        if norm_q and norm_name == norm_q:
+            normalized.append(ResolutionCandidate("PublicationAuthor", str(row.id), row.author_name, 1.0, "normalized_author_name", extra))
+            continue
+        sim = _similarity(norm_q, norm_name)
+        if sim >= SUGGESTED_MIN_SCORE:
+            scored.append(ResolutionCandidate("PublicationAuthor", str(row.id), row.author_name, sim, "fuzzy_author_name", extra))
+
+    return _finalize_scored_candidates("PublicationAuthor", raw_query, exact, normalized, scored, single_token_query=single_token)
+
+
+def resolve_entity(
+    entity_name: str,
+    query: str | None,
+    *,
+    caller_scope: CallerScope | None = None,
+) -> ResolutionResultData:
+    """Resolve a user-supplied identifier or name strictly within publicly visible rows."""
+    _ = caller_scope or CallerScope(mode="PUBLIC")
+    spec = get_entity(entity_name)
+    if spec is None:
+        raise RuntimeContractError(f"Cannot resolve unregistered or denied entity '{entity_name}'.")
+    if not isinstance(query, str) or not query.strip():
+        return ResolutionResultData(
+            entity_name=entity_name,
+            query=query or "",
+            outcome=ResolutionOutcome.NOT_FOUND,
+            resolved_id=None,
+            candidates=(),
+            match_evidence=("Empty resolution query.",),
+        )
+
+    cleaned = query.strip()
+    if entity_name == "Department":
+        return _resolve_department(cleaned)
+    if entity_name == "FacultyProfile":
+        return _resolve_faculty(cleaned)
+    if entity_name == "Publication":
+        return _resolve_publication(cleaned)
+    if entity_name == "PublicationAuthor":
+        return _resolve_publication_author(cleaned)
+
+    raise RuntimeContractError(f"Unsupported entity for resolution: '{entity_name}'.")
+
+
+def bind_resolution_result(
+    resolution: ResolutionResultData,
+    *,
+    caller_scope: CallerScope,
+) -> TrustedResolutionBinding:
+    """Create an internal TrustedResolutionBinding only for confident resolved outcomes."""
+    if resolution.resolved_id is None or resolution.outcome not in {
+        ResolutionOutcome.EXACT,
+        ResolutionOutcome.NORMALIZED,
+        ResolutionOutcome.HIGH_CONFIDENCE,
+    }:
+        raise RuntimeContractError(
+            f"Cannot bind unresolved entity outcome '{resolution.outcome.value}'.",
+            code="unresolved_binding",
+        )
+    label = resolution.candidates[0].display_label if resolution.candidates else resolution.query
+    return TrustedResolutionBinding(
+        entity_name=resolution.entity_name,
+        resolved_id=resolution.resolved_id,
+        outcome=resolution.outcome,
+        caller_scope=caller_scope,
+        canonical_label=label,
+    )
