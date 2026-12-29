@@ -1,0 +1,177 @@
+{
+  "timestamp_utc": "2026-12-29T17:44:37.461899+00:00",
+  "baseline_commit": "17c9078",
+  "dataset_version": "qa6-v1.0",
+  "settings": {
+    "TIME_ZONE": "Asia/Kolkata",
+    "NLP_SERVICE_URL": "http://nlp:8001",
+    "EMBEDDING_MODEL": "BAAI/bge-small-en-v1.5",
+    "EMBEDDING_DIMENSIONS": 384,
+    "QUERY_PLANNER_LLM_FALLBACK_ENABLED": false,
+    "OLLAMA_BASE_URL": "http://host.docker.internal:11434",
+    "OLLAMA_ANSWER_MODEL": "llama3.2:latest",
+    "OLLAMA_ANSWER_TIMEOUT_SECONDS": 60.0,
+    "QUERY_PLANNER_OLLAMA_MODEL": "llama3.2:latest",
+    "QUERY_PLANNER_TIMEOUT_SECONDS": 5.0,
+    "ASSISTANT_V2_PLANNER_TIMEOUT_SECONDS": 25.0,
+    "ASSISTANT_V2_ANSWER_TIMEOUT_SECONDS": 25.0,
+    "OVERALL_REQUEST_TIMEOUT_S": 55.0,
+    "MAX_AGENT_ITERATIONS": 3,
+    "MAX_REPAIR_ATTEMPTS": 1,
+    "MAX_EVIDENCE_CHARS": 10000,
+    "DB_STATEMENT_TIMEOUT_MS": 3000,
+    "PUBLICATION_VECTOR_MIN_SIMILARITY": null,
+    "FACULTY_VECTOR_MIN_SIMILARITY": null,
+    "THROTTLE_RATES": {
+      "assistant_ask": "15/min",
+      "assistant_v2_plan": "15/min",
+      "assistant_v2_ask": "15/min",
+      "password_reset_request": "5/hour",
+      "password_reset_confirm": "10/hour"
+    }
+  },
+  "ollama_before": {
+    "base_url": "http://host.docker.internal:11434",
+    "version": {
+      "version": "0.31.2"
+    },
+    "tags": {
+      "models": [
+        {
+          "name": "llama3.2:latest",
+          "model": "llama3.2:latest",
+          "modified_at": "2026-07-11T15:06:03.3227756+05:30",
+          "size": 2019393189,
+          "digest": "a80c4f17acd55265feec403c7aef86be0c25983ab279d83f3bcd3abbcb5b8b72",
+          "details": {
+            "parent_model": "",
+            "format": "gguf",
+            "family": "llama",
+            "families": [
+              "llama"
+            ],
+            "parameter_size": "3.2B",
+            "quantization_level": "Q4_K_M",
+            "context_length": 131072,
+            "embedding_length": 3072
+          },
+          "capabilities": [
+            "completion",
+            "tools"
+          ]
+        }
+      ]
+    },
+    "ps": {
+      "models": [
+        {
+          "name": "llama3.2:latest",
+          "model": "llama3.2:latest",
+          "size": 2554708622,
+          "digest": "a80c4f17acd55265feec403c7aef86be0c25983ab279d83f3bcd3abbcb5b8b72",
+          "details": {
+            "parent_model": "",
+            "format": "gguf",
+            "family": "llama",
+            "families": [
+              "llama"
+            ],
+            "parameter_size": "3.2B",
+            "quantization_level": "Q4_K_M"
+          },
+          "expires_at": "2026-12-29T23:09:23.3038067+05:30",
+          "size_vram": 2554708622,
+          "context_length": 4096
+        }
+      ]
+    }
+  },
+  "warmup": {
+    "http_status": 200,
+    "warmup_ms": 741.24,
+    "load_duration_ms": 176.37,
+    "prompt_eval_duration_ms": 17.57,
+    "eval_duration_ms": 97.83,
+    "prompt_eval_count": 31,
+    "eval_count": 6,
+    "ps_after_warmup": {
+      "models": [
+        {
+          "name": "llama3.2:latest",
+          "model": "llama3.2:latest",
+          "size": 2554708622,
+          "digest": "a80c4f17acd55265feec403c7aef86be0c25983ab279d83f3bcd3abbcb5b8b72",
+          "details": {
+            "parent_model": "",
+            "format": "gguf",
+            "family": "llama",
+            "families": [
+              "llama"
+            ],
+            "parameter_size": "3.2B",
+            "quantization_level": "Q4_K_M"
+          },
+          "expires_at": "2026-12-29T23:09:57.3058541+05:30",
+          "size_vram": 2554708622,
+          "context_length": 4096
+        }
+      ]
+    }
+  },
+  "ollama_after": {
+    "base_url": "http://host.docker.internal:11434",
+    "version": {
+      "version": "0.31.2"
+    },
+    "tags": {
+      "models": [
+        {
+          "name": "llama3.2:latest",
+          "model": "llama3.2:latest",
+          "modified_at": "2026-07-11T15:06:03.3227756+05:30",
+          "size": 2019393189,
+          "digest": "a80c4f17acd55265feec403c7aef86be0c25983ab279d83f3bcd3abbcb5b8b72",
+          "details": {
+            "parent_model": "",
+            "format": "gguf",
+            "family": "llama",
+            "families": [
+              "llama"
+            ],
+            "parameter_size": "3.2B",
+            "quantization_level": "Q4_K_M",
+            "context_length": 131072,
+            "embedding_length": 3072
+          },
+          "capabilities": [
+            "completion",
+            "tools"
+          ]
+        }
+      ]
+    },
+    "ps": {
+      "models": [
+        {
+          "name": "llama3.2:latest",
+          "model": "llama3.2:latest",
+          "size": 2554708622,
+          "digest": "a80c4f17acd55265feec403c7aef86be0c25983ab279d83f3bcd3abbcb5b8b72",
+          "details": {
+            "parent_model": "",
+            "format": "gguf",
+            "family": "llama",
+            "families": [
+              "llama"
+            ],
+            "parameter_size": "3.2B",
+            "quantization_level": "Q4_K_M"
+          },
+          "expires_at": "2026-12-29T23:17:12.0045922+05:30",
+          "size_vram": 2554708622,
+          "context_length": 4096
+        }
+      ]
+    }
+  }
+}

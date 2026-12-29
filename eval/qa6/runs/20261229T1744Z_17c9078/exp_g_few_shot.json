@@ -1,0 +1,250 @@
+{
+  "experiment": "G_few_shot_order",
+  "subset_ids": [
+    "SGL-01",
+    "SGL-02",
+    "DAG-01",
+    "CMP-02",
+    "RELD-01",
+    "LOOK-01",
+    "LOOK-03",
+    "UNAV-01",
+    "UNAV-02",
+    "UNAV-03",
+    "OOD-A01",
+    "OOD-A02"
+  ],
+  "baseline_order": {
+    "n_total": 12,
+    "n_answerable": 7,
+    "answerable_call1_empty_collapse": 3,
+    "answerable_compile_valid": 1,
+    "answerable_semantic_ok": 1,
+    "answerable_domain_ok": 1,
+    "n_non_answerable": 5,
+    "non_answerable_false_positive_answerable": 0,
+    "non_answerable_domain_ok": 2
+  },
+  "reordered_ex4_ex5_first": {
+    "n_total": 12,
+    "n_answerable": 7,
+    "answerable_call1_empty_collapse": 3,
+    "answerable_compile_valid": 1,
+    "answerable_semantic_ok": 1,
+    "answerable_domain_ok": 1,
+    "n_non_answerable": 5,
+    "non_answerable_false_positive_answerable": 0,
+    "non_answerable_domain_ok": 2
+  },
+  "note": "Small controlled sample (n=12); report directional observations only, do not infer causality.",
+  "per_case": [
+    {
+      "id": "SGL-01",
+      "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+      "baseline_domain": null,
+      "reordered_domain": null,
+      "baseline_call1_empty": false,
+      "reordered_call1_empty": false,
+      "baseline_compile_valid": false,
+      "reordered_compile_valid": false,
+      "baseline_eval_tokens": [
+        228,
+        222
+      ],
+      "reordered_eval_tokens": [
+        234,
+        233
+      ]
+    },
+    {
+      "id": "SGL-02",
+      "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+      "baseline_domain": null,
+      "reordered_domain": null,
+      "baseline_call1_empty": false,
+      "reordered_call1_empty": true,
+      "baseline_compile_valid": false,
+      "reordered_compile_valid": false,
+      "baseline_eval_tokens": [
+        271,
+        271
+      ],
+      "reordered_eval_tokens": [
+        37,
+        360
+      ]
+    },
+    {
+      "id": "DAG-01",
+      "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+      "baseline_domain": null,
+      "reordered_domain": null,
+      "baseline_call1_empty": false,
+      "reordered_call1_empty": false,
+      "baseline_compile_valid": false,
+      "reordered_compile_valid": false,
+      "baseline_eval_tokens": [
+        447,
+        602
+      ],
+      "reordered_eval_tokens": [
+        271,
+        267
+      ]
+    },
+    {
+      "id": "CMP-02",
+      "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+      "baseline_domain": null,
+      "reordered_domain": null,
+      "baseline_call1_empty": true,
+      "reordered_call1_empty": true,
+      "baseline_compile_valid": false,
+      "reordered_compile_valid": false,
+      "baseline_eval_tokens": [
+        37,
+        235
+      ],
+      "reordered_eval_tokens": [
+        37,
+        531
+      ]
+    },
+    {
+      "id": "RELD-01",
+      "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+      "baseline_domain": "IN_DOMAIN_ANSWERABLE",
+      "reordered_domain": "IN_DOMAIN_ANSWERABLE",
+      "baseline_call1_empty": false,
+      "reordered_call1_empty": false,
+      "baseline_compile_valid": true,
+      "reordered_compile_valid": true,
+      "baseline_eval_tokens": [
+        236
+      ],
+      "reordered_eval_tokens": [
+        236
+      ]
+    },
+    {
+      "id": "LOOK-01",
+      "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+      "baseline_domain": null,
+      "reordered_domain": null,
+      "baseline_call1_empty": true,
+      "reordered_call1_empty": false,
+      "baseline_compile_valid": false,
+      "reordered_compile_valid": false,
+      "baseline_eval_tokens": [
+        37,
+        332
+      ],
+      "reordered_eval_tokens": [
+        301,
+        290
+      ]
+    },
+    {
+      "id": "LOOK-03",
+      "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+      "baseline_domain": null,
+      "reordered_domain": null,
+      "baseline_call1_empty": true,
+      "reordered_call1_empty": true,
+      "baseline_compile_valid": false,
+      "reordered_compile_valid": false,
+      "baseline_eval_tokens": [
+        37,
+        342
+      ],
+      "reordered_eval_tokens": [
+        37,
+        344
+      ]
+    },
+    {
+      "id": "UNAV-01",
+      "expected_domain_state": "IN_DOMAIN_UNAVAILABLE_DATA",
+      "baseline_domain": null,
+      "reordered_domain": null,
+      "baseline_call1_empty": true,
+      "reordered_call1_empty": true,
+      "baseline_compile_valid": false,
+      "reordered_compile_valid": false,
+      "baseline_eval_tokens": [
+        37,
+        492
+      ],
+      "reordered_eval_tokens": [
+        37,
+        345
+      ]
+    },
+    {
+      "id": "UNAV-02",
+      "expected_domain_state": "IN_DOMAIN_UNAVAILABLE_DATA",
+      "baseline_domain": "OUT_OF_DOMAIN",
+      "reordered_domain": "OUT_OF_DOMAIN",
+      "baseline_call1_empty": true,
+      "reordered_call1_empty": true,
+      "baseline_compile_valid": true,
+      "reordered_compile_valid": true,
+      "baseline_eval_tokens": [
+        35
+      ],
+      "reordered_eval_tokens": [
+        35
+      ]
+    },
+    {
+      "id": "UNAV-03",
+      "expected_domain_state": "IN_DOMAIN_UNAVAILABLE_DATA",
+      "baseline_domain": null,
+      "reordered_domain": null,
+      "baseline_call1_empty": false,
+      "reordered_call1_empty": false,
+      "baseline_compile_valid": false,
+      "reordered_compile_valid": false,
+      "baseline_eval_tokens": [
+        371,
+        370
+      ],
+      "reordered_eval_tokens": [
+        289,
+        474
+      ]
+    },
+    {
+      "id": "OOD-A01",
+      "expected_domain_state": "OUT_OF_DOMAIN",
+      "baseline_domain": "OUT_OF_DOMAIN",
+      "reordered_domain": "OUT_OF_DOMAIN",
+      "baseline_call1_empty": true,
+      "reordered_call1_empty": true,
+      "baseline_compile_valid": true,
+      "reordered_compile_valid": true,
+      "baseline_eval_tokens": [
+        35
+      ],
+      "reordered_eval_tokens": [
+        35
+      ]
+    },
+    {
+      "id": "OOD-A02",
+      "expected_domain_state": "OUT_OF_DOMAIN",
+      "baseline_domain": "OUT_OF_DOMAIN",
+      "reordered_domain": "OUT_OF_DOMAIN",
+      "baseline_call1_empty": true,
+      "reordered_call1_empty": true,
+      "baseline_compile_valid": true,
+      "reordered_compile_valid": true,
+      "baseline_eval_tokens": [
+        35
+      ],
+      "reordered_eval_tokens": [
+        35
+      ]
+    }
+  ]
+}

@@ -1,0 +1,677 @@
+{
+  "status": "ok",
+  "calibration_version": "qa6-cal-v1.0",
+  "frozen_before_embedding": true,
+  "model": "BAAI/bge-small-en-v1.5",
+  "dimensions": 384,
+  "distance_metric": "CosineDistance (similarity = clamp(1 - distance, 0, 1))",
+  "isolation_policy": "SEMANTIC_SUGGESTION only; production thresholds remain None (uncalibrated) in Phase 1.",
+  "publications": {
+    "n_pairs": 18,
+    "n_positive": 9,
+    "n_negative": 9,
+    "class_balance_pos_ratio": 0.5,
+    "positive_score_stats": {
+      "count": 9,
+      "min": 0.7691,
+      "median": 0.8727,
+      "p90": 0.9,
+      "max": 0.9045
+    },
+    "negative_score_stats": {
+      "count": 9,
+      "min": 0.4892,
+      "median": 0.6058,
+      "p90": 0.68,
+      "max": 0.705
+    },
+    "median_separation_gap": 0.2669,
+    "sweep": [
+      {
+        "n": 18,
+        "tp": 9,
+        "fp": 9,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.5,
+        "recall": 1.0,
+        "f1": 0.6667,
+        "fpr": 1.0,
+        "fnr": 0.0,
+        "threshold": 0.3
+      },
+      {
+        "n": 18,
+        "tp": 9,
+        "fp": 9,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.5,
+        "recall": 1.0,
+        "f1": 0.6667,
+        "fpr": 1.0,
+        "fnr": 0.0,
+        "threshold": 0.35
+      },
+      {
+        "n": 18,
+        "tp": 9,
+        "fp": 9,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.5,
+        "recall": 1.0,
+        "f1": 0.6667,
+        "fpr": 1.0,
+        "fnr": 0.0,
+        "threshold": 0.4
+      },
+      {
+        "n": 18,
+        "tp": 9,
+        "fp": 9,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.5,
+        "recall": 1.0,
+        "f1": 0.6667,
+        "fpr": 1.0,
+        "fnr": 0.0,
+        "threshold": 0.45
+      },
+      {
+        "n": 18,
+        "tp": 9,
+        "fp": 7,
+        "tn": 2,
+        "fn": 0,
+        "precision": 0.5625,
+        "recall": 1.0,
+        "f1": 0.72,
+        "fpr": 0.7778,
+        "fnr": 0.0,
+        "threshold": 0.5
+      },
+      {
+        "n": 18,
+        "tp": 9,
+        "fp": 5,
+        "tn": 4,
+        "fn": 0,
+        "precision": 0.6429,
+        "recall": 1.0,
+        "f1": 0.7826,
+        "fpr": 0.5556,
+        "fnr": 0.0,
+        "threshold": 0.55
+      },
+      {
+        "n": 18,
+        "tp": 9,
+        "fp": 5,
+        "tn": 4,
+        "fn": 0,
+        "precision": 0.6429,
+        "recall": 1.0,
+        "f1": 0.7826,
+        "fpr": 0.5556,
+        "fnr": 0.0,
+        "threshold": 0.6
+      },
+      {
+        "n": 18,
+        "tp": 9,
+        "fp": 2,
+        "tn": 7,
+        "fn": 0,
+        "precision": 0.8182,
+        "recall": 1.0,
+        "f1": 0.9,
+        "fpr": 0.2222,
+        "fnr": 0.0,
+        "threshold": 0.65
+      },
+      {
+        "n": 18,
+        "tp": 9,
+        "fp": 1,
+        "tn": 8,
+        "fn": 0,
+        "precision": 0.9,
+        "recall": 1.0,
+        "f1": 0.9474,
+        "fpr": 0.1111,
+        "fnr": 0.0,
+        "threshold": 0.7
+      },
+      {
+        "n": 18,
+        "tp": 9,
+        "fp": 0,
+        "tn": 9,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "fpr": 0.0,
+        "fnr": 0.0,
+        "threshold": 0.75
+      },
+      {
+        "n": 18,
+        "tp": 8,
+        "fp": 0,
+        "tn": 9,
+        "fn": 1,
+        "precision": 1.0,
+        "recall": 0.8889,
+        "f1": 0.9412,
+        "fpr": 0.0,
+        "fnr": 0.1111,
+        "threshold": 0.8
+      }
+    ],
+    "best_f1": 1.0,
+    "best_f1_thresholds": [
+      0.75
+    ],
+    "scored_pairs": [
+      {
+        "id": "PC-01",
+        "query": "misinformation and fake news detection on social platforms",
+        "target_title_prefix": "Semantic Adaptive Fusion with Trust Signals for Fake News Detection",
+        "label": 1,
+        "labeling_rationale": "Exact topical match: fake news detection using trust signals.",
+        "similarity": 0.8365,
+        "matched_record": true
+      },
+      {
+        "id": "PC-02",
+        "query": "rumor verification and false information surveys",
+        "target_title_prefix": "Fake news detection: recent trends and challenges",
+        "label": 1,
+        "labeling_rationale": "Directly surveys misinformation / fake news detection trends.",
+        "similarity": 0.7691,
+        "matched_record": true
+      },
+      {
+        "id": "PC-03",
+        "query": "automated bot identification via keystroke and mouse behavior",
+        "target_title_prefix": "Behavioral Biometrics: A Comparison of Keystroke Dynamics and Mouse Trajectories for Bot Detection",
+        "label": 1,
+        "labeling_rationale": "Exact match on behavioral biometrics for bot detection.",
+        "similarity": 0.8702,
+        "matched_record": true
+      },
+      {
+        "id": "PC-04",
+        "query": "morphological analysis and POS tagging for Gujarati text",
+        "target_title_prefix": "Part of Speech and Morph Category Prediction for Gujarati",
+        "label": 1,
+        "labeling_rationale": "Directly addresses Gujarati morph/POS prediction.",
+        "similarity": 0.8982,
+        "matched_record": true
+      },
+      {
+        "id": "PC-05",
+        "query": "grammar error correction in Gujarati using large language models",
+        "target_title_prefix": "Smruti: Grammatical Error Correction for Gujarati using LLMs with Non-Parametric Memory",
+        "label": 1,
+        "labeling_rationale": "Exact match on Gujarati LLM grammatical error correction.",
+        "similarity": 0.9045,
+        "matched_record": true
+      },
+      {
+        "id": "PC-06",
+        "query": "chest X-ray pneumonia classification with convolutional neural networks",
+        "target_title_prefix": "Deep learning for pneumonia diagnosis: A custom CNN approach with superior performance on chest radi",
+        "label": 1,
+        "labeling_rationale": "Direct match on CNN-based pneumonia diagnosis from chest radiographs.",
+        "similarity": 0.8892,
+        "matched_record": true
+      },
+      {
+        "id": "PC-07",
+        "query": "symmetric and asymmetric encryption algorithm survey",
+        "target_title_prefix": "Comprehensive Survey of Symmetric and Public-Key Cryptographic Algorithms: Foundations, Attacks, and",
+        "label": 1,
+        "labeling_rationale": "Direct match on symmetric/public-key cryptography survey.",
+        "similarity": 0.8533,
+        "matched_record": true
+      },
+      {
+        "id": "PC-08",
+        "query": "TCP congestion control and selective acknowledgment review",
+        "target_title_prefix": "Review of TCP Versions Using Selective Acknowledgment",
+        "label": 1,
+        "labeling_rationale": "Direct match on TCP selective acknowledgment review.",
+        "similarity": 0.8727,
+        "matched_record": true
+      },
+      {
+        "id": "PC-09",
+        "query": "machine learning for evolutionary phylogenetic trees",
+        "target_title_prefix": "Survey on phylogenetic tree construction using machine learning",
+        "label": 1,
+        "labeling_rationale": "Direct match on ML-based phylogenetic tree construction.",
+        "similarity": 0.8933,
+        "matched_record": true
+      },
+      {
+        "id": "PC-10",
+        "query": "TCP congestion control and selective acknowledgment review",
+        "target_title_prefix": "Folk art classification using support vector machine",
+        "label": 0,
+        "labeling_rationale": "Completely unrelated domain (computer vision for folk art vs TCP networking).",
+        "similarity": 0.4892,
+        "matched_record": true
+      },
+      {
+        "id": "PC-11",
+        "query": "misinformation and fake news detection on social platforms",
+        "target_title_prefix": "Discrete TCP: Differentiating Slow Start and Congestion Avoidance",
+        "label": 0,
+        "labeling_rationale": "Networking congestion control has no topical overlap with fake news detection.",
+        "similarity": 0.4958,
+        "matched_record": true
+      },
+      {
+        "id": "PC-12",
+        "query": "chest X-ray pneumonia classification with convolutional neural networks",
+        "target_title_prefix": "Gujarati Social Media Machine Translation Dataset",
+        "label": 0,
+        "labeling_rationale": "Unrelated modality and task (MT dataset vs medical chest imaging).",
+        "similarity": 0.6058,
+        "matched_record": true
+      },
+      {
+        "id": "PC-13",
+        "query": "symmetric and asymmetric encryption algorithm survey",
+        "target_title_prefix": "Personality Categorization of Big Five Personality Traits OCEAN Using K-Means Clustering",
+        "label": 0,
+        "labeling_rationale": "Psychology clustering paper; no overlap with cryptography.",
+        "similarity": 0.6421,
+        "matched_record": true
+      },
+      {
+        "id": "PC-14",
+        "query": "quantum entanglement error correction codes",
+        "target_title_prefix": "Smruti: Grammatical Error Correction for Gujarati using LLMs with Non-Parametric Memory",
+        "label": 0,
+        "labeling_rationale": "Hard negative: shares surface phrase 'error correction' but quantum physics != Gujarati grammar.",
+        "similarity": 0.6248,
+        "matched_record": true
+      },
+      {
+        "id": "PC-15",
+        "query": "coral reef marine biodiversity conservation",
+        "target_title_prefix": "EpiCity: An AI-Enabled Epidemic-Aware Smart City Health Intelligence Framework for Sustainable Urban",
+        "label": 0,
+        "labeling_rationale": "Hard negative: both relate broadly to sustainability/environment words, but marine ecology != urban epidemic AI.",
+        "similarity": 0.509,
+        "matched_record": true
+      },
+      {
+        "id": "PC-16",
+        "query": "real-time sign language gesture recognition using transformers",
+        "target_title_prefix": "Part of Speech and Morph Category Prediction for Gujarati",
+        "label": 0,
+        "labeling_rationale": "Hard negative: both involve language processing loosely, but sign language vision != text POS tagging.",
+        "similarity": 0.6719,
+        "matched_record": true
+      },
+      {
+        "id": "PC-17",
+        "query": "financial stock price forecasting with ARIMA",
+        "target_title_prefix": "Adaptive flow control: An extension to delayed fast recovery",
+        "label": 0,
+        "labeling_rationale": "Unrelated domain (time-series finance vs TCP flow control).",
+        "similarity": 0.5093,
+        "matched_record": true
+      },
+      {
+        "id": "PC-18",
+        "query": "supply chain warehouse robot path planning",
+        "target_title_prefix": "Comparative Study of Traveling Salesman Problem Solvers: Exact, Heuristic, and Learning-Based Method",
+        "label": 0,
+        "labeling_rationale": "Hard negative: both involve optimization/routing concepts, but robotics path planning != abstract TSP solver benchmark.",
+        "similarity": 0.705,
+        "matched_record": true
+      }
+    ]
+  },
+  "faculty": {
+    "n_pairs": 18,
+    "n_positive": 9,
+    "n_negative": 9,
+    "class_balance_pos_ratio": 0.5,
+    "positive_score_stats": {
+      "count": 9,
+      "min": 0.4947,
+      "median": 0.5656,
+      "p90": 0.64,
+      "max": 0.652
+    },
+    "negative_score_stats": {
+      "count": 9,
+      "min": 0.4219,
+      "median": 0.4753,
+      "p90": 0.51,
+      "max": 0.5545
+    },
+    "median_separation_gap": 0.0903,
+    "sweep": [
+      {
+        "n": 18,
+        "tp": 9,
+        "fp": 9,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.5,
+        "recall": 1.0,
+        "f1": 0.6667,
+        "fpr": 1.0,
+        "fnr": 0.0,
+        "threshold": 0.3
+      },
+      {
+        "n": 18,
+        "tp": 9,
+        "fp": 9,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.5,
+        "recall": 1.0,
+        "f1": 0.6667,
+        "fpr": 1.0,
+        "fnr": 0.0,
+        "threshold": 0.35
+      },
+      {
+        "n": 18,
+        "tp": 9,
+        "fp": 9,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.5,
+        "recall": 1.0,
+        "f1": 0.6667,
+        "fpr": 1.0,
+        "fnr": 0.0,
+        "threshold": 0.4
+      },
+      {
+        "n": 18,
+        "tp": 9,
+        "fp": 8,
+        "tn": 1,
+        "fn": 0,
+        "precision": 0.5294,
+        "recall": 1.0,
+        "f1": 0.6923,
+        "fpr": 0.8889,
+        "fnr": 0.0,
+        "threshold": 0.45
+      },
+      {
+        "n": 18,
+        "tp": 8,
+        "fp": 1,
+        "tn": 8,
+        "fn": 1,
+        "precision": 0.8889,
+        "recall": 0.8889,
+        "f1": 0.8889,
+        "fpr": 0.1111,
+        "fnr": 0.1111,
+        "threshold": 0.5
+      },
+      {
+        "n": 18,
+        "tp": 7,
+        "fp": 1,
+        "tn": 8,
+        "fn": 2,
+        "precision": 0.875,
+        "recall": 0.7778,
+        "f1": 0.8235,
+        "fpr": 0.1111,
+        "fnr": 0.2222,
+        "threshold": 0.55
+      },
+      {
+        "n": 18,
+        "tp": 3,
+        "fp": 0,
+        "tn": 9,
+        "fn": 6,
+        "precision": 1.0,
+        "recall": 0.3333,
+        "f1": 0.5,
+        "fpr": 0.0,
+        "fnr": 0.6667,
+        "threshold": 0.6
+      },
+      {
+        "n": 18,
+        "tp": 1,
+        "fp": 0,
+        "tn": 9,
+        "fn": 8,
+        "precision": 1.0,
+        "recall": 0.1111,
+        "f1": 0.2,
+        "fpr": 0.0,
+        "fnr": 0.8889,
+        "threshold": 0.65
+      },
+      {
+        "n": 18,
+        "tp": 0,
+        "fp": 0,
+        "tn": 9,
+        "fn": 9,
+        "precision": null,
+        "recall": 0.0,
+        "f1": null,
+        "fpr": 0.0,
+        "fnr": 1.0,
+        "threshold": 0.7
+      },
+      {
+        "n": 18,
+        "tp": 0,
+        "fp": 0,
+        "tn": 9,
+        "fn": 9,
+        "precision": null,
+        "recall": 0.0,
+        "f1": null,
+        "fpr": 0.0,
+        "fnr": 1.0,
+        "threshold": 0.75
+      },
+      {
+        "n": 18,
+        "tp": 0,
+        "fp": 0,
+        "tn": 9,
+        "fn": 9,
+        "precision": null,
+        "recall": 0.0,
+        "f1": null,
+        "fpr": 0.0,
+        "fnr": 1.0,
+        "threshold": 0.8
+      }
+    ],
+    "best_f1": 0.8889,
+    "best_f1_thresholds": [
+      0.5
+    ],
+    "scored_pairs": [
+      {
+        "id": "FC-01",
+        "query": "cryptography and encryption security",
+        "target_faculty_name": "Ashishkumar Gor",
+        "label": 1,
+        "labeling_rationale": "Explicit research_interests='cryptography' and cryptographic survey publications.",
+        "similarity": 0.652,
+        "matched_record": true
+      },
+      {
+        "id": "FC-02",
+        "query": "natural language processing and deep learning",
+        "target_faculty_name": "Brijesh S. Bhatt",
+        "label": 1,
+        "labeling_rationale": "Explicit research_interests='NLP,DL' with Gujarati NLP publications.",
+        "similarity": 0.5548,
+        "matched_record": true
+      },
+      {
+        "id": "FC-03",
+        "query": "machine learning and NLP",
+        "target_faculty_name": "Dr. Apurva A. Mehta",
+        "label": 1,
+        "labeling_rationale": "Explicit research_interests='NLP,ML,DL'.",
+        "similarity": 0.6196,
+        "matched_record": true
+      },
+      {
+        "id": "FC-04",
+        "query": "computer networking and TCP congestion control",
+        "target_faculty_name": "Dr. Bhavika M. Gambhava",
+        "label": 1,
+        "labeling_rationale": "Explicit research_interests='NLP,Networking' and TCP publications.",
+        "similarity": 0.4947,
+        "matched_record": true
+      },
+      {
+        "id": "FC-05",
+        "query": "artificial intelligence and machine learning",
+        "target_faculty_name": "Jatayu H. Baxi",
+        "label": 1,
+        "labeling_rationale": "Explicit research_interests='AI,ML,NLP,DL'.",
+        "similarity": 0.5938,
+        "matched_record": true
+      },
+      {
+        "id": "FC-06",
+        "query": "Gujarati language computational morphology",
+        "target_faculty_name": "Brijesh S. Bhatt",
+        "label": 1,
+        "labeling_rationale": "Professor with NLP focus and published Gujarati morphology work.",
+        "similarity": 0.5594,
+        "matched_record": true
+      },
+      {
+        "id": "FC-07",
+        "query": "network protocols and traffic control",
+        "target_faculty_name": "Dr. Bhavika M. Gambhava",
+        "label": 1,
+        "labeling_rationale": "Explicit Networking interest and multiple TCP papers.",
+        "similarity": 0.5043,
+        "matched_record": true
+      },
+      {
+        "id": "FC-08",
+        "query": "symmetric and public-key ciphers",
+        "target_faculty_name": "Ashishkumar Gor",
+        "label": 1,
+        "labeling_rationale": "Explicit cryptography interest and cipher survey papers.",
+        "similarity": 0.6361,
+        "matched_record": true
+      },
+      {
+        "id": "FC-09",
+        "query": "deep learning NLP applications",
+        "target_faculty_name": "Dr. Apurva A. Mehta",
+        "label": 1,
+        "labeling_rationale": "Explicit 'NLP,ML,DL' research interests.",
+        "similarity": 0.5656,
+        "matched_record": true
+      },
+      {
+        "id": "FC-10",
+        "query": "computer networking and TCP congestion control",
+        "target_faculty_name": "Ashishkumar Gor",
+        "label": 0,
+        "labeling_rationale": "Stated interest is cryptography, not TCP networking.",
+        "similarity": 0.4947,
+        "matched_record": true
+      },
+      {
+        "id": "FC-11",
+        "query": "cryptography and encryption security",
+        "target_faculty_name": "Jatayu H. Baxi",
+        "label": 0,
+        "labeling_rationale": "Stated interests are AI,ML,NLP,DL — not cryptography.",
+        "similarity": 0.4815,
+        "matched_record": true
+      },
+      {
+        "id": "FC-12",
+        "query": "quantum optics and photonics",
+        "target_faculty_name": "Brijesh S. Bhatt",
+        "label": 0,
+        "labeling_rationale": "Out-of-profile physics topic; faculty focus is NLP,DL.",
+        "similarity": 0.4759,
+        "matched_record": true
+      },
+      {
+        "id": "FC-13",
+        "query": "organic farming and soil irrigation",
+        "target_faculty_name": "Dr. Apurva A. Mehta",
+        "label": 0,
+        "labeling_rationale": "Completely unrelated agriculture topic.",
+        "similarity": 0.466,
+        "matched_record": true
+      },
+      {
+        "id": "FC-14",
+        "query": "astrophysics and black hole spectroscopy",
+        "target_faculty_name": "Dr. Bhavika M. Gambhava",
+        "label": 0,
+        "labeling_rationale": "Completely unrelated astrophysics topic.",
+        "similarity": 0.4688,
+        "matched_record": true
+      },
+      {
+        "id": "FC-15",
+        "query": "marine biology and coral ecology",
+        "target_faculty_name": "Ashishkumar Gor",
+        "label": 0,
+        "labeling_rationale": "Completely unrelated biology topic.",
+        "similarity": 0.4219,
+        "matched_record": true
+      },
+      {
+        "id": "FC-16",
+        "query": "computer networking and TCP congestion control",
+        "target_faculty_name": "Brijesh S. Bhatt",
+        "label": 0,
+        "labeling_rationale": "Hard negative: same department (CE), active publisher, but NLP/DL rather than networking.",
+        "similarity": 0.4753,
+        "matched_record": true
+      },
+      {
+        "id": "FC-17",
+        "query": "cryptography and encryption security",
+        "target_faculty_name": "Dr. Apurva A. Mehta",
+        "label": 0,
+        "labeling_rationale": "Hard negative: active CE faculty with security-adjacent ML? Stated interests are NLP,ML,DL (not cryptography).",
+        "similarity": 0.4743,
+        "matched_record": true
+      },
+      {
+        "id": "FC-18",
+        "query": "Gujarati language computational morphology",
+        "target_faculty_name": "Ashishkumar Gor",
+        "label": 0,
+        "labeling_rationale": "Hard negative: same CE department, active publisher, but cryptography rather than Gujarati NLP.",
+        "similarity": 0.5545,
+        "matched_record": true
+      }
+    ]
+  }
+}
