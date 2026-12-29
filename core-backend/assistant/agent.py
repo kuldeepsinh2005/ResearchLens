@@ -318,6 +318,71 @@ def _direct_uuid_lookup(
     }
 
 
+def _context_from_bindings(
+    reverified_ctx: ValidatedConversationContext,
+    active_bindings: list[TrustedResolutionBinding],
+    last_interpreted: str,
+    question: str,
+) -> dict[str, Any]:
+    """Build next_conversation_context preserving ALL verified active bindings (<= 10 per entity)."""
+    recent = list(reverified_ctx.recent_messages)
+    if question and question.strip():
+        recent.append({"role": "user", "content": question.strip()[:500]})
+    if last_interpreted and last_interpreted.strip():
+        recent.append({"role": "assistant", "content": last_interpreted.strip()[:500]})
+    recent = recent[-6:]
+    return {
+        "recent_messages": recent,
+        "referenced_publication_ids": [b.resolved_id for b in active_bindings if b.entity_name == "Publication"][:10],
+        "referenced_faculty_ids": [b.resolved_id for b in active_bindings if b.entity_name == "FacultyProfile"][:10],
+        "referenced_department_ids": [b.resolved_id for b in active_bindings if b.entity_name == "Department"][:10],
+        "last_interpreted_summary": sanitize_text_snippet(last_interpreted, max_chars=300) or None,
+    }
+
+
+def _finish_preserved_empty(
+    *,
+    last_factual_obs: ExecutionObservation,
+    execution_mode: str,
+    last_interpreted: str,
+    suggestions: list[dict[str, Any]],
+    safe_trace: list[dict[str, Any]],
+    warnings: list[str],
+    warning_msg: str,
+    reverified_ctx: ValidatedConversationContext,
+    question: str,
+    started: float,
+) -> dict[str, Any]:
+    """Preserve factual EMPTY result when optional Step-2 suggestions fail or are invalid."""
+    if warning_msg not in warnings:
+        warnings.append(warning_msg)
+    final = last_factual_obs.final_result
+    return {
+        "http_status": 200,
+        "body": {
+            "status": "empty",
+            "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
+            "execution_mode": execution_mode,
+            "interpreted_as": last_interpreted,
+            "result_type": final.result_type.value,
+            "data": _extract_factual_data(final),
+            "suggestions": suggestions,
+            "clarification": None,
+            "provenance": final.provenance.to_dict(),
+            "safe_trace": safe_trace,
+            "warnings": warnings,
+            "error_code": None,
+            "next_conversation_context": build_next_conversation_context(
+                final_result=final,
+                interpreted_as=last_interpreted,
+                prior_context=reverified_ctx,
+                question=question,
+            ),
+            "duration_ms": _elapsed_ms(started),
+        },
+    }
+
+
 def _resolution_clarification_body(
     obs: ExecutionObservation,
     *,
@@ -328,13 +393,14 @@ def _resolution_clarification_body(
     prior_context: ValidatedConversationContext,
     question: str,
     started: float,
+    status_override: str | None = None,
 ) -> dict[str, Any]:
     final = obs.final_result
     rd = final.resolution
     return {
         "http_status": 200,
         "body": {
-            "status": "clarification_required",
+            "status": status_override or "clarification_required",
             "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
             "execution_mode": execution_mode,
             "interpreted_as": interpreted_as,
@@ -345,6 +411,7 @@ def _resolution_clarification_body(
                 "entity_name": rd.entity_name,
                 "outcome": rd.outcome.value,
                 "candidates": [c.to_dict() for c in rd.candidates],
+                "match_evidence": list(rd.match_evidence),
                 "message": (
                     f"Multiple or uncertain {rd.entity_name} matches were found; "
                     "please clarify which record you mean."
@@ -494,13 +561,9 @@ def run_agent_ask(
                     "safe_trace": safe_trace,
                     "warnings": warnings,
                     "error_code": error_code,
-                    "next_conversation_context": {
-                        "recent_messages": list(reverified_ctx.recent_messages),
-                        "referenced_publication_ids": [b.resolved_id for b in active_bindings if b.entity_name == "Publication"][:10],
-                        "referenced_faculty_ids": [b.resolved_id for b in active_bindings if b.entity_name == "FacultyProfile"][:10],
-                        "referenced_department_ids": [b.resolved_id for b in active_bindings if b.entity_name == "Department"][:10],
-                        "last_interpreted_summary": sanitize_text_snippet(last_interpreted, max_chars=300) or None,
-                    },
+                    "next_conversation_context": _context_from_bindings(
+                        reverified_ctx, active_bindings, last_interpreted, question
+                    ),
                     "duration_ms": _elapsed_ms(started),
                 },
             }
@@ -513,7 +576,7 @@ def run_agent_ask(
             "http_status": default_http_status,
             "body": {
                 "status": status_label,
-                "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
+                "domain_state": None if default_http_status == 503 else DomainState.IN_DOMAIN_ANSWERABLE.value,
                 "execution_mode": execution_mode,
                 "interpreted_as": last_interpreted or "",
                 "result_type": None,
@@ -561,6 +624,19 @@ def run_agent_ask(
                     summary=f"Planner failed ({exc.code}).",
                 ),
             )
+            if empty_followup_used and last_factual_obs is not None and last_factual_obs.final_result is not None:
+                return _finish_preserved_empty(
+                    last_factual_obs=last_factual_obs,
+                    execution_mode=execution_mode,
+                    last_interpreted=last_interpreted,
+                    suggestions=suggestions,
+                    safe_trace=safe_trace,
+                    warnings=warnings,
+                    warning_msg="Optional semantic suggestions could not be generated; factual EMPTY result preserved.",
+                    reverified_ctx=reverified_ctx,
+                    question=question,
+                    started=started,
+                )
             return _finish_with_preserved_evidence(
                 error_code=exc.code,
                 warning_msg=str(exc),
@@ -584,6 +660,19 @@ def run_agent_ask(
         )
 
         if outcome.status == "failed" or outcome.compiled_plan is None:
+            if empty_followup_used and last_factual_obs is not None and last_factual_obs.final_result is not None:
+                return _finish_preserved_empty(
+                    last_factual_obs=last_factual_obs,
+                    execution_mode=execution_mode,
+                    last_interpreted=last_interpreted,
+                    suggestions=suggestions,
+                    safe_trace=safe_trace,
+                    warnings=warnings,
+                    warning_msg="Optional semantic suggestions could not be generated; factual EMPTY result preserved.",
+                    reverified_ctx=reverified_ctx,
+                    question=question,
+                    started=started,
+                )
             return _finish_with_preserved_evidence(
                 error_code=outcome.error_code or "planning_failed",
                 warning_msg="Query planner could not construct a valid Query IR plan.",
@@ -591,6 +680,19 @@ def run_agent_ask(
             )
 
         if not outcome.domain_decision.is_answerable:
+            if empty_followup_used and last_factual_obs is not None and last_factual_obs.final_result is not None:
+                return _finish_preserved_empty(
+                    last_factual_obs=last_factual_obs,
+                    execution_mode=execution_mode,
+                    last_interpreted=last_interpreted,
+                    suggestions=suggestions,
+                    safe_trace=safe_trace,
+                    warnings=warnings,
+                    warning_msg="Optional semantic suggestions were skipped as non-answerable; factual EMPTY result preserved.",
+                    reverified_ctx=reverified_ctx,
+                    question=question,
+                    started=started,
+                )
             res = _non_answerable_response(
                 outcome.domain_decision,
                 execution_mode=execution_mode,
@@ -603,14 +705,25 @@ def run_agent_ask(
             return {"http_status": res["http_status"], "body": res["body"]}
 
         plan: QueryPlan = outcome.compiled_plan
-        last_interpreted = outcome.interpreted_as
 
         # Guard: EMPTY factual follow-up may ONLY add SEMANTIC_SUGGESTION suggestions (never widen AND to OR!).
         if empty_followup_used and adaptive_instruction is not None:
             out_node = plan.node_map().get(plan.output_node_id or "")
             if out_node is None or out_node.output_type != ResultType.SUGGESTION_SET:
-                warnings.append("Adaptive follow-up refused because it attempted a non-suggestion factual rewrite.")
-                break
+                return _finish_preserved_empty(
+                    last_factual_obs=last_factual_obs,
+                    execution_mode=execution_mode,
+                    last_interpreted=last_interpreted,
+                    suggestions=suggestions,
+                    safe_trace=safe_trace,
+                    warnings=warnings,
+                    warning_msg="Adaptive follow-up refused because it attempted a non-suggestion factual rewrite.",
+                    reverified_ctx=reverified_ctx,
+                    question=question,
+                    started=started,
+                )
+        else:
+            last_interpreted = outcome.interpreted_as
 
         fp = plan_fingerprint(plan, active_bindings)
         if fp in seen_fingerprints:
@@ -625,8 +738,21 @@ def run_agent_ask(
 
         final = obs.final_result
 
-        # 1) FAILED -> halt with stable error_code.
+        # 1) FAILED -> halt with stable error_code (or preserve factual EMPTY on optional Step 2).
         if obs.status == ObservationStatus.FAILED or final is None:
+            if empty_followup_used and last_factual_obs is not None and last_factual_obs.final_result is not None:
+                return _finish_preserved_empty(
+                    last_factual_obs=last_factual_obs,
+                    execution_mode=execution_mode,
+                    last_interpreted=last_interpreted,
+                    suggestions=suggestions,
+                    safe_trace=safe_trace,
+                    warnings=warnings,
+                    warning_msg="Optional semantic suggestions failed to execute; factual EMPTY result preserved.",
+                    reverified_ctx=reverified_ctx,
+                    question=question,
+                    started=started,
+                )
             return {
                 "http_status": 200,
                 "body": {
@@ -656,7 +782,19 @@ def run_agent_ask(
         if final.result_type == ResultType.SUGGESTION_SET:
             suggestions.extend(final.suggestions)
             if obs.status == ObservationStatus.PARTIAL_DATA:
-                base_prov = last_factual_obs.final_result.provenance.to_dict() if last_factual_obs and last_factual_obs.final_result else final.provenance.to_dict()
+                if last_factual_obs is not None and last_factual_obs.final_result is not None:
+                    return _finish_preserved_empty(
+                        last_factual_obs=last_factual_obs,
+                        execution_mode=execution_mode,
+                        last_interpreted=last_interpreted,
+                        suggestions=suggestions,
+                        safe_trace=safe_trace,
+                        warnings=warnings,
+                        warning_msg="Optional semantic suggestions were only partially available; factual EMPTY result preserved.",
+                        reverified_ctx=reverified_ctx,
+                        question=question,
+                        started=started,
+                    )
                 return {
                     "http_status": 200,
                     "body": {
@@ -665,15 +803,15 @@ def run_agent_ask(
                         "execution_mode": execution_mode,
                         "interpreted_as": last_interpreted,
                         "result_type": ResultType.SUGGESTION_SET.value,
-                        "data": _extract_factual_data(last_factual_obs.final_result) if last_factual_obs else None,
+                        "data": None,
                         "suggestions": suggestions,
                         "clarification": None,
-                        "provenance": base_prov,
+                        "provenance": final.provenance.to_dict(),
                         "safe_trace": safe_trace,
                         "warnings": warnings,
                         "error_code": None,
                         "next_conversation_context": build_next_conversation_context(
-                            final_result=last_factual_obs.final_result if last_factual_obs else None,
+                            final_result=None,
                             interpreted_as=last_interpreted,
                             prior_context=reverified_ctx,
                             question=question,
@@ -714,36 +852,15 @@ def run_agent_ask(
                 },
             }
 
-        # 3) PARTIAL_DATA -> halt immediately and preserve all evidence/flags (NEVER retry or coerce to EMPTY!).
-        if obs.status == ObservationStatus.PARTIAL_DATA:
-            return {
-                "http_status": 200,
-                "body": {
-                    "status": "partial_data",
-                    "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
-                    "execution_mode": execution_mode,
-                    "interpreted_as": last_interpreted,
-                    "result_type": final.result_type.value,
-                    "data": _extract_factual_data(final),
-                    "suggestions": suggestions,
-                    "clarification": None,
-                    "provenance": final.provenance.to_dict(),
-                    "safe_trace": safe_trace,
-                    "warnings": warnings,
-                    "error_code": None,
-                    "next_conversation_context": build_next_conversation_context(
-                        final_result=final,
-                        interpreted_as=last_interpreted,
-                        prior_context=reverified_ctx,
-                        question=question,
-                    ),
-                    "duration_ms": _elapsed_ms(started),
-                },
-            }
-
-        # 4) ResolutionResult handling (trusted two-stage handoff!).
+        # 3) ResolutionResult handling STRICTLY BEFORE generic PARTIAL_DATA so candidates,
+        #    match_evidence, clarification, and incomplete-scan semantics are never lost!
         if final.result_type == ResultType.RESOLUTION_RESULT and final.resolution is not None:
             rd = final.resolution
+            is_partial = obs.status == ObservationStatus.PARTIAL_DATA
+            for m in rd.match_evidence:
+                sm = sanitize_text_snippet(m, max_chars=200)
+                if sm and sm not in warnings:
+                    warnings.append(sm)
             if rd.outcome in {ResolutionOutcome.AMBIGUOUS, ResolutionOutcome.SUGGESTED}:
                 return _resolution_clarification_body(
                     obs,
@@ -754,12 +871,12 @@ def run_agent_ask(
                     prior_context=reverified_ctx,
                     question=question,
                     started=started,
+                    status_override="partial_data" if is_partial else None,
                 )
             if rd.outcome == ResolutionOutcome.NOT_FOUND:
-                budget_overflow = any(
+                budget_overflow = is_partial or any(
                     "budget" in m.lower() and "exceeded" in m.lower() for m in rd.match_evidence
                 )
-                warnings.extend(sanitize_text_snippet(m, max_chars=200) for m in rd.match_evidence)
                 return {
                     "http_status": 200,
                     "body": {
@@ -784,6 +901,19 @@ def run_agent_ask(
                         "duration_ms": _elapsed_ms(started),
                     },
                 }
+            # Never auto-bind a PARTIAL_DATA resolution.
+            if is_partial:
+                return _resolution_clarification_body(
+                    obs,
+                    execution_mode=execution_mode,
+                    interpreted_as=last_interpreted,
+                    safe_trace=safe_trace,
+                    warnings=warnings,
+                    prior_context=reverified_ctx,
+                    question=question,
+                    started=started,
+                    status_override="partial_data",
+                )
             try:
                 binding = bind_resolution_result(rd, caller_scope=caller_scope)
             except RuntimeContractError:
@@ -836,16 +966,40 @@ def run_agent_ask(
                         "safe_trace": safe_trace,
                         "warnings": warnings,
                         "error_code": "iteration_budget_exceeded",
-                        "next_conversation_context": build_next_conversation_context(
-                            final_result=final,
-                            interpreted_as=last_interpreted,
-                            prior_context=reverified_ctx,
-                            question=question,
+                        "next_conversation_context": _context_from_bindings(
+                            reverified_ctx, active_bindings, last_interpreted, question
                         ),
                         "duration_ms": _elapsed_ms(started),
                     },
                 }
             continue
+
+        # 4) Generic PARTIAL_DATA -> halt immediately and preserve all evidence/flags (NEVER retry or coerce to EMPTY!).
+        if obs.status == ObservationStatus.PARTIAL_DATA:
+            return {
+                "http_status": 200,
+                "body": {
+                    "status": "partial_data",
+                    "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
+                    "execution_mode": execution_mode,
+                    "interpreted_as": last_interpreted,
+                    "result_type": final.result_type.value,
+                    "data": _extract_factual_data(final),
+                    "suggestions": suggestions,
+                    "clarification": None,
+                    "provenance": final.provenance.to_dict(),
+                    "safe_trace": safe_trace,
+                    "warnings": warnings,
+                    "error_code": None,
+                    "next_conversation_context": build_next_conversation_context(
+                        final_result=final,
+                        interpreted_as=last_interpreted,
+                        prior_context=reverified_ctx,
+                        question=question,
+                    ),
+                    "duration_ms": _elapsed_ms(started),
+                },
+            }
 
         # 5) Factual EMPTY on retrieval/filter -> at most 1 adaptive SEMANTIC_SUGGESTION follow-up!
         last_factual_obs = obs

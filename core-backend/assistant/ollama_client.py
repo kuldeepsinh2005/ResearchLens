@@ -59,58 +59,18 @@ def get_ollama_planner_config() -> tuple[str, str, float]:
     return base_url, model, planner_timeout
 
 
-def call_ollama_planner(
+def _parse_and_log_ollama_response(
+    response: httpx.Response,
     *,
-    system_prompt: str,
-    user_payload: dict[str, Any],
-    remaining_deadline_s: float,
-    model_override: str | None = None,
-) -> dict[str, Any]:
-    """Invoke Ollama /api/chat with strict structured JSON output and bounded timeout."""
-    if remaining_deadline_s < MIN_OLLAMA_DEADLINE_S:
-        raise OllamaPlannerError(
-            "Insufficient request time remaining to invoke the query planner.",
-            code="timeout",
-        )
-
-    base_url, default_model, planner_timeout_s = get_ollama_planner_config()
-    model = (model_override or default_model).strip()
-    effective_timeout = min(planner_timeout_s, float(remaining_deadline_s))
-
-    body = {
-        "model": model,
-        "stream": False,
-        "format": PLANNER_JSON_SCHEMA,
-        "options": {
-            "temperature": 0,
-            "num_ctx": PLANNER_NUM_CTX,
-        },
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=True)},
-        ],
-    }
-
-    try:
-        with httpx.Client(timeout=effective_timeout, follow_redirects=False) as client:
-            response = client.post(f"{base_url}/api/chat", json=body)
-    except httpx.TimeoutException as exc:
-        logger.warning("QA-4 Ollama planner timed out (timeout=%.2fs).", effective_timeout)
-        raise OllamaPlannerError("Query planner request timed out.", code="timeout") from exc
-    except httpx.RequestError as exc:
-        logger.warning("QA-4 Ollama planner unreachable (%s).", type(exc).__name__)
-        raise OllamaPlannerError(
-            "Query planner service is currently unavailable.",
-            code="service_unavailable",
-        ) from exc
-
+    model: str,
+) -> tuple[dict[str, Any], dict[str, int | None]]:
     if response.status_code == 404:
         logger.warning("QA-4 Ollama model '%s' not found (HTTP 404).", model)
         raise OllamaPlannerError(
             "Configured query planner model is not available.",
             code="model_not_found",
         )
-    if response.status_code >= 400:
+    if response.status_code >= 300:
         logger.warning("QA-4 Ollama planner returned HTTP %s.", response.status_code)
         raise OllamaPlannerError(
             "Query planner upstream service returned an error.",
@@ -129,6 +89,20 @@ def call_ollama_planner(
         raise OllamaPlannerError(
             "Query planner returned an unexpected response shape.",
             code="malformed_planner_output",
+        )
+
+    # Integer-only token diagnostics (zero prompt, user text, or raw JSON logged).
+    prompt_eval = envelope.get("prompt_eval_count")
+    eval_cnt = envelope.get("eval_count")
+    usage: dict[str, int | None] = {
+        "prompt_eval_count": prompt_eval if isinstance(prompt_eval, int) and not isinstance(prompt_eval, bool) else None,
+        "eval_count": eval_cnt if isinstance(eval_cnt, int) and not isinstance(eval_cnt, bool) else None,
+    }
+    if usage["prompt_eval_count"] is not None or usage["eval_count"] is not None:
+        logger.info(
+            "QA-4 Ollama planner tokens: prompt_eval_count=%s eval_count=%s",
+            usage["prompt_eval_count"],
+            usage["eval_count"],
         )
 
     message = envelope.get("message")
@@ -152,6 +126,71 @@ def call_ollama_planner(
             "Query planner JSON output must be an object.",
             code="malformed_planner_output",
         )
+    return parsed, usage
+
+
+def call_ollama_planner_with_usage(
+    *,
+    system_prompt: str,
+    user_payload: dict[str, Any],
+    remaining_deadline_s: float,
+    model_override: str | None = None,
+) -> tuple[dict[str, Any], dict[str, int | None]]:
+    """Invoke Ollama /api/chat and return `(parsed_plan, integer_token_usage)`."""
+    if remaining_deadline_s < MIN_OLLAMA_DEADLINE_S:
+        raise OllamaPlannerError(
+            "Insufficient request time remaining to invoke the query planner.",
+            code="timeout",
+        )
+
+    base_url, default_model, planner_timeout_s = get_ollama_planner_config()
+    model = (model_override or default_model).strip()
+    effective_timeout = min(planner_timeout_s, float(remaining_deadline_s))
+
+    body = {
+        "model": model,
+        "stream": False,
+        "format": PLANNER_JSON_SCHEMA,
+        "options": {
+            "temperature": 0,
+            "num_ctx": PLANNER_NUM_CTX,
+        },
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, separators=(",", ":"))},
+        ],
+    }
+
+    try:
+        with httpx.Client(timeout=effective_timeout, follow_redirects=False) as client:
+            response = client.post(f"{base_url}/api/chat", json=body)
+    except httpx.TimeoutException as exc:
+        logger.warning("QA-4 Ollama planner timed out (timeout=%.2fs).", effective_timeout)
+        raise OllamaPlannerError("Query planner request timed out.", code="timeout") from exc
+    except httpx.RequestError as exc:
+        logger.warning("QA-4 Ollama planner unreachable (%s).", type(exc).__name__)
+        raise OllamaPlannerError(
+            "Query planner service is currently unavailable.",
+            code="service_unavailable",
+        ) from exc
+
+    return _parse_and_log_ollama_response(response, model=model)
+
+
+def call_ollama_planner(
+    *,
+    system_prompt: str,
+    user_payload: dict[str, Any],
+    remaining_deadline_s: float,
+    model_override: str | None = None,
+) -> dict[str, Any]:
+    """Invoke Ollama /api/chat with strict structured JSON output and bounded timeout."""
+    parsed, _ = call_ollama_planner_with_usage(
+        system_prompt=system_prompt,
+        user_payload=user_payload,
+        remaining_deadline_s=remaining_deadline_s,
+        model_override=model_override,
+    )
     return parsed
 
 
@@ -163,5 +202,6 @@ __all__ = [
     "OllamaPlannerError",
     "PLANNER_NUM_CTX",
     "call_ollama_planner",
+    "call_ollama_planner_with_usage",
     "get_ollama_planner_config",
 ]

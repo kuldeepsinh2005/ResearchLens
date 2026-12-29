@@ -14,7 +14,12 @@ from assistant.agent import run_agent_ask
 from assistant.compiler import compile_plan
 from assistant.domain_gate import NON_PUBLIC_DISCLAIMER
 from assistant.ollama_client import OllamaPlannerError
-from assistant.runtime_types import TrustedResolutionBinding
+from assistant.runtime_types import (
+    ExecutionObservation,
+    ProvenanceEnvelope,
+    RuntimeResult,
+    TrustedResolutionBinding,
+)
 from assistant.session_context import (
     ContextValidationError,
     ValidatedConversationContext,
@@ -25,7 +30,15 @@ from assistant.session_context import (
     validate_plan_uuids,
 )
 from assistant.trace_utils import SAFE_TRACE_KEYS
-from assistant.types import CallerScope, ResolutionOutcome
+from assistant.types import (
+    CallerScope,
+    DomainState,
+    ObservationStatus,
+    OperationType,
+    ResolutionOutcome,
+    ResultType,
+    TypedSourceIds,
+)
 from departments.models import Department
 from faculty.models import FacultyProfile
 from publications.models import (
@@ -401,3 +414,240 @@ class TestQA4AgentAndContext(TestCase):
         })
         errs = validate_plan_uuids(plan_probe, rev.all_uuids())
         self.assertTrue(errs)
+
+    def test_real_resolution_budget_overflow_not_found_and_ambiguous_partial_data(self):
+        # Real PostgreSQL QA-3 500-row budget overflow on PublicationAuthor
+        nf_rows = [
+            PublicationAuthor(
+                publication=self.p1,
+                faculty=None,
+                author_name=f"Alpha Overflow Padding Unrelated Long Name {i:04d}",
+                author_position=i + 10,
+                approval_status=None,
+            )
+            for i in range(510)
+        ]
+        PublicationAuthor.objects.bulk_create(nf_rows)
+
+        plan_nf = {
+            "plan_id": "p_res_nf",
+            "domain_state": "IN_DOMAIN_ANSWERABLE",
+            "output_node_id": "n1",
+            "nodes": [
+                {"id": "n1", "op": "resolve_entity", "inputs": [], "output_type": "ResolutionResult", "args": {"entity": "PublicationAuthor", "query": "Alpha"}},
+            ],
+        }
+        with patch("assistant.planner.call_ollama_planner", return_value=plan_nf) as mock_llm:
+            res_nf = run_agent_ask(question="Find author Alpha", validated_context=ValidatedConversationContext())
+        self.assertEqual(mock_llm.call_count, 1)
+        self.assertEqual(res_nf["body"]["status"], "partial_data")
+        self.assertEqual(res_nf["body"]["result_type"], "ResolutionResult")
+        self.assertEqual(res_nf["body"]["error_code"], "not_found")
+        self.assertTrue(res_nf["body"]["provenance"]["truncated"])
+        self.assertTrue(any("budget" in w.lower() for w in res_nf["body"]["warnings"]))
+        self.assertIsNone(res_nf["body"]["data"])
+
+        amb_rows = [
+            PublicationAuthor(
+                publication=self.p2,
+                faculty=None,
+                author_name=f"Zeta Matchable {i:03d}",
+                author_position=i + 10,
+                approval_status=None,
+            )
+            for i in range(510)
+        ]
+        PublicationAuthor.objects.bulk_create(amb_rows)
+        plan_amb = {
+            "plan_id": "p_res_amb",
+            "domain_state": "IN_DOMAIN_ANSWERABLE",
+            "output_node_id": "n1",
+            "nodes": [
+                {"id": "n1", "op": "resolve_entity", "inputs": [], "output_type": "ResolutionResult", "args": {"entity": "PublicationAuthor", "query": "Zeta Matchable"}},
+            ],
+        }
+        with patch("assistant.planner.call_ollama_planner", return_value=plan_amb) as mock_llm:
+            res_amb = run_agent_ask(question="Find author Zeta Matchable", validated_context=ValidatedConversationContext())
+        self.assertEqual(mock_llm.call_count, 1)
+        self.assertEqual(res_amb["body"]["status"], "partial_data")
+        self.assertEqual(res_amb["body"]["result_type"], "ResolutionResult")
+        self.assertIsNone(res_amb["body"]["data"])
+        self.assertIsNotNone(res_amb["body"]["clarification"])
+        self.assertEqual(res_amb["body"]["clarification"]["outcome"], "AMBIGUOUS")
+        self.assertTrue(res_amb["body"]["clarification"]["candidates"])
+        self.assertTrue(any("budget" in m.lower() for m in res_amb["body"]["clarification"]["match_evidence"]))
+        self.assertTrue(res_amb["body"]["provenance"]["truncated"])
+        self.assertEqual(res_amb["body"]["next_conversation_context"]["referenced_publication_ids"], [])
+
+    def test_multi_binding_iteration_budget_exit_preserves_all_verified_bindings(self):
+        step1 = {
+            "plan_id": "b1",
+            "domain_state": "IN_DOMAIN_ANSWERABLE",
+            "output_node_id": "n1",
+            "nodes": [
+                {"id": "n1", "op": "resolve_entity", "inputs": [], "output_type": "ResolutionResult", "args": {"entity": "FacultyProfile", "query": "Alice K. Patel"}},
+            ],
+        }
+        step2 = {
+            "plan_id": "b2",
+            "domain_state": "IN_DOMAIN_ANSWERABLE",
+            "output_node_id": "n1",
+            "nodes": [
+                {"id": "n1", "op": "resolve_entity", "inputs": [], "output_type": "ResolutionResult", "args": {"entity": "FacultyProfile", "query": "Bob Patel"}},
+            ],
+        }
+        # Step 3 hits MAX_AGENT_ITERATIONS=3 while resolving a third entity (or re-resolving with empty budget after 3 calls)
+        step3 = {
+            "plan_id": "b3",
+            "domain_state": "IN_DOMAIN_ANSWERABLE",
+            "output_node_id": "n1",
+            "nodes": [
+                {"id": "n1", "op": "resolve_entity", "inputs": [], "output_type": "ResolutionResult", "args": {"entity": "Department", "query": "CE"}},
+            ],
+        }
+        seq = [step1, step2, step3]
+        with patch("assistant.planner.call_ollama_planner", side_effect=lambda **kw: seq.pop(0)):
+            res = run_agent_ask(
+                question="Compare Alice K. Patel and Bob Patel in CE",
+                validated_context=ValidatedConversationContext(),
+            )
+        self.assertEqual(res["body"]["status"], "partial_data")
+        self.assertEqual(res["body"]["error_code"], "iteration_budget_exceeded")
+        self.assertEqual(
+            res["body"]["next_conversation_context"]["referenced_faculty_ids"],
+            [str(self.fac_alice.id), str(self.fac_bob.id)],
+        )
+        self.assertEqual(
+            res["body"]["next_conversation_context"]["referenced_department_ids"],
+            [str(self.dept_ce.id)],
+        )
+
+    def test_suggestion_partial_data_consistency_and_step2_failure_preservation(self):
+        # (a) Primary SEMANTIC_SUGGESTION returning PARTIAL_DATA keeps result_type=SuggestionSet
+        primary_sug_plan = {
+            "plan_id": "p_sug",
+            "domain_state": "IN_DOMAIN_ANSWERABLE",
+            "output_node_id": "n1",
+            "nodes": [
+                {"id": "n1", "op": "search", "inputs": [], "output_type": "SuggestionSet", "args": {"entity": "Publication", "query": "weather", "search_mode": "SEMANTIC_SUGGESTION"}},
+            ],
+        }
+        partial_sug_obs = ExecutionObservation(
+            plan_id="p_sug",
+            domain_state=DomainState.IN_DOMAIN_ANSWERABLE,
+            status=ObservationStatus.PARTIAL_DATA,
+            final_result=RuntimeResult(
+                result_type=ResultType.SUGGESTION_SET,
+                status=ObservationStatus.PARTIAL_DATA,
+                entity_name="Publication",
+                suggestions=[{"id": str(self.p1.id), "title": self.p1.title, "match_quality": "SEMANTIC_SUGGESTION"}],
+                provenance=ProvenanceEnvelope(
+                    operation_id="n1",
+                    operation_type=OperationType.SEARCH,
+                    result_type=ResultType.SUGGESTION_SET,
+                    status=ObservationStatus.PARTIAL_DATA,
+                    caller_scope=CallerScope(mode="PUBLIC"),
+                    source_ids=TypedSourceIds(),
+                    truncated=True,
+                ),
+            ),
+            node_provenance={},
+            total_duration_ms=1.0,
+            warnings=("embedding_backend_partial",),
+        )
+        with patch("assistant.planner.call_ollama_planner", return_value=primary_sug_plan), \
+             patch("assistant.agent.execute_plan", return_value=partial_sug_obs):
+            r_primary = run_agent_ask(question="Suggest weather papers", validated_context=ValidatedConversationContext())
+        self.assertEqual(r_primary["body"]["status"], "partial_data")
+        self.assertEqual(r_primary["body"]["result_type"], "SuggestionSet")
+        self.assertIsNone(r_primary["body"]["data"])
+        self.assertEqual(len(r_primary["body"]["suggestions"]), 1)
+        self.assertEqual(r_primary["body"]["next_conversation_context"]["referenced_publication_ids"], [])
+
+        # (b) Optional Step-2 failures after factual EMPTY ALL preserve status="empty" and factual result_type/data/provenance
+        step1_empty = {
+            "plan_id": "s1_e",
+            "domain_state": "IN_DOMAIN_ANSWERABLE",
+            "output_node_id": "n1",
+            "nodes": [
+                {"id": "n1", "op": "search", "inputs": [], "output_type": "EntitySet", "args": {"entity": "Publication", "query": "NoMatchZzz", "search_mode": "FACTUAL"}},
+            ],
+        }
+        step2_sug = primary_sug_plan
+        step2_ood = {"plan_id": "s2_o", "domain_state": "OUT_OF_DOMAIN", "output_node_id": None, "nodes": []}
+        step2_bad = {"plan_id": "s2_b", "domain_state": "IN_DOMAIN_ANSWERABLE", "output_node_id": "n1", "nodes": []}
+        step2_scan = {
+            "plan_id": "s2_w",
+            "domain_state": "IN_DOMAIN_ANSWERABLE",
+            "output_node_id": "n1",
+            "nodes": [{"id": "n1", "op": "scan", "inputs": [], "output_type": "EntitySet", "args": {"entity": "Publication"}}],
+        }
+        failed_sug_obs = ExecutionObservation(
+            plan_id="p_sug",
+            domain_state=DomainState.IN_DOMAIN_ANSWERABLE,
+            status=ObservationStatus.FAILED,
+            final_result=None,
+            node_provenance={},
+            total_duration_ms=1.0,
+            error_code="embedding_unavailable",
+        )
+
+        # 1. OllamaPlannerError on Step 2
+        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, OllamaPlannerError("down", code="timeout")]):
+            r_err = run_agent_ask(question="Find NoMatchZzz", validated_context=ValidatedConversationContext())
+        self.assertEqual(r_err["http_status"], 200)
+        self.assertEqual(r_err["body"]["status"], "empty")
+        self.assertEqual(r_err["body"]["result_type"], "EntitySet")
+        self.assertEqual(r_err["body"]["data"]["rows"], [])
+        self.assertIsNone(r_err["body"]["error_code"])
+
+        # 2. planning_failed on Step 2
+        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, step2_bad, step2_bad]):
+            r_pf = run_agent_ask(question="Find NoMatchZzz", validated_context=ValidatedConversationContext())
+        self.assertEqual(r_pf["body"]["status"], "empty")
+        self.assertEqual(r_pf["body"]["result_type"], "EntitySet")
+        self.assertIsNone(r_pf["body"]["error_code"])
+
+        # 3. non-answerable on Step 2
+        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, step2_ood]):
+            r_na = run_agent_ask(question="Find NoMatchZzz", validated_context=ValidatedConversationContext())
+        self.assertEqual(r_na["body"]["status"], "empty")
+        self.assertEqual(r_na["body"]["result_type"], "EntitySet")
+
+        # 4. non-suggestion rewrite on Step 2
+        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, step2_scan]):
+            r_rw = run_agent_ask(question="Find NoMatchZzz", validated_context=ValidatedConversationContext())
+        self.assertEqual(r_rw["body"]["status"], "empty")
+        self.assertEqual(r_rw["body"]["result_type"], "EntitySet")
+        self.assertTrue(any("non-suggestion" in w.lower() for w in r_rw["body"]["warnings"]))
+
+        # 5. execution FAILED on Step 2
+        from assistant.executor import execute_plan as real_exec
+        exec_calls = {"n": 0}
+
+        def _exec_seq(*args, **kwargs):
+            exec_calls["n"] += 1
+            return real_exec(*args, **kwargs) if exec_calls["n"] == 1 else failed_sug_obs
+
+        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, step2_sug]), \
+             patch("assistant.agent.execute_plan", side_effect=_exec_seq):
+            r_exf = run_agent_ask(question="Find NoMatchZzz", validated_context=ValidatedConversationContext())
+        self.assertEqual(r_exf["body"]["status"], "empty")
+        self.assertEqual(r_exf["body"]["result_type"], "EntitySet")
+        self.assertIsNone(r_exf["body"]["error_code"])
+
+        # 6. SuggestionSet PARTIAL_DATA on Step 2
+        exec_calls["n"] = 0
+
+        def _exec_partial(*args, **kwargs):
+            exec_calls["n"] += 1
+            return real_exec(*args, **kwargs) if exec_calls["n"] == 1 else partial_sug_obs
+
+        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, step2_sug]), \
+             patch("assistant.agent.execute_plan", side_effect=_exec_partial):
+            r_ex_p = run_agent_ask(question="Find NoMatchZzz", validated_context=ValidatedConversationContext())
+        self.assertEqual(r_ex_p["body"]["status"], "empty")
+        self.assertEqual(r_ex_p["body"]["result_type"], "EntitySet")
+        self.assertEqual(r_ex_p["body"]["data"]["rows"], [])
+        self.assertEqual(len(r_ex_p["body"]["suggestions"]), 1)
+        self.assertTrue(any("partially available" in w.lower() for w in r_ex_p["body"]["warnings"]))

@@ -181,11 +181,10 @@ def describe_plan(plan: QueryPlan) -> str:
         }
         return labels.get(plan.domain_state, "Request cannot be answered in ResearchLens.")
 
-    parts = [_describe_node(n) for n in plan.node_map().values()]
     # Preserve topological order
     nmap = plan.node_map()
     ordered_parts = [_describe_node(nmap[nid]) for nid in plan.topological_order if nid in nmap]
-    text = " -> ".join(ordered_parts or parts)
+    text = " -> ".join(ordered_parts)
     return sanitize_text_snippet(text, max_chars=300)
 
 

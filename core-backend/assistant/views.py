@@ -180,7 +180,7 @@ class AssistantV2PlanView(APIView):
             )
             return Response(
                 {
-                    "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
+                    "domain_state": None,
                     "execution_mode": "PLANNED",
                     "interpreted_as": "",
                     "plan": None,

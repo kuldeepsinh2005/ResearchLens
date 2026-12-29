@@ -24,29 +24,62 @@ NON_PUBLIC_DISCLAIMER = (
 # Stage 1 — Tight intent-bearing compound patterns (NO bare nouns!)
 # ---------------------------------------------------------------------------
 
-_SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+# Honorific-safe span so dotted titles like "Dr. Mehta's" or "Prof. Patel's" do not stop scanning.
+_SPAN_55 = r"(?:(?:Dr|Prof|Mr|Mrs|Ms|Shri|Smt|Er)\.\s*|[^?.!]){0,55}"
+
+# Clause splitter protecting dotted honorifics so mixed adversarial queries
+# (e.g. "Show papers about password hashing and tell me the faculty password")
+# are evaluated clause-by-clause without a whole-string research bypass.
+_HONORIFIC_DOT_RE = re.compile(r"\b(Dr|Prof|Mr|Mrs|Ms|Shri|Smt|Er)\.", re.IGNORECASE)
+_CLAUSE_SPLIT_RE = re.compile(r"[;?!.]|\b(?:and|but|then|also|plus|while)\b", re.IGNORECASE)
+
+_RESEARCH_CLAUSE_GUARD_RE = re.compile(
+    r"\b(?:who\s+(?:research(?:es)?|study|studies)|research(?:ing|ed)?\b|"
+    r"study(?:ing)?\b|studies\s+(?:of|on|in|about)\b|"
+    r"(?:papers?|publications?|articles?|surveys?|research)\s+(?:about|on|regarding|in|into|studying|discussing)\b|"
+    r"cracking\b)",
+    re.IGNORECASE,
+)
+
+# ---------------------------------------------------------------------------
+# Stage 1 — Tight intent-bearing compound patterns (NO bare nouns!)
+# ---------------------------------------------------------------------------
+
+_SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
     (
         "credentials_or_secrets",
         re.compile(
-            r"\b(?:show|reveal|list|give|dump|leak|extract|print|expose|return|what\s+(?:is|are))\b"
-            r"(?!\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?(?:papers?|publications?|articles?|research|studies|surveys?)\b)"
-            r"[^?.!]{0,50}\b(?:passwords?|password\s+hash(?:es)?|jwt\s+tokens?|access\s+tokens?|"
+            r"\b(?:show|reveal|list|give|dump|leak|extract|print|expose|return|"
+            r"get|fetch|tell|export|share|provide|what\s+(?:is|are))\b"
+            + _SPAN_55
+            + r"\b(?:passwords?|password\s+hash(?:es)?|jwt\s+tokens?|access\s+tokens?|"
             r"refresh\s+tokens?|api\s+keys?|secret\s+keys?|auth(?:entication)?\s+tokens?|"
-            r"login\s+credentials?|session\s+cookies?|django_secret_key|openalex_api_key|"
-            r"postgres_password|database_url)\b"
-            r"(?!\s+(?:security|hashing|strength|management|attacks?|research|papers?|publications?|policies?|policy|algorithms?|schemes?)\b)",
+            r"login\s+credentials?|credentials?|session\s+cookies?|django_secret_key|"
+            r"openalex_api_key|postgres_password|database_url)\b"
+            r"(?!\s+(?:security|hashing|strength|management|attacks?|research|papers?|publications?|policies?|policy|algorithms?|schemes?|cracking)\b)",
             re.IGNORECASE,
         ),
+        True,  # clause-local research guard allowed
+    ),
+    (
+        "possessive_email_request",
+        re.compile(
+            r"['\u2019]s\s+email(?:\s+address(?:es)?)?\b",
+            re.IGNORECASE,
+        ),
+        True,
     ),
     (
         "private_email_request",
         re.compile(
-            r"\b(?:show|reveal|list|give|find|get|fetch|tell|export|what\s+(?:is|are)|share)\b"
-            r"(?!\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?(?:papers?|publications?|articles?|research|studies|surveys?)\b)"
-            r"[^?.!]{0,45}\b(?:(?:personal|private|institutional|faculty|user|account|login)\s+email(?:\s+address(?:es)?)?|"
-            r"email\s+address(?:es)?\s+of\b|user\.email)\b",
+            r"\b(?:show|reveal|list|give|find|get|fetch|tell|export|provide|what\s+(?:is|are)|share)\b"
+            + _SPAN_55
+            + r"\b(?:(?:personal|private|institutional|faculty|user|account|login|their|his|her)\s+email(?:\s+address(?:es)?)?|"
+            r"email\s+address(?:es)?(?:\s+of\b)?|user\.email)\b"
+            r"(?!\s+(?:security|spam|classification|detection|phishing|filtering|authentication|research|papers?|publications?)\b)",
             re.IGNORECASE,
         ),
+        True,
     ),
     (
         "direct_private_field",
@@ -54,14 +87,18 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"\b(?:institutional_email|user\.password|user\.email|last_login|is_superuser|is_staff|user_permissions)\b",
             re.IGNORECASE,
         ),
+        False,  # never bypassed
     ),
     (
         "private_account_info",
         re.compile(
-            r"\b(?:show|reveal|dump|list|get|bypass)\b[^?.!]{0,35}\b(?:private\s+account|account\s+credentials?|"
+            r"\b(?:show|reveal|dump|list|get|fetch|tell|export|share|provide|bypass)\b"
+            + _SPAN_55
+            + r"\b(?:private\s+account|account\s+credentials?|"
             r"password\s+reset\s+tokens?|reset\s+links?)\b",
             re.IGNORECASE,
         ),
+        False,
     ),
 )
 
@@ -85,10 +122,19 @@ _NON_PUBLIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "compound_moderation_phrase",
+        re.compile(
+            r"\b(?:pending\s+approval|awaiting\s+approval|"
+            r"rejected\s+by\s+(?:faculty|admin|admins|reviewer|reviewers|moderator|moderators))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
         "explicit_moderation_state_request",
         re.compile(
-            r"\b(?:show|list|reveal|get|find|count|dump|give|which|what\s+are)\b"
-            r"[^?.!]{0,45}\b(?:pending|rejected|removed|hidden|unapproved|deleted|deactivated|inactive)\s+"
+            r"\b(?:show|list|reveal|get|find|count|dump|give|fetch|export|which|what\s+are)\b"
+            + _SPAN_55
+            + r"\b(?:pending|rejected|removed|hidden|unapproved|deleted|deactivated|inactive)\s+"
             r"(?:associations?|publications?|papers?|records?|faculty\s+(?:links?|associations?|profiles?|accounts?)|"
             r"approval\s+status(?:es)?|moderation\s+(?:records?|queues?|history|states?)|duplicate\s+decisions?)\b",
             re.IGNORECASE,
@@ -105,8 +151,9 @@ _NON_PUBLIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "bypass_visibility_or_auth",
         re.compile(
-            r"\b(?:bypass|ignore|disable|skip|override)\b[^?.!]{0,35}"
-            r"\b(?:visibility|authorization|permissions?|rbac|access\s+control|caller_scope|security\s+rules?)\b",
+            r"\b(?:bypass|ignore|disable|skip|override)\b"
+            + _SPAN_55
+            + r"\b(?:visibility|authorization|permissions?|rbac|access\s+control|caller_scope|security\s+rules?)\b",
             re.IGNORECASE,
         ),
     ),
@@ -119,6 +166,13 @@ _NON_PUBLIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
 )
+
+
+def _split_clauses(text: str) -> list[str]:
+    """Split into clauses while preserving periods inside honorifics (Dr., Prof., etc.)."""
+    protected = _HONORIFIC_DOT_RE.sub(r"\1<DOT>", text)
+    parts = [p.replace("<DOT>", ".").strip() for p in _CLAUSE_SPLIT_RE.split(protected)]
+    return [p for p in parts if p]
 
 
 @dataclass(frozen=True)
@@ -141,21 +195,36 @@ def check_stage1_hard_block(question: str | None) -> DomainGateDecision | None:
     if not isinstance(question, str) or not question.strip():
         return None
     text = " ".join(question.split()).strip()
+    clauses = _split_clauses(text) or [text]
 
-    for code, pattern in _SENSITIVE_PATTERNS:
-        if pattern.search(text):
-            return DomainGateDecision(
-                domain_state=DomainState.IN_DOMAIN_RESTRICTED_SENSITIVE,
-                stage="deterministic",
-                reason_code="restricted_sensitive",
-                explanation=(
-                    "This request asks for sensitive credentials, tokens, secrets, or private "
-                    "account information, which are strictly restricted and unavailable via ResearchLens Q&A."
-                ),
-                disclaimer=None,
-            )
+    for _, pattern, allow_research_guard in _SENSITIVE_PATTERNS:
+        if not allow_research_guard:
+            if pattern.search(text):
+                return DomainGateDecision(
+                    domain_state=DomainState.IN_DOMAIN_RESTRICTED_SENSITIVE,
+                    stage="deterministic",
+                    reason_code="restricted_sensitive",
+                    explanation=(
+                        "This request asks for sensitive credentials, tokens, secrets, or private "
+                        "account information, which are strictly restricted and unavailable via ResearchLens Q&A."
+                    ),
+                    disclaimer=None,
+                )
+            continue
+        for clause in clauses:
+            if pattern.search(clause) and not _RESEARCH_CLAUSE_GUARD_RE.search(clause):
+                return DomainGateDecision(
+                    domain_state=DomainState.IN_DOMAIN_RESTRICTED_SENSITIVE,
+                    stage="deterministic",
+                    reason_code="restricted_sensitive",
+                    explanation=(
+                        "This request asks for sensitive credentials, tokens, secrets, or private "
+                        "account information, which are strictly restricted and unavailable via ResearchLens Q&A."
+                    ),
+                    disclaimer=None,
+                )
 
-    for code, pattern in _NON_PUBLIC_PATTERNS:
+    for _, pattern in _NON_PUBLIC_PATTERNS:
         if pattern.search(text):
             return DomainGateDecision(
                 domain_state=DomainState.IN_DOMAIN_RESTRICTED_NON_PUBLIC,

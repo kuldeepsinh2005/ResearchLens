@@ -177,14 +177,32 @@ class TestQA4APIs(TestCase):
         sent_ctx = mock_llm.call_args.kwargs["user_payload"]["conversation_context"]
         self.assertEqual(sent_ctx["referenced_publication_ids"], [])
 
+        # Direct /api/v1/assistant/v2/ask/ check: non-public UUID is silently dropped and never trusted/returned
+        with patch("assistant.planner.call_ollama_planner", return_value=non_ans) as mock_llm:
+            r_ask_drop = self.client.post(
+                ASK_URL,
+                {
+                    "question": "Check weather",
+                    "conversation_context": {"referenced_publication_ids": [str(self.pub_hidden.id)]},
+                },
+                format="json",
+            )
+        self.assertEqual(r_ask_drop.status_code, 200)
+        sent_ask_ctx = mock_llm.call_args.kwargs["user_payload"]["conversation_context"]
+        self.assertEqual(sent_ask_ctx["referenced_publication_ids"], [])
+        self.assertEqual(r_ask_drop.data["next_conversation_context"]["referenced_publication_ids"], [])
+        self.assertNotIn(str(self.pub_hidden.id), str(r_ask_drop.data))
+
     def test_ollama_service_errors_return_503_and_planning_failed_returns_200(self):
         for err_code in ("service_unavailable", "timeout", "model_not_found", "upstream_error", "malformed_planner_output"):
             with patch("assistant.planner.call_ollama_planner", side_effect=OllamaPlannerError("down", code=err_code)):
                 rp = self.client.post(PLAN_URL, {"question": "Count papers"}, format="json")
                 ra = self.client.post(ASK_URL, {"question": "Count papers"}, format="json")
             self.assertEqual(rp.status_code, 503, msg=err_code)
+            self.assertIsNone(rp.data["domain_state"], msg=err_code)
             self.assertEqual(rp.data["error_code"], err_code)
             self.assertEqual(ra.status_code, 503, msg=err_code)
+            self.assertIsNone(ra.data["domain_state"], msg=err_code)
             self.assertEqual(ra.data["status"], "service_unavailable")
             self.assertEqual(ra.data["error_code"], err_code)
 
