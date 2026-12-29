@@ -194,6 +194,8 @@ class AssistantV2PlanView(APIView):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
+        ds = outcome.domain_decision
+        ds_label = ds.domain_state.value if ds is not None else "unclassified"
         append_trace_entry(
             safe_trace,
             build_trace_entry(
@@ -201,23 +203,23 @@ class AssistantV2PlanView(APIView):
                 op_id="planner",
                 operation="planner",
                 status=outcome.status,
-                summary=f"Planned {outcome.domain_decision.domain_state.value} (repairs={outcome.repair_attempts}).",
+                summary=f"Planned {ds_label} (repairs={outcome.repair_attempts}).",
             ),
         )
 
         warnings = list(outcome.warnings)
-        if not outcome.domain_decision.is_answerable:
-            if outcome.domain_decision.explanation:
-                warnings.append(outcome.domain_decision.explanation)
+        if ds is not None and not ds.is_answerable:
+            if ds.explanation:
+                warnings.append(ds.explanation)
             if (
-                outcome.domain_decision.domain_state == DomainState.IN_DOMAIN_RESTRICTED_NON_PUBLIC
-                and outcome.domain_decision.disclaimer
+                ds.domain_state == DomainState.IN_DOMAIN_RESTRICTED_NON_PUBLIC
+                and ds.disclaimer
             ):
-                warnings.append(outcome.domain_decision.disclaimer)
+                warnings.append(ds.disclaimer)
 
         return Response(
             {
-                "domain_state": outcome.domain_decision.domain_state.value,
+                "domain_state": ds.domain_state.value if ds is not None else None,
                 "execution_mode": "PLANNED",
                 "interpreted_as": outcome.interpreted_as,
                 "plan": outcome.compiled_plan.to_dict() if outcome.compiled_plan is not None else None,

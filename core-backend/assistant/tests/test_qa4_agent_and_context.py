@@ -10,18 +10,24 @@ import uuid
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 
-from assistant.agent import run_agent_ask
+from assistant.agent import _context_from_bindings, run_agent_ask
 from assistant.compiler import compile_plan
 from assistant.domain_gate import NON_PUBLIC_DISCLAIMER
 from assistant.ollama_client import OllamaPlannerError
 from assistant.runtime_types import (
     ExecutionObservation,
     ProvenanceEnvelope,
+    ResolutionCandidate,
+    ResolutionResultData,
     RuntimeResult,
     TrustedResolutionBinding,
 )
 from assistant.session_context import (
     ContextValidationError,
+    MAX_MESSAGE_CHARS,
+    MAX_RECENT_MESSAGES,
+    MAX_REFERENCED_IDS,
+    MAX_SUMMARY_CHARS,
     ValidatedConversationContext,
     build_untrusted_context_payload,
     plan_fingerprint,
@@ -651,3 +657,125 @@ class TestQA4AgentAndContext(TestCase):
         self.assertEqual(r_ex_p["body"]["data"]["rows"], [])
         self.assertEqual(len(r_ex_p["body"]["suggestions"]), 1)
         self.assertTrue(any("partially available" in w.lower() for w in r_ex_p["body"]["warnings"]))
+
+    def test_context_from_bindings_reuses_limits_and_deduplicates_before_cap(self):
+        pub_ids = [str(uuid.uuid4()) for _ in range(MAX_REFERENCED_IDS + 3)]
+        fac_a, fac_b = str(self.fac_alice.id), str(self.fac_bob.id)
+        dept_id = str(self.dept_ce.id)
+
+        def _b(ent, rid, label="lbl"):
+            return TrustedResolutionBinding(
+                entity_name=ent,
+                resolved_id=rid,
+                outcome=ResolutionOutcome.EXACT,
+                caller_scope=CallerScope(mode="PUBLIC"),
+                canonical_label=label,
+            )
+
+        # Duplicates placed BEFORE distinct tail IDs so dedup MUST happen before [:MAX_REFERENCED_IDS]
+        bindings = [
+            _b("Publication", pub_ids[0]),
+            _b("Publication", pub_ids[1]),
+            _b("Publication", pub_ids[0]),
+            *[_b("Publication", pid) for pid in pub_ids[2:]],
+            _b("FacultyProfile", fac_a),
+            _b("FacultyProfile", fac_b),
+            _b("FacultyProfile", fac_a),
+            _b("Department", dept_id),
+            _b("Department", dept_id),
+        ]
+        prior = ValidatedConversationContext(
+            recent_messages=tuple({"role": "user", "content": f"m{i}"} for i in range(MAX_RECENT_MESSAGES))
+        )
+        ctx = _context_from_bindings(prior, bindings, "S" * (MAX_MESSAGE_CHARS + 50), "Q" * (MAX_MESSAGE_CHARS + 50))
+        self.assertEqual(ctx["referenced_publication_ids"], pub_ids[:MAX_REFERENCED_IDS])
+        self.assertEqual(ctx["referenced_faculty_ids"], [fac_a, fac_b])
+        self.assertEqual(ctx["referenced_department_ids"], [dept_id])
+        self.assertEqual(len(ctx["recent_messages"]), MAX_RECENT_MESSAGES)
+        self.assertEqual(len(ctx["recent_messages"][-2]["content"]), MAX_MESSAGE_CHARS)
+        self.assertEqual(len(ctx["recent_messages"][-1]["content"]), MAX_MESSAGE_CHARS)
+        self.assertEqual(len(ctx["last_interpreted_summary"]), MAX_SUMMARY_CHARS)
+
+    def test_mocked_defensive_partial_exact_and_normalized_resolution_not_auto_bound(self):
+        # Defensive test only: QA-3 entity_resolver.py already downgrades truncated
+        # EXACT/NORMALIZED results on PublicationAuthor to AMBIGUOUS natively.
+        plan_res = {
+            "plan_id": "p_res_def",
+            "domain_state": "IN_DOMAIN_ANSWERABLE",
+            "output_node_id": "n1",
+            "nodes": [
+                {"id": "n1", "op": "resolve_entity", "inputs": [], "output_type": "ResolutionResult", "args": {"entity": "FacultyProfile", "query": "Alice K. Patel"}},
+            ],
+        }
+        cand = ResolutionCandidate("FacultyProfile", str(self.fac_alice.id), self.fac_alice.full_name, 1.0, "exact_name")
+        for outcome in (ResolutionOutcome.EXACT, ResolutionOutcome.NORMALIZED):
+            obs = ExecutionObservation(
+                plan_id="p_res_def",
+                domain_state=DomainState.IN_DOMAIN_ANSWERABLE,
+                status=ObservationStatus.PARTIAL_DATA,
+                final_result=RuntimeResult(
+                    result_type=ResultType.RESOLUTION_RESULT,
+                    status=ObservationStatus.PARTIAL_DATA,
+                    entity_name="FacultyProfile",
+                    resolution=ResolutionResultData(
+                        entity_name="FacultyProfile",
+                        query="Alice K. Patel",
+                        outcome=outcome,
+                        resolved_id=str(self.fac_alice.id),
+                        candidates=(cand,),
+                        match_evidence=("Bounded resolution budget (500) exceeded.",),
+                    ),
+                    provenance=ProvenanceEnvelope(
+                        operation_id="n1",
+                        operation_type=OperationType.RESOLVE_ENTITY,
+                        result_type=ResultType.RESOLUTION_RESULT,
+                        status=ObservationStatus.PARTIAL_DATA,
+                        caller_scope=CallerScope(mode="PUBLIC"),
+                        source_ids=TypedSourceIds(),
+                        truncated=True,
+                    ),
+                ),
+                node_provenance={},
+                total_duration_ms=1.0,
+            )
+            with patch("assistant.planner.call_ollama_planner", return_value=plan_res), \
+                 patch("assistant.agent.execute_plan", return_value=obs):
+                res = run_agent_ask(question="Find Alice K. Patel", validated_context=ValidatedConversationContext())
+            body = res["body"]
+            self.assertEqual(body["status"], "partial_data", msg=outcome.value)
+            self.assertEqual(body["result_type"], "ResolutionResult", msg=outcome.value)
+            self.assertIsNone(body["data"], msg=outcome.value)
+            self.assertEqual(body["error_code"], "incomplete_resolution", msg=outcome.value)
+            self.assertEqual(body["clarification"]["outcome"], outcome.value)
+            self.assertEqual(
+                body["clarification"]["message"],
+                "Resolution scan was incomplete; the match was not automatically bound.",
+            )
+            self.assertNotIn("Multiple or uncertain", body["clarification"]["message"])
+            self.assertTrue(body["provenance"]["truncated"])
+            self.assertEqual(body["next_conversation_context"]["referenced_faculty_ids"], [])
+
+    def test_planning_failed_domain_state_none_without_evidence_and_preserved_after_binding(self):
+        bad_plan = {"plan_id": "bad", "domain_state": "IN_DOMAIN_ANSWERABLE", "output_node_id": "n1", "nodes": []}
+        with patch("assistant.planner.call_ollama_planner", return_value=bad_plan):
+            r_no_ev = run_agent_ask(question="What are citation counts?", validated_context=ValidatedConversationContext())
+        self.assertEqual(r_no_ev["http_status"], 200)
+        self.assertEqual(r_no_ev["body"]["status"], "failed")
+        self.assertEqual(r_no_ev["body"]["error_code"], "planning_failed")
+        self.assertIsNone(r_no_ev["body"]["domain_state"])
+
+        step1_res = {
+            "plan_id": "s1",
+            "domain_state": "IN_DOMAIN_ANSWERABLE",
+            "output_node_id": "n1",
+            "nodes": [
+                {"id": "n1", "op": "resolve_entity", "inputs": [], "output_type": "ResolutionResult", "args": {"entity": "FacultyProfile", "query": "Alice K. Patel"}},
+            ],
+        }
+        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_res, bad_plan, bad_plan]):
+            r_with_b = run_agent_ask(question="Alice's papers", validated_context=ValidatedConversationContext())
+        self.assertEqual(r_with_b["http_status"], 200)
+        self.assertEqual(r_with_b["body"]["status"], "partial_data")
+        self.assertEqual(r_with_b["body"]["error_code"], "planning_failed")
+        self.assertEqual(r_with_b["body"]["domain_state"], "IN_DOMAIN_ANSWERABLE")
+        self.assertEqual(r_with_b["body"]["next_conversation_context"]["referenced_faculty_ids"], [str(self.fac_alice.id)])

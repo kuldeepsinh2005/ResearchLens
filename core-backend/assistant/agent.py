@@ -45,6 +45,10 @@ from .domain_gate import DomainGateDecision, check_stage1_hard_block
 from .ollama_client import MIN_OLLAMA_DEADLINE_S, OllamaPlannerError
 from .planner import plan_with_llm
 from .session_context import (
+    MAX_MESSAGE_CHARS,
+    MAX_RECENT_MESSAGES,
+    MAX_REFERENCED_IDS,
+    MAX_SUMMARY_CHARS,
     ValidatedConversationContext,
     build_next_conversation_context,
     parse_standalone_uuid,
@@ -160,7 +164,7 @@ def _non_answerable_response(
             "status": "restricted" if is_restricted else "unsupported",
             "domain_state": decision.domain_state.value,
             "execution_mode": execution_mode,
-            "interpreted_as": sanitize_text_snippet(summary, max_chars=300),
+            "interpreted_as": sanitize_text_snippet(summary, max_chars=MAX_SUMMARY_CHARS),
             "result_type": None,
             "data": None,
             "suggestions": [],
@@ -324,19 +328,25 @@ def _context_from_bindings(
     last_interpreted: str,
     question: str,
 ) -> dict[str, Any]:
-    """Build next_conversation_context preserving ALL verified active bindings (<= 10 per entity)."""
+    """Build next_conversation_context preserving deduplicated verified active bindings."""
     recent = list(reverified_ctx.recent_messages)
     if question and question.strip():
-        recent.append({"role": "user", "content": question.strip()[:500]})
+        recent.append({"role": "user", "content": question.strip()[:MAX_MESSAGE_CHARS]})
     if last_interpreted and last_interpreted.strip():
-        recent.append({"role": "assistant", "content": last_interpreted.strip()[:500]})
-    recent = recent[-6:]
+        recent.append({"role": "assistant", "content": last_interpreted.strip()[:MAX_MESSAGE_CHARS]})
+    recent = recent[-MAX_RECENT_MESSAGES:]
+
+    def _dedup_ids(entity_name: str) -> list[str]:
+        return list(
+            dict.fromkeys(b.resolved_id for b in active_bindings if b.entity_name == entity_name)
+        )[:MAX_REFERENCED_IDS]
+
     return {
         "recent_messages": recent,
-        "referenced_publication_ids": [b.resolved_id for b in active_bindings if b.entity_name == "Publication"][:10],
-        "referenced_faculty_ids": [b.resolved_id for b in active_bindings if b.entity_name == "FacultyProfile"][:10],
-        "referenced_department_ids": [b.resolved_id for b in active_bindings if b.entity_name == "Department"][:10],
-        "last_interpreted_summary": sanitize_text_snippet(last_interpreted, max_chars=300) or None,
+        "referenced_publication_ids": _dedup_ids("Publication"),
+        "referenced_faculty_ids": _dedup_ids("FacultyProfile"),
+        "referenced_department_ids": _dedup_ids("Department"),
+        "last_interpreted_summary": sanitize_text_snippet(last_interpreted, max_chars=MAX_SUMMARY_CHARS) or None,
     }
 
 
@@ -421,6 +431,52 @@ def _resolution_clarification_body(
             "safe_trace": safe_trace,
             "warnings": warnings,
             "error_code": "ambiguous_entity",
+            "next_conversation_context": build_next_conversation_context(
+                final_result=None,
+                interpreted_as=interpreted_as,
+                prior_context=prior_context,
+                question=question,
+            ),
+            "duration_ms": _elapsed_ms(started),
+        },
+    }
+
+
+def _partial_resolution_body(
+    obs: ExecutionObservation,
+    *,
+    execution_mode: str,
+    interpreted_as: str,
+    safe_trace: list[dict[str, Any]],
+    warnings: list[str],
+    prior_context: ValidatedConversationContext,
+    question: str,
+    started: float,
+) -> dict[str, Any]:
+    """Defensive partial-data response for an incomplete EXACT/NORMALIZED/HIGH_CONFIDENCE scan."""
+    final = obs.final_result
+    rd = final.resolution
+    return {
+        "http_status": 200,
+        "body": {
+            "status": "partial_data",
+            "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
+            "execution_mode": execution_mode,
+            "interpreted_as": interpreted_as,
+            "result_type": ResultType.RESOLUTION_RESULT.value,
+            "data": None,
+            "suggestions": [],
+            "clarification": {
+                "entity_name": rd.entity_name,
+                "outcome": rd.outcome.value,
+                "candidates": [c.to_dict() for c in rd.candidates],
+                "match_evidence": list(rd.match_evidence),
+                "message": "Resolution scan was incomplete; the match was not automatically bound.",
+            },
+            "provenance": final.provenance.to_dict(),
+            "safe_trace": safe_trace,
+            "warnings": warnings,
+            "error_code": "incomplete_resolution",
             "next_conversation_context": build_next_conversation_context(
                 final_result=None,
                 interpreted_as=interpreted_as,
@@ -576,7 +632,7 @@ def run_agent_ask(
             "http_status": default_http_status,
             "body": {
                 "status": status_label,
-                "domain_state": None if default_http_status == 503 else DomainState.IN_DOMAIN_ANSWERABLE.value,
+                "domain_state": None,
                 "execution_mode": execution_mode,
                 "interpreted_as": last_interpreted or "",
                 "result_type": None,
@@ -648,6 +704,11 @@ def run_agent_ask(
             if w not in warnings:
                 warnings.append(w)
 
+        ds_label = (
+            outcome.domain_decision.domain_state.value
+            if outcome.domain_decision is not None
+            else "unclassified"
+        )
         append_trace_entry(
             safe_trace,
             build_trace_entry(
@@ -655,7 +716,7 @@ def run_agent_ask(
                 op_id="planner",
                 operation="planner",
                 status=outcome.status,
-                summary=f"Planned {outcome.domain_decision.domain_state.value} (repairs={outcome.repair_attempts}).",
+                summary=f"Planned {ds_label} (repairs={outcome.repair_attempts}).",
             ),
         )
 
@@ -679,7 +740,7 @@ def run_agent_ask(
                 default_http_status=200,
             )
 
-        if not outcome.domain_decision.is_answerable:
+        if outcome.domain_decision is not None and not outcome.domain_decision.is_answerable:
             if empty_followup_used and last_factual_obs is not None and last_factual_obs.final_result is not None:
                 return _finish_preserved_empty(
                     last_factual_obs=last_factual_obs,
@@ -901,9 +962,10 @@ def run_agent_ask(
                         "duration_ms": _elapsed_ms(started),
                     },
                 }
-            # Never auto-bind a PARTIAL_DATA resolution.
+            # Defensive guard: never auto-bind a PARTIAL_DATA resolution even if
+            # EXACT/NORMALIZED/HIGH_CONFIDENCE ever arrives with incomplete scan status.
             if is_partial:
-                return _resolution_clarification_body(
+                return _partial_resolution_body(
                     obs,
                     execution_mode=execution_mode,
                     interpreted_as=last_interpreted,
@@ -912,7 +974,6 @@ def run_agent_ask(
                     prior_context=reverified_ctx,
                     question=question,
                     started=started,
-                    status_override="partial_data",
                 )
             try:
                 binding = bind_resolution_result(rd, caller_scope=caller_scope)

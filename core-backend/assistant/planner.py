@@ -55,7 +55,7 @@ from .session_context import (
     build_untrusted_context_payload,
     validate_plan_uuids,
 )
-from .trace_utils import describe_plan, redact_validation_errors
+from .trace_utils import describe_plan, redact_validation_errors, sanitize_text_snippet
 
 
 def _compact_few_shot_examples() -> list[dict[str, Any]]:
@@ -229,7 +229,7 @@ class PlannerOutcome:
     """Result returned by `plan_with_llm()` (validated QueryPlan or structured failure)."""
 
     status: str  # "ok" | "non_answerable" | "failed"
-    domain_decision: DomainGateDecision
+    domain_decision: DomainGateDecision | None = None
     raw_plan: dict[str, Any] | None = None
     compiled_plan: QueryPlan | None = None
     interpreted_as: str = ""
@@ -241,6 +241,67 @@ class PlannerOutcome:
 
 
 _MAX_REPAIR_PLAN_CHARS = 2000
+_MAX_REPAIR_STRING_CHARS = 120
+
+
+def _bound_repair_value(value: Any, *, max_str: int = _MAX_REPAIR_STRING_CHARS) -> Any:
+    """Sanitize and shorten oversized strings inside an invalid previous_plan summary."""
+    if isinstance(value, str):
+        cleaned = sanitize_text_snippet(value, max_chars=max_str + 20)
+        if len(cleaned) > max_str:
+            return cleaned[:max_str].rstrip() + "...[truncated]"
+        return cleaned
+    if isinstance(value, list):
+        return [_bound_repair_value(item, max_str=max_str) for item in value[:20]]
+    if isinstance(value, dict):
+        return {str(k)[:40]: _bound_repair_value(v, max_str=max_str) for k, v in list(value.items())[:20]}
+    return value
+
+
+def _summarize_oversized_previous_plan(
+    previous_plan: dict[str, Any],
+    *,
+    max_chars: int = _MAX_REPAIR_PLAN_CHARS,
+) -> str:
+    """Return a valid compact JSON structural summary strictly within `max_chars`."""
+    raw_nodes = previous_plan.get("nodes")
+    summarized_nodes: list[dict[str, Any]] = []
+    if isinstance(raw_nodes, list):
+        for n in raw_nodes:
+            if not isinstance(n, dict):
+                continue
+            summarized_nodes.append({
+                "id": _bound_repair_value(n.get("id"), max_str=60),
+                "op": _bound_repair_value(n.get("op"), max_str=60),
+                "inputs": _bound_repair_value(n.get("inputs"), max_str=60),
+                "output_type": _bound_repair_value(n.get("output_type"), max_str=60),
+                "args": _bound_repair_value(n.get("args"), max_str=_MAX_REPAIR_STRING_CHARS),
+            })
+
+    summary: dict[str, Any] = {
+        "plan_id": _bound_repair_value(previous_plan.get("plan_id"), max_str=80),
+        "domain_state": _bound_repair_value(previous_plan.get("domain_state"), max_str=80),
+        "output_node_id": _bound_repair_value(previous_plan.get("output_node_id"), max_str=80),
+        "nodes": summarized_nodes,
+        "truncated": True,
+    }
+    encoded = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded) <= max_chars:
+        return encoded
+
+    omitted = 0
+    while summary["nodes"] and len(encoded) > max_chars:
+        summary["nodes"].pop()
+        omitted += 1
+        summary["truncated_nodes_omitted"] = omitted
+        encoded = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+
+    if len(encoded) > max_chars:
+        summary["plan_id"] = _bound_repair_value(previous_plan.get("plan_id"), max_str=40)
+        summary["domain_state"] = _bound_repair_value(previous_plan.get("domain_state"), max_str=40)
+        summary["output_node_id"] = _bound_repair_value(previous_plan.get("output_node_id"), max_str=40)
+        encoded = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+    return encoded
 
 
 def _build_user_payload(
@@ -287,7 +348,9 @@ def _build_user_payload(
             if len(compact_prev) <= _MAX_REPAIR_PLAN_CHARS:
                 repair_obj["previous_plan"] = previous_plan
             else:
-                repair_obj["previous_plan_truncated"] = compact_prev[:_MAX_REPAIR_PLAN_CHARS]
+                repair_obj["previous_plan_truncated"] = _summarize_oversized_previous_plan(
+                    previous_plan, max_chars=_MAX_REPAIR_PLAN_CHARS
+                )
         payload["repair_request"] = repair_obj
     return payload
 
@@ -317,7 +380,7 @@ def plan_with_llm(
         if llm_calls_already_used + llm_calls_used >= max_llm_calls:
             return PlannerOutcome(
                 status="failed",
-                domain_decision=decision_for_llm_domain_state(DomainState.IN_DOMAIN_ANSWERABLE),
+                domain_decision=None,
                 raw_plan=last_raw,
                 validation_errors=tuple(last_errors or ["Agent LLM-call budget exhausted before planning completed."]),
                 repair_attempts=repair_attempts,
@@ -385,7 +448,7 @@ def plan_with_llm(
         if not can_repair:
             return PlannerOutcome(
                 status="failed",
-                domain_decision=decision_for_llm_domain_state(DomainState.IN_DOMAIN_ANSWERABLE),
+                domain_decision=None,
                 raw_plan=last_raw,
                 validation_errors=tuple(last_errors),
                 repair_attempts=repair_attempts,

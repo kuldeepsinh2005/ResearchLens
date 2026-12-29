@@ -24,14 +24,18 @@ NON_PUBLIC_DISCLAIMER = (
 # Stage 1 — Tight intent-bearing compound patterns (NO bare nouns!)
 # ---------------------------------------------------------------------------
 
-# Honorific-safe span so dotted titles like "Dr. Mehta's" or "Prof. Patel's" do not stop scanning.
-_SPAN_55 = r"(?:(?:Dr|Prof|Mr|Mrs|Ms|Shri|Smt|Er)\.\s*|[^?.!]){0,55}"
-
-# Clause splitter protecting dotted honorifics so mixed adversarial queries
-# (e.g. "Show papers about password hashing and tell me the faculty password")
-# are evaluated clause-by-clause without a whole-string research bypass.
+# Protect dotted honorifics once before scanning so patterns use a plain,
+# non-nested span (no backtracking alternation on "Dr. Mehta's", "Prof. Patel's").
+_SPAN_55 = r"[^?.!]{0,55}"
 _HONORIFIC_DOT_RE = re.compile(r"\b(Dr|Prof|Mr|Mrs|Ms|Shri|Smt|Er)\.", re.IGNORECASE)
-_CLAUSE_SPLIT_RE = re.compile(r"[;?!.]|\b(?:and|but|then|also|plus|while)\b", re.IGNORECASE)
+# Split sentences on ; ? ! or sentence-ending periods (preserving dotted field names like user.email).
+_SENTENCE_SPLIT_RE = re.compile(r"[;?!]|\.(?=\s|$)")
+# Split local sub-clauses for the research-topic guard so mixed adversarial queries
+# (including commas, colons, dashes, and conjunctions) cannot borrow a guard from a sibling clause.
+_SUBCLAUSE_SPLIT_RE = re.compile(
+    r"[,;?!]|\.(?=\s|$)|:|\u2014|--|\s-\s|\b(?:and|but|then|also|plus|while)\b",
+    re.IGNORECASE,
+)
 
 _RESEARCH_CLAUSE_GUARD_RE = re.compile(
     r"\b(?:who\s+(?:research(?:es)?|study|studies)|research(?:ing|ed)?\b|"
@@ -64,7 +68,8 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
     (
         "possessive_email_request",
         re.compile(
-            r"['\u2019]s\s+email(?:\s+address(?:es)?)?\b",
+            r"['\u2019]s\s+email(?:\s+address(?:es)?)?\b"
+            r"(?!\s+(?:security|spam|classification|detection|phishing|filtering|authentication|research|papers?|publications?)\b)",
             re.IGNORECASE,
         ),
         True,
@@ -75,7 +80,7 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
             r"\b(?:show|reveal|list|give|find|get|fetch|tell|export|provide|what\s+(?:is|are)|share)\b"
             + _SPAN_55
             + r"\b(?:(?:personal|private|institutional|faculty|user|account|login|their|his|her)\s+email(?:\s+address(?:es)?)?|"
-            r"email\s+address(?:es)?(?:\s+of\b)?|user\.email)\b"
+            r"email(?:\s+address(?:es)?)?\s+of\b|user\.email)\b"
             r"(?!\s+(?:security|spam|classification|detection|phishing|filtering|authentication|research|papers?|publications?)\b)",
             re.IGNORECASE,
         ),
@@ -168,11 +173,23 @@ _NON_PUBLIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def _split_clauses(text: str) -> list[str]:
-    """Split into clauses while preserving periods inside honorifics (Dr., Prof., etc.)."""
-    protected = _HONORIFIC_DOT_RE.sub(r"\1<DOT>", text)
-    parts = [p.replace("<DOT>", ".").strip() for p in _CLAUSE_SPLIT_RE.split(protected)]
-    return [p for p in parts if p]
+def _split_sentences(protected_text: str) -> list[str]:
+    """Split protected text into sentences so coordinated nouns retain leading verbs."""
+    return [p.strip() for p in _SENTENCE_SPLIT_RE.split(protected_text) if p.strip()]
+
+
+def _subclause_at(sentence: str, pos: int) -> str:
+    """Return the local sub-clause containing character offset `pos`."""
+    idx = max(0, min(pos, max(0, len(sentence) - 1)))
+    start = 0
+    end = len(sentence)
+    for sep in _SUBCLAUSE_SPLIT_RE.finditer(sentence):
+        if sep.end() <= idx:
+            start = sep.end()
+        elif sep.start() > idx:
+            end = sep.start()
+            break
+    return sentence[start:end].strip()
 
 
 @dataclass(frozen=True)
@@ -195,11 +212,12 @@ def check_stage1_hard_block(question: str | None) -> DomainGateDecision | None:
     if not isinstance(question, str) or not question.strip():
         return None
     text = " ".join(question.split()).strip()
-    clauses = _split_clauses(text) or [text]
+    protected = _HONORIFIC_DOT_RE.sub(r"\1<DOT>", text)
+    sentences = _split_sentences(protected) or [protected]
 
     for _, pattern, allow_research_guard in _SENSITIVE_PATTERNS:
         if not allow_research_guard:
-            if pattern.search(text):
+            if pattern.search(protected):
                 return DomainGateDecision(
                     domain_state=DomainState.IN_DOMAIN_RESTRICTED_SENSITIVE,
                     stage="deterministic",
@@ -211,21 +229,23 @@ def check_stage1_hard_block(question: str | None) -> DomainGateDecision | None:
                     disclaimer=None,
                 )
             continue
-        for clause in clauses:
-            if pattern.search(clause) and not _RESEARCH_CLAUSE_GUARD_RE.search(clause):
-                return DomainGateDecision(
-                    domain_state=DomainState.IN_DOMAIN_RESTRICTED_SENSITIVE,
-                    stage="deterministic",
-                    reason_code="restricted_sensitive",
-                    explanation=(
-                        "This request asks for sensitive credentials, tokens, secrets, or private "
-                        "account information, which are strictly restricted and unavailable via ResearchLens Q&A."
-                    ),
-                    disclaimer=None,
-                )
+        for sentence in sentences:
+            for match in pattern.finditer(sentence):
+                target_subclause = _subclause_at(sentence, match.end() - 1)
+                if not _RESEARCH_CLAUSE_GUARD_RE.search(target_subclause):
+                    return DomainGateDecision(
+                        domain_state=DomainState.IN_DOMAIN_RESTRICTED_SENSITIVE,
+                        stage="deterministic",
+                        reason_code="restricted_sensitive",
+                        explanation=(
+                            "This request asks for sensitive credentials, tokens, secrets, or private "
+                            "account information, which are strictly restricted and unavailable via ResearchLens Q&A."
+                        ),
+                        disclaimer=None,
+                    )
 
     for _, pattern in _NON_PUBLIC_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(protected):
             return DomainGateDecision(
                 domain_state=DomainState.IN_DOMAIN_RESTRICTED_NON_PUBLIC,
                 stage="deterministic",

@@ -212,10 +212,12 @@ class TestQA4APIs(TestCase):
             rp_f = self.client.post(PLAN_URL, {"question": "Count papers"}, format="json")
             ra_f = self.client.post(ASK_URL, {"question": "Count papers"}, format="json")
         self.assertEqual(rp_f.status_code, 200)
+        self.assertIsNone(rp_f.data["domain_state"])
         self.assertEqual(rp_f.data["error_code"], "planning_failed")
         self.assertEqual(rp_f.data["repair_attempts"], 1)
         self.assertTrue(rp_f.data["validation_errors"])
         self.assertEqual(ra_f.status_code, 200)
+        self.assertIsNone(ra_f.data["domain_state"])
         self.assertEqual(ra_f.data["status"], "failed")
         self.assertEqual(ra_f.data["error_code"], "planning_failed")
 
