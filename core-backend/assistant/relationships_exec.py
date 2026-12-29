@@ -42,6 +42,45 @@ from assistant.types import AuthorType
 
 from .runtime_types import RuntimeContractError
 
+PUB_BATCH_SIZE: int = 100
+
+
+def _iter_pub_id_chunks(
+    pub_qs,
+    *,
+    chunk_size: int = PUB_BATCH_SIZE,
+    max_scanned_pubs: int | None = None,
+    scan_state: dict[str, Any] | None = None,
+):
+    """Yield keyset-paginated chunks of Publication UUIDs ordered by id.
+
+    Keeping batching strictly on Publication.id ensures ALL author slots of any
+    single publication are always loaded inside the same chunk, preserving
+    per-publication Max(author_position), seed_slots, and self-slot exclusion.
+    """
+    last_id = None
+    scanned = scan_state["scanned"] if scan_state is not None else 0
+    base = pub_qs.order_by("id")
+    while True:
+        step = chunk_size
+        if max_scanned_pubs is not None:
+            remaining = max_scanned_pubs - scanned
+            if remaining <= 0:
+                probe = base.filter(id__gt=last_id).exists() if last_id is not None else base.exists()
+                if probe and scan_state is not None:
+                    scan_state["incomplete"] = True
+                break
+            step = min(chunk_size, remaining)
+        qs = base.filter(id__gt=last_id) if last_id is not None else base
+        chunk = list(qs.values_list("id", flat=True)[:step])
+        if not chunk:
+            break
+        last_id = chunk[-1]
+        scanned += len(chunk)
+        if scan_state is not None:
+            scan_state["scanned"] = scanned
+        yield chunk
+
 
 def _is_ambiguous_initial_name(norm_name: str) -> bool:
     """Return True for single-token names or first-initial-only names like 'a patel'."""
@@ -187,76 +226,108 @@ class TraversalOutput:
     dept_ids: tuple[str, ...]
     author_ids: tuple[str, ...]
     notes: tuple[str, ...] = ()
+    scan_incomplete: bool = False
 
 
 def execute_traverse_relationship(
     rel: RelationshipSpec,
     *,
-    source_ids: list[str],
+    source_ids: list[str] | None = None,
+    source_queryset: Any | None = None,
     direction: str,
     depth: int = 1,
     author_role: str | None = None,
     max_intermediate: int = 500,
+    max_scanned_pubs: int | None = None,
 ) -> TraversalOutput:
-    """Execute one of the 6 registered relationships strictly inside public visibility."""
-    if not source_ids:
+    """Execute one of the 6 registered relationships strictly inside public visibility.
+
+    All publication/author scans use keyset-batched Publication.id chunks so no
+    unbounded `public_pub_ids = set(...)` or `all_authors = list(...)` is ever
+    materialized while keeping all author slots of each publication together.
+    """
+    src_list = list(source_ids) if source_ids else []
+    if source_queryset is None and not src_list:
         target = rel.source_entity if direction == "reverse" else rel.target_entity
         return TraversalOutput(target, [], 0, False, (), (), (), ())
 
     public_pub_qs = get_public_publications_queryset()
-    public_pub_ids = set(str(x) for x in public_pub_qs.values_list("id", flat=True))
     active_faculty_qs = get_active_public_faculty_queryset()
     active_faculty_map: dict[str, FacultyProfile] = {str(f.id): f for f in active_faculty_qs}
     active_faculty_ids = set(active_faculty_map.keys())
+    scan_state: dict[str, Any] = {"scanned": 0, "incomplete": False}
+
+    def _source_pub_qs():
+        if source_queryset is not None:
+            return public_pub_qs.filter(id__in=source_queryset.values("id"))
+        return public_pub_qs.filter(id__in=src_list)
+
+    def _source_faculty_ids() -> list[str]:
+        if source_queryset is not None:
+            return [
+                str(x)
+                for x in active_faculty_qs.filter(id__in=source_queryset.values("id")).values_list("id", flat=True)
+            ]
+        return [sid for sid in src_list if sid in active_faculty_ids]
 
     # --- 1. listed_authors (Publication <-> PublicationAuthor) ---
     if rel.name == "listed_authors":
         if direction == "forward":
-            pub_ids = [sid for sid in source_ids if sid in public_pub_ids]
-            max_pos_map = _pub_max_positions(set(pub_ids))
-            qs = (
-                PublicationAuthor.objects.select_related("publication")
-                .filter(publication_id__in=pub_ids)
-                .order_by("publication_id", "author_position", "id")
-            )
             dedup: set[tuple[str, int]] = set()
             out_rows: list[dict[str, Any]] = []
-            for a in qs:
-                pid = str(a.publication_id)
-                if not _matches_author_role(a.author_position, max_pos_map.get(pid, 0), author_role):
-                    continue
-                dk = (pid, a.author_position)
-                if dk in dedup:
-                    continue
-                dedup.add(dk)
-                row = {
-                    **_safe_author_dict(a, active_faculty_ids),
-                    "id": str(a.id),
-                    "source_publication_id": pid,
-                    "association_scope": rel.association_scope.value,
-                }
-                out_rows.append(row)
+            for pub_chunk in _iter_pub_id_chunks(
+                _source_pub_qs(), max_scanned_pubs=max_scanned_pubs, scan_state=scan_state
+            ):
+                chunk_authors = list(
+                    PublicationAuthor.objects.filter(publication_id__in=pub_chunk)
+                    .order_by("publication_id", "author_position", "id")
+                )
+                chunk_max_pos: dict[str, int] = {}
+                for a in chunk_authors:
+                    pid = str(a.publication_id)
+                    if a.author_position > chunk_max_pos.get(pid, 0):
+                        chunk_max_pos[pid] = a.author_position
+                for a in chunk_authors:
+                    pid = str(a.publication_id)
+                    if not _matches_author_role(a.author_position, chunk_max_pos.get(pid, 0), author_role):
+                        continue
+                    dk = (pid, a.author_position)
+                    if dk in dedup:
+                        continue
+                    dedup.add(dk)
+                    out_rows.append({
+                        **_safe_author_dict(a, active_faculty_ids),
+                        "id": str(a.id),
+                        "source_publication_id": pid,
+                        "association_scope": rel.association_scope.value,
+                    })
             total = len(out_rows)
             sliced = out_rows[:max_intermediate]
+            incomplete = bool(scan_state["incomplete"])
+            notes = ("scan_incomplete",) if incomplete else ()
             return TraversalOutput(
                 target_entity="PublicationAuthor",
                 rows=sliced,
                 total_count=total,
-                truncated=total > len(sliced),
+                truncated=incomplete or (total > len(sliced)),
                 pub_ids=tuple(sorted({r["source_publication_id"] for r in sliced})),
                 faculty_ids=tuple(sorted({r["PublicationAuthor.faculty_id"] for r in sliced if r["PublicationAuthor.faculty_id"]})),
                 dept_ids=(),
                 author_ids=tuple(sorted({r["id"] for r in sliced})),
+                notes=notes,
+                scan_incomplete=incomplete,
             )
         # reverse: PublicationAuthor -> Publication
-        authors = list(
-            PublicationAuthor.objects.select_related("publication")
-            .filter(id__in=source_ids, publication_id__in=public_pub_ids)
-            .order_by("publication_id", "author_position")
+        author_filter_qs = PublicationAuthor.objects.select_related("publication").filter(
+            publication_id__in=public_pub_qs.values("id")
         )
+        if source_queryset is not None:
+            author_filter_qs = author_filter_qs.filter(id__in=source_queryset.values("id"))
+        else:
+            author_filter_qs = author_filter_qs.filter(id__in=src_list)
         seen_pubs: set[str] = set()
         out_rows = []
-        for a in authors:
+        for a in author_filter_qs.order_by("publication_id", "author_position", "id").iterator(chunk_size=200):
             pid = str(a.publication_id)
             if pid in seen_pubs:
                 continue
@@ -281,170 +352,220 @@ def execute_traverse_relationship(
             approval_status=ApprovalStatus.APPROVED,
             is_removed=False,
             faculty_id__in=list(active_faculty_ids),
-            publication_id__in=list(public_pub_ids),
+            publication_id__in=public_pub_qs.values("id"),
         )
         if direction == "forward":
-            pub_ids = [sid for sid in source_ids if sid in public_pub_ids]
-            max_pos_map = _pub_max_positions(set(pub_ids))
-            links = base_links.filter(publication_id__in=pub_ids).order_by("publication_id", "author_position", "id")
             dedup_pf: set[tuple[str, str]] = set()
             out_rows = []
-            for a in links:
-                pid, fid = str(a.publication_id), str(a.faculty_id)
-                if not _matches_author_role(a.author_position, max_pos_map.get(pid, 0), author_role):
-                    continue
-                if (pid, fid) in dedup_pf:
-                    continue
-                dedup_pf.add((pid, fid))
-                out_rows.append({
-                    "id": fid,
-                    **_safe_faculty_dict(active_faculty_map[fid]),
-                    "source_publication_id": pid,
-                    "author_position": a.author_position,
-                    "association_scope": "APPROVED_FACULTY",
-                    "author_type": AuthorType.DDU_FACULTY.value,
-                })
+            for pub_chunk in _iter_pub_id_chunks(
+                _source_pub_qs(), max_scanned_pubs=max_scanned_pubs, scan_state=scan_state
+            ):
+                max_pos_map = _pub_max_positions({str(pid) for pid in pub_chunk})
+                links = base_links.filter(publication_id__in=pub_chunk).order_by("publication_id", "author_position", "id")
+                for a in links:
+                    pid, fid = str(a.publication_id), str(a.faculty_id)
+                    if not _matches_author_role(a.author_position, max_pos_map.get(pid, 0), author_role):
+                        continue
+                    if (pid, fid) in dedup_pf:
+                        continue
+                    dedup_pf.add((pid, fid))
+                    out_rows.append({
+                        "id": fid,
+                        **_safe_faculty_dict(active_faculty_map[fid]),
+                        "source_publication_id": pid,
+                        "author_position": a.author_position,
+                        "association_scope": "APPROVED_FACULTY",
+                        "author_type": AuthorType.DDU_FACULTY.value,
+                    })
             total = len(out_rows)
             sliced = out_rows[:max_intermediate]
+            incomplete = bool(scan_state["incomplete"])
+            notes = ("scan_incomplete",) if incomplete else ()
             return TraversalOutput(
                 target_entity="FacultyProfile",
                 rows=sliced,
                 total_count=total,
-                truncated=total > len(sliced),
+                truncated=incomplete or (total > len(sliced)),
                 pub_ids=tuple(sorted({r["source_publication_id"] for r in sliced})),
                 faculty_ids=tuple(sorted({r["id"] for r in sliced})),
                 dept_ids=tuple(sorted({r["FacultyProfile.department_id"] for r in sliced})),
                 author_ids=(),
+                notes=notes,
+                scan_incomplete=incomplete,
             )
-        # reverse: FacultyProfile -> Publication
-        fids = [sid for sid in source_ids if sid in active_faculty_ids]
-        links = list(base_links.filter(faculty_id__in=fids).order_by("-publication__publication_year", "publication__title", "publication_id"))
-        max_pos_map = _pub_max_positions({str(a.publication_id) for a in links})
+        # reverse: FacultyProfile -> Publication (keyset-batched by Publication.id)
+        fids = _source_faculty_ids()
+        if not fids:
+            return TraversalOutput("Publication", [], 0, False, (), (), (), ())
+        pub_scope_qs = public_pub_qs.filter(
+            id__in=base_links.filter(faculty_id__in=fids).values("publication_id")
+        ).distinct()
         dedup_fp: set[tuple[str, str]] = set()
         out_rows = []
-        for a in links:
-            pid, fid = str(a.publication_id), str(a.faculty_id)
-            if not _matches_author_role(a.author_position, max_pos_map.get(pid, 0), author_role):
-                continue
-            if (pid, fid) in dedup_fp:
-                continue
-            dedup_fp.add((pid, fid))
-            out_rows.append({
-                "id": pid,
-                **_safe_pub_dict(a.publication),
-                "source_faculty_id": fid,
-                "author_position": a.author_position,
-                "association_scope": "APPROVED_FACULTY",
-            })
+        for pub_chunk in _iter_pub_id_chunks(
+            pub_scope_qs, max_scanned_pubs=max_scanned_pubs, scan_state=scan_state
+        ):
+            max_pos_map = _pub_max_positions({str(pid) for pid in pub_chunk})
+            links = base_links.filter(faculty_id__in=fids, publication_id__in=pub_chunk).order_by(
+                "publication_id", "author_position", "id"
+            )
+            for a in links:
+                pid, fid = str(a.publication_id), str(a.faculty_id)
+                if not _matches_author_role(a.author_position, max_pos_map.get(pid, 0), author_role):
+                    continue
+                if (pid, fid) in dedup_fp:
+                    continue
+                dedup_fp.add((pid, fid))
+                out_rows.append({
+                    "id": pid,
+                    **_safe_pub_dict(a.publication),
+                    "source_faculty_id": fid,
+                    "author_position": a.author_position,
+                    "association_scope": "APPROVED_FACULTY",
+                })
+        out_rows.sort(
+            key=lambda r: (-r["Publication.publication_year"], r["Publication.title"], r["id"], r["source_faculty_id"])
+        )
         total = len(out_rows)
         sliced = out_rows[:max_intermediate]
+        incomplete = bool(scan_state["incomplete"])
+        notes = ("scan_incomplete",) if incomplete else ()
         return TraversalOutput(
             target_entity="Publication",
             rows=sliced,
             total_count=total,
-            truncated=total > len(sliced),
+            truncated=incomplete or (total > len(sliced)),
             pub_ids=tuple(sorted({r["id"] for r in sliced})),
             faculty_ids=tuple(sorted({r["source_faculty_id"] for r in sliced})),
             dept_ids=(),
             author_ids=(),
+            notes=notes,
+            scan_incomplete=incomplete,
         )
 
     # --- 3. raw_matched_faculty (unified public identity; order-independent dedup) ---
     if rel.name == "raw_matched_faculty":
         if direction == "forward":
-            pub_ids = [sid for sid in source_ids if sid in public_pub_ids]
-            max_pos_map = _pub_max_positions(set(pub_ids))
-            authors = list(
-                PublicationAuthor.objects.select_related("publication")
-                .filter(publication_id__in=pub_ids)
-                .order_by("publication_id", "author_position", "id")
-            )
             # Order-independent merge: an approved active slot ALWAYS wins over a raw name match
             merged_pf: dict[tuple[str, str], dict[str, Any]] = {}
-            for a in authors:
-                pid = str(a.publication_id)
-                if not _matches_author_role(a.author_position, max_pos_map.get(pid, 0), author_role):
-                    continue
-                kind, fid, is_app, _ = _classify_public_author_slot(a, active_faculty_map, active_faculty_ids)
-                if kind in {"approved_ddu", "raw_ddu"} and fid is not None:
-                    key = (pid, fid)
-                    existing = merged_pf.get(key)
-                    if existing is None or (is_app and not existing["is_approved"]):
-                        merged_pf[key] = {
-                            "id": fid,
-                            **_safe_faculty_dict(active_faculty_map[fid]),
-                            "source_publication_id": pid,
-                            "author_position": a.author_position,
-                            "association_scope": "BOTH_SEPARATED",
-                            "match_kind": "approved_linked" if is_app else "raw_name_match",
-                            "is_approved": is_app,
-                        }
+            for pub_chunk in _iter_pub_id_chunks(
+                _source_pub_qs(), max_scanned_pubs=max_scanned_pubs, scan_state=scan_state
+            ):
+                chunk_authors = list(
+                    PublicationAuthor.objects.filter(publication_id__in=pub_chunk)
+                    .order_by("publication_id", "author_position", "id")
+                )
+                chunk_max_pos: dict[str, int] = {}
+                for a in chunk_authors:
+                    pid = str(a.publication_id)
+                    if a.author_position > chunk_max_pos.get(pid, 0):
+                        chunk_max_pos[pid] = a.author_position
+                for a in chunk_authors:
+                    pid = str(a.publication_id)
+                    if not _matches_author_role(a.author_position, chunk_max_pos.get(pid, 0), author_role):
+                        continue
+                    kind, fid, is_app, _ = _classify_public_author_slot(a, active_faculty_map, active_faculty_ids)
+                    if kind in {"approved_ddu", "raw_ddu"} and fid is not None:
+                        key = (pid, fid)
+                        existing = merged_pf.get(key)
+                        if existing is None or (is_app and not existing["is_approved"]):
+                            merged_pf[key] = {
+                                "id": fid,
+                                **_safe_faculty_dict(active_faculty_map[fid]),
+                                "source_publication_id": pid,
+                                "author_position": a.author_position,
+                                "association_scope": "BOTH_SEPARATED",
+                                "match_kind": "approved_linked" if is_app else "raw_name_match",
+                                "is_approved": is_app,
+                            }
             out_rows = sorted(
                 merged_pf.values(),
                 key=lambda r: (r["source_publication_id"], r["author_position"], r["id"]),
             )
             total = len(out_rows)
             sliced = out_rows[:max_intermediate]
+            incomplete = bool(scan_state["incomplete"])
+            notes = ["raw_matches_never_promoted_to_approved", "non_approved_fks_treated_as_unlinked"]
+            if incomplete:
+                notes.append("scan_incomplete")
             return TraversalOutput(
                 target_entity="FacultyProfile",
                 rows=sliced,
                 total_count=total,
-                truncated=total > len(sliced),
+                truncated=incomplete or (total > len(sliced)),
                 pub_ids=tuple(sorted({r["source_publication_id"] for r in sliced})),
                 faculty_ids=tuple(sorted({r["id"] for r in sliced})),
                 dept_ids=tuple(sorted({r["FacultyProfile.department_id"] for r in sliced})),
                 author_ids=(),
+                notes=tuple(notes),
+                scan_incomplete=incomplete,
+            )
+        # reverse: FacultyProfile -> Publication (keyset-batched by Publication.id)
+        fids = set(_source_faculty_ids())
+        if not fids:
+            return TraversalOutput(
+                "Publication", [], 0, False, (), (), (), (),
                 notes=("raw_matches_never_promoted_to_approved", "non_approved_fks_treated_as_unlinked"),
             )
-        # reverse: FacultyProfile -> Publication
-        fids = set(sid for sid in source_ids if sid in active_faculty_ids)
-        authors = list(
-            PublicationAuthor.objects.select_related("publication")
-            .filter(publication_id__in=list(public_pub_ids))
-            .order_by("-publication__publication_year", "publication__title", "author_position", "id")
-        )
-        max_pos_map = _pub_max_positions({str(a.publication_id) for a in authors})
         merged_fp: dict[tuple[str, str], dict[str, Any]] = {}
-        for a in authors:
-            pid = str(a.publication_id)
-            if not _matches_author_role(a.author_position, max_pos_map.get(pid, 0), author_role):
-                continue
-            kind, fid, is_app, _ = _classify_public_author_slot(a, active_faculty_map, active_faculty_ids)
-            if kind in {"approved_ddu", "raw_ddu"} and fid in fids:
-                key = (pid, fid)
-                existing = merged_fp.get(key)
-                if existing is None or (is_app and not existing["is_approved"]):
-                    merged_fp[key] = {
-                        "id": pid,
-                        **_safe_pub_dict(a.publication),
-                        "source_faculty_id": fid,
-                        "author_position": a.author_position,
-                        "association_scope": "BOTH_SEPARATED",
-                        "match_kind": "approved_linked" if is_app else "raw_name_match",
-                        "is_approved": is_app,
-                    }
+        for pub_chunk in _iter_pub_id_chunks(
+            public_pub_qs, max_scanned_pubs=max_scanned_pubs, scan_state=scan_state
+        ):
+            chunk_authors = list(
+                PublicationAuthor.objects.select_related("publication")
+                .filter(publication_id__in=pub_chunk)
+                .order_by("publication_id", "author_position", "id")
+            )
+            chunk_max_pos = {}
+            for a in chunk_authors:
+                pid = str(a.publication_id)
+                if a.author_position > chunk_max_pos.get(pid, 0):
+                    chunk_max_pos[pid] = a.author_position
+            for a in chunk_authors:
+                pid = str(a.publication_id)
+                if not _matches_author_role(a.author_position, chunk_max_pos.get(pid, 0), author_role):
+                    continue
+                kind, fid, is_app, _ = _classify_public_author_slot(a, active_faculty_map, active_faculty_ids)
+                if kind in {"approved_ddu", "raw_ddu"} and fid in fids:
+                    key = (pid, fid)
+                    existing = merged_fp.get(key)
+                    if existing is None or (is_app and not existing["is_approved"]):
+                        merged_fp[key] = {
+                            "id": pid,
+                            **_safe_pub_dict(a.publication),
+                            "source_faculty_id": fid,
+                            "author_position": a.author_position,
+                            "association_scope": "BOTH_SEPARATED",
+                            "match_kind": "approved_linked" if is_app else "raw_name_match",
+                            "is_approved": is_app,
+                        }
         out_rows = sorted(
             merged_fp.values(),
             key=lambda r: (-r["Publication.publication_year"], r["Publication.title"], r["id"], r["source_faculty_id"]),
         )
         total = len(out_rows)
         sliced = out_rows[:max_intermediate]
+        incomplete = bool(scan_state["incomplete"])
+        notes = ["raw_matches_never_promoted_to_approved", "non_approved_fks_treated_as_unlinked"]
+        if incomplete:
+            notes.append("scan_incomplete")
         return TraversalOutput(
             target_entity="Publication",
             rows=sliced,
             total_count=total,
-            truncated=total > len(sliced),
+            truncated=incomplete or (total > len(sliced)),
             pub_ids=tuple(sorted({r["id"] for r in sliced})),
             faculty_ids=tuple(sorted({r["source_faculty_id"] for r in sliced})),
             dept_ids=(),
             author_ids=(),
-            notes=("raw_matches_never_promoted_to_approved", "non_approved_fks_treated_as_unlinked"),
+            notes=tuple(notes),
+            scan_incomplete=incomplete,
         )
 
     # --- 4. faculty_department (dedup_key = faculty_id,department_id) ---
     if rel.name == "faculty_department":
         if direction == "forward":
-            fids = [sid for sid in source_ids if sid in active_faculty_ids]
+            fids = _source_faculty_ids()
             seen_fd: set[tuple[str, str]] = set()
             out_rows = []
             for fid in fids:
@@ -468,7 +589,12 @@ def execute_traverse_relationship(
                 author_ids=(),
             )
         # reverse: Department -> FacultyProfile
-        active_dept_ids = set(str(x) for x in Department.objects.filter(is_active=True, id__in=source_ids).values_list("id", flat=True))
+        dept_qs = Department.objects.filter(is_active=True)
+        if source_queryset is not None:
+            dept_qs = dept_qs.filter(id__in=source_queryset.values("id"))
+        else:
+            dept_qs = dept_qs.filter(id__in=src_list)
+        active_dept_ids = set(str(x) for x in dept_qs.values_list("id", flat=True))
         out_rows = [
             {"id": fid, **_safe_faculty_dict(prof)}
             for fid, prof in sorted(active_faculty_map.items(), key=lambda kv: (kv[1].full_name, kv[0]))
@@ -487,65 +613,125 @@ def execute_traverse_relationship(
             author_ids=(),
         )
 
-    # --- 5. coauthored_with (DDU faculty only; symmetric raw; approved-only hop-2) ---
+    # --- 5. coauthored_with (DDU faculty only; symmetric raw; approved-only hop-2; keyset-batched) ---
     if rel.name == "coauthored_with":
-        source_fids = [sid for sid in source_ids if sid in active_faculty_ids]
-        all_authors = list(
-            PublicationAuthor.objects.select_related("publication")
-            .filter(publication_id__in=list(public_pub_ids))
-            .order_by("publication_id", "author_position", "id")
-        )
-        by_pub: dict[str, list[PublicationAuthor]] = defaultdict(list)
-        max_pos_map: dict[str, int] = {}
-        for a in all_authors:
-            pid = str(a.publication_id)
-            by_pub[pid].append(a)
-            if a.author_position > max_pos_map.get(pid, 0):
-                max_pos_map[pid] = a.author_position
+        source_fids = _source_faculty_ids()
+        source_fid_set = set(source_fids)
+        if not source_fids:
+            return TraversalOutput(
+                "FacultyProfile", [], 0, False, (), (), (), (),
+                notes=("ddu_faculty_only", "raw_and_approved_reported_separately", "hop2_approved_edges_only"),
+            )
 
-        slot_class_cache: dict[str, tuple[str, str | None, bool, bool]] = {
-            str(a.id): _classify_public_author_slot(a, active_faculty_map, active_faculty_ids)
-            for a in all_authors
-        }
+        hop1_filtered: dict[str, dict[str, dict[str, set[str]]]] = {sf: {} for sf in source_fids}
+        hop1_all: dict[str, dict[str, dict[str, set[str]]]] = {sf: {} for sf in source_fids}
 
-        def _direct_ddu_neighbors(seed_fid: str, *, partner_role: str | None) -> dict[str, dict[str, set[str]]]:
-            partners: dict[str, dict[str, set[str]]] = {}
+        # Pass 1: Keyset-batched scan by Publication.id (keeps all author slots of each pub together)
+        for pub_chunk in _iter_pub_id_chunks(
+            public_pub_qs, max_scanned_pubs=max_scanned_pubs, scan_state=scan_state
+        ):
+            chunk_authors = list(
+                PublicationAuthor.objects.filter(publication_id__in=pub_chunk)
+                .order_by("publication_id", "author_position", "id")
+            )
+            by_pub: dict[str, list[PublicationAuthor]] = defaultdict(list)
+            chunk_max_pos: dict[str, int] = {}
+            slot_class: dict[str, tuple[str, str | None, bool, bool]] = {}
+            for a in chunk_authors:
+                pid = str(a.publication_id)
+                by_pub[pid].append(a)
+                if a.author_position > chunk_max_pos.get(pid, 0):
+                    chunk_max_pos[pid] = a.author_position
+                slot_class[str(a.id)] = _classify_public_author_slot(a, active_faculty_map, active_faculty_ids)
+
             for pid, p_authors in by_pub.items():
-                # Seed slots: require unique faculty identity (never attach ambiguous initial-only slot)
-                seed_slots = [
-                    a for a in p_authors
-                    if slot_class_cache[str(a.id)][1] == seed_fid
-                    and slot_class_cache[str(a.id)][0] in {"approved_ddu", "raw_ddu"}
-                ]
-                if not seed_slots:
-                    continue
-                seed_positions = {a.author_position for a in seed_slots}
-                seed_approved = any(slot_class_cache[str(a.id)][2] for a in seed_slots)
-                max_pos = max_pos_map.get(pid, 0)
+                present_seeds: dict[str, list[PublicationAuthor]] = defaultdict(list)
                 for a in p_authors:
-                    if a.author_position in seed_positions:
+                    kind, fid, _, _ = slot_class[str(a.id)]
+                    if kind in {"approved_ddu", "raw_ddu"} and fid in source_fid_set:
+                        present_seeds[fid].append(a)
+                if not present_seeds:
+                    continue
+                max_pos = chunk_max_pos.get(pid, 0)
+                for sfid, seed_slots in present_seeds.items():
+                    seed_positions = {a.author_position for a in seed_slots}
+                    seed_approved = any(slot_class[str(a.id)][2] for a in seed_slots)
+                    for a in p_authors:
+                        if a.author_position in seed_positions:
+                            continue
+                        kind, pfid, partner_approved, _ = slot_class[str(a.id)]
+                        if kind not in {"approved_ddu", "raw_ddu"} or pfid is None or pfid == sfid:
+                            continue
+                        is_app = seed_approved and partner_approved
+                        if depth >= 2:
+                            ae = hop1_all[sfid].setdefault(pfid, {"raw_pubs": set(), "approved_pubs": set()})
+                            ae["raw_pubs"].add(pid)
+                            if is_app:
+                                ae["approved_pubs"].add(pid)
+                        if _matches_author_role(a.author_position, max_pos, author_role):
+                            fe = hop1_filtered[sfid].setdefault(pfid, {"raw_pubs": set(), "approved_pubs": set()})
+                            fe["raw_pubs"].add(pid)
+                            if is_app:
+                                fe["approved_pubs"].add(pid)
+
+        # Pass 2 (only when depth >= 2): strictly approved hop-1 edges -> strictly approved hop-2 edges
+        approved_hop1_by_seed: dict[str, set[str]] = {}
+        all_mid_fids: set[str] = set()
+        if depth >= 2:
+            for sfid in source_fids:
+                mids = {mf for mf, st in hop1_all[sfid].items() if st["approved_pubs"]}
+                approved_hop1_by_seed[sfid] = mids
+                all_mid_fids.update(mids)
+
+        hop2_by_mid: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+        if depth >= 2 and all_mid_fids:
+            hop2_pub_qs = public_pub_qs.filter(
+                authors__faculty_id__in=list(all_mid_fids),
+                authors__approval_status=ApprovalStatus.APPROVED,
+                authors__is_removed=False,
+            ).distinct()
+            for pub_chunk in _iter_pub_id_chunks(
+                hop2_pub_qs, max_scanned_pubs=max_scanned_pubs, scan_state=scan_state
+            ):
+                chunk_authors = list(
+                    PublicationAuthor.objects.filter(publication_id__in=pub_chunk)
+                    .order_by("publication_id", "author_position", "id")
+                )
+                by_pub = defaultdict(list)
+                chunk_max_pos = {}
+                slot_class = {}
+                for a in chunk_authors:
+                    pid = str(a.publication_id)
+                    by_pub[pid].append(a)
+                    if a.author_position > chunk_max_pos.get(pid, 0):
+                        chunk_max_pos[pid] = a.author_position
+                    slot_class[str(a.id)] = _classify_public_author_slot(a, active_faculty_map, active_faculty_ids)
+
+                for pid, p_authors in by_pub.items():
+                    max_pos = chunk_max_pos.get(pid, 0)
+                    approved_mid_slots: dict[str, set[int]] = defaultdict(set)
+                    for a in p_authors:
+                        kind, fid, is_app, _ = slot_class[str(a.id)]
+                        if is_app and kind == "approved_ddu" and fid in all_mid_fids:
+                            approved_mid_slots[fid].add(a.author_position)
+                    if not approved_mid_slots:
                         continue
-                    if not _matches_author_role(a.author_position, max_pos, partner_role):
-                        continue
-                    kind, pfid, partner_approved, _ = slot_class_cache[str(a.id)]
-                    if kind not in {"approved_ddu", "raw_ddu"} or pfid is None or pfid == seed_fid:
-                        continue
-                    entry = partners.get(pfid)
-                    if entry is None:
-                        entry = {"raw_pubs": set(), "approved_pubs": set()}
-                        partners[pfid] = entry
-                    entry["raw_pubs"].add(pid)
-                    if seed_approved and partner_approved:
-                        entry["approved_pubs"].add(pid)
-            return partners
+                    for mid_fid, mid_positions in approved_mid_slots.items():
+                        for a in p_authors:
+                            if a.author_position in mid_positions:
+                                continue
+                            if not _matches_author_role(a.author_position, max_pos, author_role):
+                                continue
+                            kind, pfid, partner_approved, _ = slot_class[str(a.id)]
+                            if partner_approved and kind == "approved_ddu" and pfid is not None and pfid != mid_fid:
+                                hop2_by_mid[mid_fid][pfid].add(pid)
 
         out_rows = []
         used_pubs: set[str] = set()
         used_fids: set[str] = set(source_fids)
         for sfid in source_fids:
-            hop1 = _direct_ddu_neighbors(sfid, partner_role=author_role)
-            hop1_all = _direct_ddu_neighbors(sfid, partner_role=None) if depth >= 2 else hop1
-            unfiltered_hop1_fids = set(hop1_all.keys())
+            hop1 = hop1_filtered[sfid]
+            unfiltered_hop1_fids = set(hop1_all[sfid].keys()) if depth >= 2 else set(hop1.keys())
             seen_partners: dict[str, int] = {}
             for pfid, stats in sorted(hop1.items()):
                 seen_partners[pfid] = 1
@@ -567,15 +753,12 @@ def execute_traverse_relationship(
                 # Hop-2 expands ONLY across approved hop-1 edges, reports ONLY approved hop-2 edges/counts,
                 # and excludes ALL unfiltered hop-1 partners so a direct co-author filtered out by
                 # author_role at hop-1 cannot reappear as a hop-2 partner.
-                for mid_fid, mid_stats in sorted(hop1_all.items()):
-                    if not mid_stats["approved_pubs"]:
-                        continue
-                    hop2 = _direct_ddu_neighbors(mid_fid, partner_role=author_role)
-                    for pfid, stats in sorted(hop2.items()):
-                        if pfid == sfid or pfid in seen_partners or pfid in unfiltered_hop1_fids or not stats["approved_pubs"]:
+                for mid_fid in sorted(approved_hop1_by_seed.get(sfid, set())):
+                    for pfid, app_pubs in sorted(hop2_by_mid.get(mid_fid, {}).items()):
+                        if pfid == sfid or pfid in seen_partners or pfid in unfiltered_hop1_fids or not app_pubs:
                             continue
                         seen_partners[pfid] = 2
-                        used_pubs.update(stats["approved_pubs"])
+                        used_pubs.update(app_pubs)
                         used_fids.add(pfid)
                         out_rows.append({
                             "id": pfid,
@@ -584,10 +767,10 @@ def execute_traverse_relationship(
                             "via_faculty_id": mid_fid,
                             "hop_distance": 2,
                             "author_type": AuthorType.DDU_FACULTY.value,
-                            "shared_publication_ids": sorted(stats["approved_pubs"]),
-                            "approved_publication_ids": sorted(stats["approved_pubs"]),
+                            "shared_publication_ids": sorted(app_pubs),
+                            "approved_publication_ids": sorted(app_pubs),
                             "raw_count": 0,
-                            "approved_count": len(stats["approved_pubs"]),
+                            "approved_count": len(app_pubs),
                             "association_scope": "APPROVED_FACULTY",
                         })
 
@@ -602,38 +785,209 @@ def execute_traverse_relationship(
         )
         total = len(out_rows)
         sliced = out_rows[:max_intermediate]
+        incomplete = bool(scan_state["incomplete"])
+        notes = ["ddu_faculty_only", "raw_and_approved_reported_separately", "hop2_approved_edges_only"]
+        if incomplete:
+            notes.append("scan_incomplete")
         return TraversalOutput(
             target_entity="FacultyProfile",
             rows=sliced,
             total_count=total,
-            truncated=total > len(sliced),
+            truncated=incomplete or (total > len(sliced)),
             pub_ids=tuple(sorted(used_pubs)),
             faculty_ids=tuple(sorted(used_fids)),
             dept_ids=tuple(sorted({r["FacultyProfile.department_id"] for r in sliced})),
             author_ids=(),
-            notes=("ddu_faculty_only", "raw_and_approved_reported_separately", "hop2_approved_edges_only"),
+            notes=tuple(notes),
+            scan_incomplete=incomplete,
         )
 
-    # --- 6. coauthored_with_listed (unified identity; approved-only hop-2; partner author_role) ---
+    # --- 6. coauthored_with_listed (unified identity; approved-only hop-2; partner author_role; keyset-batched) ---
     if rel.name == "coauthored_with_listed":
-        source_fids = [sid for sid in source_ids if sid in active_faculty_ids]
-        all_authors = list(
-            PublicationAuthor.objects.select_related("publication")
-            .filter(publication_id__in=list(public_pub_ids))
-            .order_by("publication_id", "author_position", "id")
-        )
-        by_pub = defaultdict(list)
-        max_pos_map = {}
-        for a in all_authors:
-            pid = str(a.publication_id)
-            by_pub[pid].append(a)
-            if a.author_position > max_pos_map.get(pid, 0):
-                max_pos_map[pid] = a.author_position
+        source_fids = _source_faculty_ids()
+        source_fid_set = set(source_fids)
+        if not source_fids:
+            return TraversalOutput(
+                "PublicationAuthor", [], 0, False, (), (), (), (),
+                notes=("raw_listed_all_with_approved_counts", "external_authors_approved_count_zero", "hop2_approved_edges_only"),
+            )
 
-        slot_class_cache = {
-            str(a.id): _classify_public_author_slot(a, active_faculty_map, active_faculty_ids)
-            for a in all_authors
-        }
+        def _record_listed_partner(
+            partners_map: dict[str, dict[str, Any]],
+            *,
+            a: PublicationAuthor,
+            pid: str,
+            seed_approved: bool,
+            slot_info: tuple[str, str | None, bool, bool],
+            approved_edges_only: bool,
+        ) -> tuple[str | None, bool]:
+            """Update partner accumulator and return (approved_ddu_fid_or_None, ambiguous_seen)."""
+            kind, pfid, partner_approved, is_ambig_fac = slot_info
+            if kind in {"approved_ddu", "raw_ddu"} and pfid is not None:
+                pkey = f"ddu:{pfid}"
+                atype = AuthorType.DDU_FACULTY.value
+                display_name = active_faculty_map[pfid].full_name
+                is_ambig_ext = False
+                is_app = seed_approved and partner_approved
+                out_fid = pfid if is_app else None  # Never leak non-approved FK mapping
+            elif kind == "ambiguous_ddu":
+                pkey = f"ambig_fac:{pid}:{a.author_position}:{normalize_person_name(a.author_name)}"
+                atype = AuthorType.EXTERNAL_AUTHOR.value
+                display_name = a.author_name
+                is_ambig_ext = False
+                is_app = False
+                out_fid = None
+            else:
+                pkey, is_ambig_ext = _external_partner_key(a)
+                atype = AuthorType.EXTERNAL_AUTHOR.value
+                display_name = a.author_name
+                is_app = False
+                out_fid = None
+
+            if approved_edges_only and not is_app:
+                return (None, False)
+
+            entry = partners_map.get(pkey)
+            if entry is None:
+                entry = {
+                    "partner_key": pkey,
+                    "author_id": str(a.id),
+                    "faculty_id": out_fid,
+                    "author_name": display_name,
+                    "author_type": atype,
+                    "is_ambiguous_external": is_ambig_ext,
+                    "is_ambiguous_faculty_match": is_ambig_fac,
+                    "raw_pubs": set(),
+                    "approved_pubs": set(),
+                    "author_ids": set(),
+                }
+                partners_map[pkey] = entry
+            elif out_fid and not entry["faculty_id"]:
+                entry["faculty_id"] = out_fid
+            entry["raw_pubs"].add(pid)
+            entry["author_ids"].add(str(a.id))
+            if is_app:
+                entry["approved_pubs"].add(pid)
+                return (pfid, is_ambig_ext or is_ambig_fac)
+            return (None, is_ambig_ext or is_ambig_fac)
+
+        hop1_partners_by_seed: dict[str, dict[str, dict[str, Any]]] = {sf: {} for sf in source_fids}
+        unfiltered_hop1_pkeys_by_seed: dict[str, set[str]] = {sf: set() for sf in source_fids}
+        approved_hop1_ddu_by_seed: dict[str, set[str]] = {sf: set() for sf in source_fids}
+
+        # Pass 1: Keyset-batched scan by Publication.id
+        for pub_chunk in _iter_pub_id_chunks(
+            public_pub_qs, max_scanned_pubs=max_scanned_pubs, scan_state=scan_state
+        ):
+            chunk_authors = list(
+                PublicationAuthor.objects.filter(publication_id__in=pub_chunk)
+                .order_by("publication_id", "author_position", "id")
+            )
+            by_pub = defaultdict(list)
+            chunk_max_pos = {}
+            slot_class = {}
+            for a in chunk_authors:
+                pid = str(a.publication_id)
+                by_pub[pid].append(a)
+                if a.author_position > chunk_max_pos.get(pid, 0):
+                    chunk_max_pos[pid] = a.author_position
+                slot_class[str(a.id)] = _classify_public_author_slot(a, active_faculty_map, active_faculty_ids)
+
+            for pid, p_authors in by_pub.items():
+                present_seeds = defaultdict(list)
+                for a in p_authors:
+                    kind, fid, _, _ = slot_class[str(a.id)]
+                    if kind in {"approved_ddu", "raw_ddu"} and fid in source_fid_set:
+                        present_seeds[fid].append(a)
+                if not present_seeds:
+                    continue
+                max_pos = chunk_max_pos.get(pid, 0)
+                for sfid, seed_slots in present_seeds.items():
+                    seed_positions = {a.author_position for a in seed_slots}
+                    seed_approved = any(slot_class[str(a.id)][2] for a in seed_slots)
+                    for a in p_authors:
+                        if a.author_position in seed_positions:
+                            continue
+                        info = slot_class[str(a.id)]
+                        kind, pfid, partner_approved, _ = info
+                        if pfid == sfid:
+                            continue
+                        # Track unfiltered hop-1 partner keys & approved DDU hop-1 edges for depth >= 2
+                        if depth >= 2:
+                            if kind in {"approved_ddu", "raw_ddu"} and pfid is not None:
+                                unfiltered_hop1_pkeys_by_seed[sfid].add(f"ddu:{pfid}")
+                                if seed_approved and partner_approved:
+                                    approved_hop1_ddu_by_seed[sfid].add(pfid)
+                            elif kind == "ambiguous_ddu":
+                                unfiltered_hop1_pkeys_by_seed[sfid].add(
+                                    f"ambig_fac:{pid}:{a.author_position}:{normalize_person_name(a.author_name)}"
+                                )
+                            else:
+                                pk_unf, _ = _external_partner_key(a)
+                                unfiltered_hop1_pkeys_by_seed[sfid].add(pk_unf)
+                        if _matches_author_role(a.author_position, max_pos, author_role):
+                            _record_listed_partner(
+                                hop1_partners_by_seed[sfid],
+                                a=a,
+                                pid=pid,
+                                seed_approved=seed_approved,
+                                slot_info=info,
+                                approved_edges_only=False,
+                            )
+
+        # Pass 2 (only when depth >= 2): strictly approved hop-1 edges -> strictly approved hop-2 edges
+        all_mid_fids = sorted({mf for s in approved_hop1_ddu_by_seed.values() for mf in s}) if depth >= 2 else []
+        hop2_by_mid: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+        if depth >= 2 and all_mid_fids:
+            mid_fid_set = set(all_mid_fids)
+            hop2_pub_qs = public_pub_qs.filter(
+                authors__faculty_id__in=all_mid_fids,
+                authors__approval_status=ApprovalStatus.APPROVED,
+                authors__is_removed=False,
+            ).distinct()
+            for pub_chunk in _iter_pub_id_chunks(
+                hop2_pub_qs, max_scanned_pubs=max_scanned_pubs, scan_state=scan_state
+            ):
+                chunk_authors = list(
+                    PublicationAuthor.objects.filter(publication_id__in=pub_chunk)
+                    .order_by("publication_id", "author_position", "id")
+                )
+                by_pub = defaultdict(list)
+                chunk_max_pos = {}
+                slot_class = {}
+                for a in chunk_authors:
+                    pid = str(a.publication_id)
+                    by_pub[pid].append(a)
+                    if a.author_position > chunk_max_pos.get(pid, 0):
+                        chunk_max_pos[pid] = a.author_position
+                    slot_class[str(a.id)] = _classify_public_author_slot(a, active_faculty_map, active_faculty_ids)
+
+                for pid, p_authors in by_pub.items():
+                    max_pos = chunk_max_pos.get(pid, 0)
+                    approved_mid_slots = defaultdict(set)
+                    for a in p_authors:
+                        kind, fid, is_app, _ = slot_class[str(a.id)]
+                        if is_app and kind == "approved_ddu" and fid in mid_fid_set:
+                            approved_mid_slots[fid].add(a.author_position)
+                    if not approved_mid_slots:
+                        continue
+                    for mid_fid, mid_positions in approved_mid_slots.items():
+                        for a in p_authors:
+                            if a.author_position in mid_positions:
+                                continue
+                            if not _matches_author_role(a.author_position, max_pos, author_role):
+                                continue
+                            info = slot_class[str(a.id)]
+                            if info[1] == mid_fid:
+                                continue
+                            _record_listed_partner(
+                                hop2_by_mid[mid_fid],
+                                a=a,
+                                pid=pid,
+                                seed_approved=True,
+                                slot_info=info,
+                                approved_edges_only=True,
+                            )
 
         out_rows = []
         used_pubs = set()
@@ -641,89 +995,11 @@ def execute_traverse_relationship(
         used_author_ids: set[str] = set()
         ambiguous_seen = False
 
-        def _collect_listed_partners(
-            seed_fid: str,
-            *,
-            partner_role: str | None,
-            approved_edges_only: bool = False,
-        ) -> tuple[dict[str, dict[str, Any]], set[str]]:
-            partners: dict[str, dict[str, Any]] = {}
-            approved_ddu_neighbors: set[str] = set()
-            for pid, p_authors in by_pub.items():
-                seed_slots = [
-                    a for a in p_authors
-                    if slot_class_cache[str(a.id)][1] == seed_fid
-                    and slot_class_cache[str(a.id)][0] in {"approved_ddu", "raw_ddu"}
-                ]
-                if not seed_slots:
-                    continue
-                seed_positions = {a.author_position for a in seed_slots}
-                seed_approved = any(slot_class_cache[str(a.id)][2] for a in seed_slots)
-                max_pos = max_pos_map.get(pid, 0)
-                for a in p_authors:
-                    if a.author_position in seed_positions:
-                        continue
-                    if not _matches_author_role(a.author_position, max_pos, partner_role):
-                        continue
-                    kind, pfid, partner_approved, is_ambig_fac = slot_class_cache[str(a.id)]
-                    if pfid == seed_fid:
-                        continue
-
-                    if kind in {"approved_ddu", "raw_ddu"} and pfid is not None:
-                        pkey = f"ddu:{pfid}"
-                        atype = AuthorType.DDU_FACULTY.value
-                        display_name = active_faculty_map[pfid].full_name
-                        is_ambig_ext = False
-                        is_app = seed_approved and partner_approved
-                        out_fid = pfid if is_app else None  # Never leak non-approved FK mapping
-                        if is_app:
-                            approved_ddu_neighbors.add(pfid)
-                    elif kind == "ambiguous_ddu":
-                        pkey = f"ambig_fac:{pid}:{a.author_position}:{normalize_person_name(a.author_name)}"
-                        atype = AuthorType.EXTERNAL_AUTHOR.value
-                        display_name = a.author_name
-                        is_ambig_ext = False
-                        is_app = False
-                        out_fid = None
-                    else:
-                        pkey, is_ambig_ext = _external_partner_key(a)
-                        atype = AuthorType.EXTERNAL_AUTHOR.value
-                        display_name = a.author_name
-                        is_app = False
-                        out_fid = None
-
-                    if approved_edges_only and not is_app:
-                        continue
-
-                    entry = partners.get(pkey)
-                    if entry is None:
-                        entry = {
-                            "partner_key": pkey,
-                            "author_id": str(a.id),
-                            "faculty_id": out_fid,
-                            "author_name": display_name,
-                            "author_type": atype,
-                            "is_ambiguous_external": is_ambig_ext,
-                            "is_ambiguous_faculty_match": is_ambig_fac,
-                            "raw_pubs": set(),
-                            "approved_pubs": set(),
-                            "author_ids": set(),
-                        }
-                        partners[pkey] = entry
-                    elif out_fid and not entry["faculty_id"]:
-                        entry["faculty_id"] = out_fid
-                    entry["raw_pubs"].add(pid)
-                    entry["author_ids"].add(str(a.id))
-                    if is_app:
-                        entry["approved_pubs"].add(pid)
-            return partners, approved_ddu_neighbors
-
         for sfid in source_fids:
-            hop1_partners, approved_hop1_ddu = _collect_listed_partners(sfid, partner_role=author_role)
-            unfiltered_hop1_pkeys = set(hop1_partners.keys())
-            if depth >= 2:
-                all_hop1_partners, approved_hop1_ddu = _collect_listed_partners(sfid, partner_role=None)
-                unfiltered_hop1_pkeys = set(all_hop1_partners.keys())
+            hop1_partners = hop1_partners_by_seed[sfid]
+            unfiltered_hop1_pkeys = (
+                unfiltered_hop1_pkeys_by_seed[sfid] if depth >= 2 else set(hop1_partners.keys())
+            )
             seen_pkeys: set[str] = set()
             for pkey, entry in sorted(hop1_partners.items()):
                 seen_pkeys.add(pkey)
@@ -754,13 +1030,8 @@ def execute_traverse_relationship(
                 # Hop-2 expands ONLY across approved hop-1 edges, includes ONLY approved hop-2 edges,
                 # and excludes ALL unfiltered hop-1 partners so role-filtered direct co-authors cannot
                 # reappear as hop-2 partners.
-                for mid_fid in sorted(approved_hop1_ddu):
-                    hop2_partners, _ = _collect_listed_partners(
-                        mid_fid,
-                        partner_role=author_role,
-                        approved_edges_only=True,
-                    )
-                    for pkey, entry in sorted(hop2_partners.items()):
+                for mid_fid in sorted(approved_hop1_ddu_by_seed.get(sfid, set())):
+                    for pkey, entry in sorted(hop2_by_mid.get(mid_fid, {}).items()):
                         if pkey == f"ddu:{sfid}" or pkey in seen_pkeys or pkey in unfiltered_hop1_pkeys:
                             continue
                         seen_pkeys.add(pkey)
@@ -798,6 +1069,7 @@ def execute_traverse_relationship(
         )
         total = len(out_rows)
         sliced = out_rows[:max_intermediate]
+        incomplete = bool(scan_state["incomplete"])
         notes = [
             "raw_listed_all_with_approved_counts",
             "external_authors_approved_count_zero",
@@ -805,16 +1077,19 @@ def execute_traverse_relationship(
         ]
         if ambiguous_seen:
             notes.append("ambiguous_names_kept_separate")
+        if incomplete:
+            notes.append("scan_incomplete")
         return TraversalOutput(
             target_entity="PublicationAuthor",
             rows=sliced,
             total_count=total,
-            truncated=total > len(sliced),
+            truncated=incomplete or (total > len(sliced)),
             pub_ids=tuple(sorted(used_pubs)),
             faculty_ids=tuple(sorted(used_fids)),
             dept_ids=(),
             author_ids=tuple(sorted(used_author_ids)),
             notes=tuple(notes),
+            scan_incomplete=incomplete,
         )
 
     raise RuntimeContractError(f"Unimplemented relationship '{rel.name}'.")

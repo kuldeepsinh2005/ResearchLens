@@ -157,6 +157,7 @@ class RetrievalResponse:
     notes: tuple[str, ...] = ()
     completeness: dict[str, Any] = field(default_factory=dict)
     suggestions: list[dict[str, Any]] = field(default_factory=list)
+    suggestions_truncated: bool = False
 
 
 def _publication_author_fts_exists(search_query: SearchQuery) -> Exists:
@@ -200,10 +201,15 @@ def search_publications_lexical(
     qs_root = base_qs if base_qs is not None else get_public_publications_queryset()
     variants = expand_cs_query_variants(cleaned)
 
+    fetch_cap = max(limit, 50)
     with read_only_timeout_block(timeout_ms):
         matched: dict[str, dict[str, Any]] = {}
+        pool_truncated = False
         for var in variants:
-            rows = list(_strict_publication_fts_qs(qs_root, var)[: max(limit, 50)])
+            rows = list(_strict_publication_fts_qs(qs_root, var)[: fetch_cap + 1])
+            if len(rows) > fetch_cap:
+                pool_truncated = True
+                rows = rows[:fetch_cap]
             for pub in rows:
                 pid = str(pub.id)
                 score = round(float(pub._qa3_rank or 0.0) + (1.0 if pub._qa3_author_hit else 0.0), 4)
@@ -225,20 +231,28 @@ def search_publications_lexical(
             total = len(ordered)
             sliced = ordered[:limit]
             mq = MatchQuality.EXACT if any(r["match_quality"] == MatchQuality.EXACT.value for r in sliced) else MatchQuality.STRONG_LEXICAL
+            lex_notes: list[str] = []
+            if len(variants) > 1:
+                lex_notes.append(f"lexical_variants={variants}")
+            if pool_truncated:
+                lex_notes.append("lexical_pool_capped_lower_bound")
             return RetrievalResponse(
                 entity_name="Publication",
                 items=sliced,
                 status=ObservationStatus.OK,
                 match_quality=mq,
                 total_count=total,
-                truncated=total > len(sliced),
-                notes=(f"lexical_variants={variants}",) if len(variants) > 1 else (),
+                truncated=pool_truncated or (total > len(sliced)),
+                notes=tuple(lex_notes),
             )
 
         # Relaxed OR fallback ONLY when strict lexical matching returned 0 factual results.
         or_expr = _build_relaxed_or_websearch(cleaned)
         if or_expr:
-            relaxed_rows = list(_strict_publication_fts_qs(qs_root, or_expr)[: max(limit, 50)])
+            relaxed_rows = list(_strict_publication_fts_qs(qs_root, or_expr)[: fetch_cap + 1])
+            relaxed_pool_truncated = len(relaxed_rows) > fetch_cap
+            if relaxed_pool_truncated:
+                relaxed_rows = relaxed_rows[:fetch_cap]
             if relaxed_rows:
                 items = [
                     {
@@ -252,14 +266,17 @@ def search_publications_lexical(
                 ]
                 total = len(items)
                 sliced = items[:limit]
+                rel_notes = ["relaxed_or_fallback_used"]
+                if relaxed_pool_truncated:
+                    rel_notes.append("lexical_pool_capped_lower_bound")
                 return RetrievalResponse(
                     entity_name="Publication",
                     items=sliced,
                     status=ObservationStatus.OK,
                     match_quality=MatchQuality.PARTIAL_LEXICAL,
                     total_count=total,
-                    truncated=total > len(sliced),
-                    notes=("relaxed_or_fallback_used",),
+                    truncated=relaxed_pool_truncated or (total > len(sliced)),
+                    notes=tuple(rel_notes),
                 )
 
     return RetrievalResponse("Publication", [], ObservationStatus.EMPTY, None, 0)
@@ -344,6 +361,7 @@ def search_publications_hybrid_qa3(
     notes: list[str] = list(lex.notes)
     status = lex.status
     vector_items: list[dict[str, Any]] = []
+    vec_truncated = False
 
     try:
         vec = search_publications_vector_qa3(
@@ -352,6 +370,7 @@ def search_publications_hybrid_qa3(
             base_qs=base_qs,
             limit=pool_limit,
         )
+        vec_truncated = vec.truncated
         if vec.items:
             vector_items = vec.items
             ranked_lists["vector"] = vec.items
@@ -362,48 +381,102 @@ def search_publications_hybrid_qa3(
             f"Embedding service unavailable ({exc.code}); returning lexical-only fallback results."
         )
 
+    if lex.truncated:
+        notes.append("lexical_truncated")
+    if vec_truncated:
+        notes.append("vector_truncated")
+
     # Strict separation: when lexical returned ZERO factual hits, do NOT promote vector-only
     # hits into factual `items`; keep them separate in `suggestions` with factual status EMPTY
     # (or PARTIAL_DATA if embedding generation failed).
     if not lex.items:
-        sliced_suggestions = vector_items[:limit]
+        tagged_suggestions = [
+            {
+                **it,
+                "sources": ["vector"],
+                "match_quality": MatchQuality.SEMANTIC_SUGGESTION.value,
+            }
+            for it in vector_items
+        ]
+        sliced_suggestions = tagged_suggestions[:limit]
+        sug_truncated = vec_truncated or (len(vector_items) > len(sliced_suggestions))
         if sliced_suggestions:
             notes.append("vector_only_hits_isolated_in_suggestions")
+        if sug_truncated:
+            notes.append("suggestions_truncated")
+        if lex.truncated or vec_truncated:
+            notes.append("total_count_is_lower_bound")
         return RetrievalResponse(
             entity_name="Publication",
             items=[],
             status=ObservationStatus.PARTIAL_DATA if status == ObservationStatus.PARTIAL_DATA else ObservationStatus.EMPTY,
             match_quality=None,
             total_count=0,
-            truncated=len(vector_items) > len(sliced_suggestions),
+            truncated=lex.truncated or vec_truncated or sug_truncated,
             warnings=tuple(warnings),
             notes=tuple(notes),
             suggestions=sliced_suggestions,
+            suggestions_truncated=sug_truncated,
         )
 
-    fused = reciprocal_rank_fusion(ranked_lists, entity_key="publication", k=RRF_K, limit=limit)
-    # Tag every fused row with accurate row-level match_quality so callers never label
-    # vector-only additions with response-level lexical match_quality.
+    # Fuse over the full combined pool so vector-only hits never crowd factual lexical rows
+    # out of the top-`limit` factual list.
+    fusion_limit = max(pool_limit * 2, limit)
+    fused = reciprocal_rank_fusion(ranked_lists, entity_key="publication", k=RRF_K, limit=fusion_limit)
     lex_quality_by_id = {it["id"]: it.get("match_quality") for it in lex.items if it.get("id")}
+    factual_pool: list[dict[str, Any]] = []
+    vector_only_suggestions: list[dict[str, Any]] = []
+    seen_suggestion_ids: set[str] = set()
     for row in fused:
         sources = row.get("sources") or []
-        if sources == ["vector"]:
-            row["match_quality"] = MatchQuality.SEMANTIC_SUGGESTION.value
-        elif "fts" in sources:
+        if "fts" in sources:
             row["match_quality"] = lex_quality_by_id.get(row["id"]) or (
                 lex.match_quality.value if lex.match_quality else MatchQuality.STRONG_LEXICAL.value
             )
-    total_unique = len({it["id"] for src in ranked_lists.values() for it in src if it.get("id")})
+            factual_pool.append(row)
+        elif sources == ["vector"]:
+            row["match_quality"] = MatchQuality.SEMANTIC_SUGGESTION.value
+            vector_only_suggestions.append(row)
+            if row.get("id"):
+                seen_suggestion_ids.add(row["id"])
+
+    # Preserve any vector-only rows beyond the fusion list as suggestions (never factual items).
+    factual_ids = {r.get("id") for r in factual_pool if r.get("id")}
+    for it in vector_items:
+        vid = it.get("id")
+        if vid and vid not in factual_ids and vid not in seen_suggestion_ids:
+            seen_suggestion_ids.add(vid)
+            vector_only_suggestions.append({
+                **it,
+                "sources": ["vector"],
+                "match_quality": MatchQuality.SEMANTIC_SUGGESTION.value,
+            })
+
+    items = factual_pool[:limit]
+    sliced_suggestions = vector_only_suggestions[:limit]
+    total_unique_lexical = len({it["id"] for it in lex.items if it.get("id")})
+    fusion_capped = total_unique_lexical > len(items)
+    sug_truncated = vec_truncated or (len(vector_only_suggestions) > len(sliced_suggestions))
+    truncated = lex.truncated or vec_truncated or fusion_capped
+
+    if fusion_capped:
+        notes.append("fusion_capped")
+    if sug_truncated:
+        notes.append("suggestions_truncated")
+    if lex.truncated or vec_truncated:
+        notes.append("total_count_is_lower_bound")
+
     return RetrievalResponse(
         entity_name="Publication",
-        items=fused,
+        items=items,
         status=status,
         match_quality=lex.match_quality,
-        total_count=total_unique,
-        truncated=total_unique > len(fused),
+        total_count=total_unique_lexical,
+        truncated=truncated,
         warnings=tuple(warnings),
         notes=tuple(notes),
-        suggestions=vector_items[:limit],
+        suggestions=sliced_suggestions,
+        suggestions_truncated=sug_truncated,
     )
 
 

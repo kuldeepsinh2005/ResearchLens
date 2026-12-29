@@ -62,7 +62,6 @@ from publications.author_matching import author_names_match_for_slot, normalize_
 from .retrieval_adapter import (
     search_faculty_topic_lexical,
     search_faculty_vector_qa3,
-    search_publications_hybrid_qa3,
     search_publications_lexical,
     search_publications_vector_qa3,
 )
@@ -324,7 +323,18 @@ _AUTHOR_BASED_COUNT_UNITS: frozenset[str] = frozenset({
 })
 
 
-def _validate_count_unit_contract(entity_name: str | None, count_unit: str | None, assoc_scope: str | None) -> None:
+_ENTITY_COUNT_ALLOWED_FIELDS: dict[str, frozenset[str]] = {
+    CountUnit.UNIQUE_PUBLICATIONS.value: frozenset({"id", "Publication.id"}),
+    CountUnit.FACULTY_MEMBERS.value: frozenset({"id", "FacultyProfile.id"}),
+}
+
+
+def _validate_count_unit_contract(
+    entity_name: str | None,
+    count_unit: str | None,
+    assoc_scope: str | None,
+    field_ref: str | None = None,
+) -> None:
     """Shared contract validator for both non-grouped and grouped count_unit execution."""
     if count_unit is None:
         return
@@ -333,6 +343,13 @@ def _validate_count_unit_contract(entity_name: str | None, count_unit: str | Non
         raise RuntimeContractError(
             f"Incompatible count_unit '{count_unit}' for entity '{entity_name}' (fail-closed).",
             code="incompatible_count_unit",
+        )
+    allowed_fields = _ENTITY_COUNT_ALLOWED_FIELDS.get(count_unit)
+    if allowed_fields is not None and field_ref is not None and field_ref not in allowed_fields:
+        raise RuntimeContractError(
+            f"Incompatible field '{field_ref}' for entity count_unit '{count_unit}'; "
+            f"only omitted field or {sorted(allowed_fields)} is permitted (fail-closed).",
+            code="incompatible_count_unit_field",
         )
     if count_unit == CountUnit.FACULTY_ASSOCIATIONS.value and assoc_scope is not None:
         if assoc_scope != AssociationScope.APPROVED_FACULTY.value:
@@ -351,7 +368,7 @@ def _count_queryset_exact(
     assoc_scope: str | None,
 ) -> int:
     """Compute exact SQL totals over the full filtered queryset with strict contract checks."""
-    _validate_count_unit_contract(entity_name, count_unit, assoc_scope)
+    _validate_count_unit_contract(entity_name, count_unit, assoc_scope, field_ref=field_ref)
 
     if count_unit == CountUnit.UNIQUE_PUBLICATIONS.value:
         return qs.distinct().count()
@@ -392,7 +409,7 @@ def _count_queryset_exact(
         else:
             authors = qs
         ext_keys: set[str] = set()
-        for a in authors:
+        for a in authors.iterator(chunk_size=200):
             if is_publicly_approved_author_link(a, active_fac_ids):
                 continue
             fac_matches = [f for f in active_fac if author_names_match_for_slot(a.author_name, f.full_name)]
@@ -415,7 +432,7 @@ def _count_queryset_exact(
         else:
             authors = qs
         keys: set[str] = set()
-        for a in authors:
+        for a in authors.iterator(chunk_size=200):
             if is_publicly_approved_author_link(a, active_fac_ids):
                 keys.add(f"ddu:{a.faculty_id}")
                 continue
@@ -568,7 +585,12 @@ def _execute_node(
         query = args.get("query") or ""
         with read_only_timeout_block(ctx.db_statement_timeout_ms):
             res_data = resolve_entity(ent, query, caller_scope=scope)
-        if res_data.outcome == ResolutionOutcome.AMBIGUOUS:
+        budget_truncated = any(
+            "budget" in m.lower() and "exceeded" in m.lower() for m in res_data.match_evidence
+        )
+        if budget_truncated:
+            status = ObservationStatus.PARTIAL_DATA
+        elif res_data.outcome == ResolutionOutcome.AMBIGUOUS:
             status = ObservationStatus.AMBIGUOUS
         elif res_data.outcome in {ResolutionOutcome.NOT_FOUND, ResolutionOutcome.SUGGESTED}:
             status = ObservationStatus.EMPTY
@@ -592,6 +614,7 @@ def _execute_node(
             caller_scope=scope,
             source_ids=src,
             actual_count=len(res_data.candidates),
+            truncated=budget_truncated,
             duration_ms=elapsed_ms(started),
             notes=(f"resolution_outcome={res_data.outcome.value}",) + res_data.match_evidence,
         )
@@ -1020,7 +1043,14 @@ def _execute_node(
         expected_src = rel.target_entity if direction == "reverse" else rel.source_entity
         with read_only_timeout_block(ctx.db_statement_timeout_ms):
             if inp.source_queryset is not None:
-                source_ids = [str(x) for x in inp.source_queryset.values_list("id", flat=True)]
+                tout = execute_traverse_relationship(
+                    rel,
+                    source_queryset=inp.source_queryset,
+                    direction=direction,
+                    depth=depth,
+                    author_role=author_role,
+                    max_intermediate=ctx.max_intermediate_records,
+                )
             else:
                 # Resolve composite JOIN rows using qualified `<expected_src>.id` before falling back to `id`
                 source_ids = []
@@ -1028,16 +1058,19 @@ def _execute_node(
                     sid = r.get(f"{expected_src}.id") or r.get("id")
                     if sid:
                         source_ids.append(str(sid))
-            tout = execute_traverse_relationship(
-                rel,
-                source_ids=source_ids,
-                direction=direction,
-                depth=depth,
-                author_role=author_role,
-                max_intermediate=ctx.max_intermediate_records,
-            )
+                tout = execute_traverse_relationship(
+                    rel,
+                    source_ids=source_ids,
+                    direction=direction,
+                    depth=depth,
+                    author_role=author_role,
+                    max_intermediate=ctx.max_intermediate_records,
+                )
 
-        status = ObservationStatus.OK if tout.total_count > 0 else ObservationStatus.EMPTY
+        if tout.scan_incomplete:
+            status = ObservationStatus.PARTIAL_DATA
+        else:
+            status = ObservationStatus.OK if tout.total_count > 0 else ObservationStatus.EMPTY
         src = TypedSourceIds(
             departments=tout.dept_ids,
             faculty_profiles=tout.faculty_ids,
@@ -1053,7 +1086,7 @@ def _execute_node(
             source_ids=src,
             association_scope=rel.association_scope,
             actual_count=tout.total_count,
-            truncated=tout.truncated,
+            truncated=tout.truncated or tout.scan_incomplete,
             duration_ms=elapsed_ms(started),
             notes=tout.notes,
         )
@@ -1079,13 +1112,14 @@ def _execute_node(
         direction = args.get("direction") or rel.direction
         join_mode = args.get("join_mode") or "inner"
 
+        left_by_id = {str(r["id"]): r for r in left.rows if r.get("id")}
+        right_by_id = {str(r["id"]): r for r in right.rows if r.get("id")}
+        left_ids = list(left_by_id.keys())
+        right_id_set = set(right_by_id.keys())
+
         with read_only_timeout_block(ctx.db_statement_timeout_ms):
-            left_ids = [str(x) for x in left.source_queryset.values_list("id", flat=True)] if left.source_queryset is not None else [str(r["id"]) for r in left.rows if r.get("id")]
-            right_id_set = set(
-                [str(x) for x in right.source_queryset.values_list("id", flat=True)]
-                if right.source_queryset is not None
-                else [str(r["id"]) for r in right.rows if r.get("id")]
-            )
+            left_total = left.total_count if left.total_count is not None else len(left_by_id)
+            right_total = right.total_count if right.total_count is not None else len(right_by_id)
             tout = execute_traverse_relationship(
                 rel,
                 source_ids=left_ids,
@@ -1094,13 +1128,11 @@ def _execute_node(
                 max_intermediate=ctx.max_intermediate_records * 2,
             )
 
-        left_by_id = {str(r["id"]): r for r in left.rows if r.get("id")}
-        right_by_id = {str(r["id"]): r for r in right.rows if r.get("id")}
         upstream_truncated = (
             left.provenance.truncated
             or right.provenance.truncated
-            or (len(left_ids) > len(left_by_id))
-            or (len(right_id_set) > len(right_by_id))
+            or (left_total > len(left_by_id))
+            or (right_total > len(right_by_id))
         )
         src_key_map = {
             "Publication": "source_publication_id",
@@ -1145,11 +1177,17 @@ def _execute_node(
         total = len(joined_rows)
         sliced = joined_rows[: ctx.max_intermediate_records]
         combined_entities = tuple(sorted(set(left.entity_names) | set(right.entity_names)))
-        is_truncated = upstream_truncated or tout.truncated or (total > len(sliced))
+        is_truncated = upstream_truncated or tout.truncated or tout.scan_incomplete or (total > len(sliced))
         join_notes = [f"join_mode={join_mode}", f"relationship={rel.name}"]
         if upstream_truncated or tout.truncated:
             join_notes.append("join_input_truncated")
-        status = ObservationStatus.OK if total > 0 else ObservationStatus.EMPTY
+        if tout.scan_incomplete:
+            join_notes.append("scan_incomplete")
+        status = (
+            ObservationStatus.PARTIAL_DATA
+            if tout.scan_incomplete
+            else (ObservationStatus.OK if total > 0 else ObservationStatus.EMPTY)
+        )
         prov = ProvenanceEnvelope(
             operation_id=node.node_id,
             operation_type=op,
@@ -1554,7 +1592,7 @@ def _execute_node(
         if inp.result_type == ResultType.GROUPED_RESULT:
             if cu is not None:
                 ent_for_check = inp.entity_name if len(inp.entity_names) == 1 else None
-                _validate_count_unit_contract(ent_for_check, cu.value, asc_raw)
+                _validate_count_unit_contract(ent_for_check, cu.value, asc_raw, field_ref=fref)
                 if cu.value in _AUTHOR_BASED_COUNT_UNITS:
                     if afn == "count" and fref is not None:
                         raise RuntimeContractError(
@@ -1682,6 +1720,9 @@ def _execute_node(
                     val = inp.source_queryset.distinct().count()
                     alias = "value"
             else:
+                if cu is not None:
+                    ent_for_check = inp.entity_name if len(inp.entity_names) == 1 else None
+                    _validate_count_unit_contract(ent_for_check, cu.value, asc_raw, field_ref=fref)
                 if afn and fref:
                     val = _aggregate_rows_metric(inp.rows, inp.entity_names, afn, fref)
                     alias = afn

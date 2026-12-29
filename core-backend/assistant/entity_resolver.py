@@ -484,14 +484,20 @@ def _resolve_publication_author(raw_query: str) -> ResolutionResultData:
     budget = 500
     rows = list(candidate_qs[: budget + 1])
 
-    # Single bounded prefix/suffix anchor fallback for single-word typos (e.g. 'Rajeshwr' -> 'Rajeshwar')
+    # Single bounded prefix/suffix anchor fallback for single-word typos (e.g. 'Rajeshwr' -> 'Rajeshwar',
+    # including honorific-prefixed stored names such as 'Dr. Rajeshwar').
     # Triggered ONLY when primary icontains returns 0 rows; never unbounded, no pg_trgm required.
     used_anchor_fallback = False
     if not rows and q_tokens:
         anchor_q = Q()
         for tok in q_tokens:
             if len(tok) >= 3:
-                anchor_q |= Q(author_name__istartswith=tok[:3]) | Q(author_name__iendswith=tok[-3:])
+                anchor_q |= (
+                    Q(author_name__istartswith=tok[:3])
+                    | Q(author_name__icontains=f" {tok[:3]}")
+                    | Q(author_name__iendswith=tok[-3:])
+                    | Q(author_name__icontains=f"{tok[-3:]} ")
+                )
         if anchor_q:
             used_anchor_fallback = True
             rows = list(qs.filter(anchor_q)[: budget + 1])
@@ -538,7 +544,7 @@ def _resolve_publication_author(raw_query: str) -> ResolutionResultData:
         return ResolutionResultData(
             entity_name="PublicationAuthor",
             query=raw_query,
-            outcome=ResolutionOutcome.AMBIGUOUS if len(ordered) > 1 else (ResolutionOutcome.SUGGESTED if ordered else ResolutionOutcome.AMBIGUOUS),
+            outcome=ResolutionOutcome.AMBIGUOUS if len(ordered) > 1 else (ResolutionOutcome.SUGGESTED if ordered else ResolutionOutcome.NOT_FOUND),
             resolved_id=None,
             candidates=ordered,
             match_evidence=(evidence_msg,),
