@@ -494,9 +494,29 @@ def run_agent_ask(
     validated_context: ValidatedConversationContext,
     model_override: str | None = None,
 ) -> dict[str, Any]:
-    """Execute full QA-4 DIRECT / PLANNED / ADAPTIVE orchestration and return `{http_status, body}`."""
+    """Execute full QA-4 orchestration and attach internal `_deadline_monotonic` for QA-5."""
     started = time.monotonic()
     deadline = started + OVERALL_REQUEST_TIMEOUT_S
+    result = _run_agent_ask_impl(
+        question=question,
+        validated_context=validated_context,
+        model_override=model_override,
+        started=started,
+        deadline=deadline,
+    )
+    result["_deadline_monotonic"] = deadline
+    return result
+
+
+def _run_agent_ask_impl(
+    *,
+    question: str,
+    validated_context: ValidatedConversationContext,
+    model_override: str | None = None,
+    started: float,
+    deadline: float,
+) -> dict[str, Any]:
+    """Execute full QA-4 DIRECT / PLANNED / ADAPTIVE orchestration and return `{http_status, body}`."""
     caller_scope = CallerScope(mode="PUBLIC")
     safe_trace: list[dict[str, Any]] = []
     warnings: list[str] = []

@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "./AuthContext.jsx";
+import { EMPTY_V2_CONTEXT, sanitizeConversationContext } from "../utils/assistantV2.js";
 
 const MAX_RECENT_MESSAGES = 6;
 const MAX_MESSAGE_LENGTH = 500;
@@ -21,35 +22,88 @@ function trimUniqueIds(ids, maxCount = MAX_REFERENCED_IDS) {
 }
 
 /**
- * In-memory, page-session-only conversation context for the ResearchLens assistant.
+ * In-memory, page-session-only conversation context for ResearchLens assistant (v1 & v2).
  *
- * - Never persists to localStorage, sessionStorage, cookies, or the backend database.
+ * - Never persists to browser storage, cookies, or the backend database.
  * - Preserved across SPA navigation within the mounted page session.
- * - Automatically cleared on logout, login, or account change.
- * - Naturally reset on full page refresh or closing the tab.
+ * - Automatically cleared (and aborts in-flight requests!) on logout, login, or account switch.
+ * - Monotonic requestEpochRef prevents stale responses from overwriting newer turns or accounts.
  */
 export function AssistantProvider({ children }) {
   const { user } = useAuth();
   const userId = user?.id ?? null;
   const prevUserIdRef = useRef(userId);
+  const requestEpochRef = useRef(0);
+  const activeAbortRef = useRef(null);
 
+  // Legacy v1 state (preserved verbatim)
   const [messages, setMessages] = useState([]);
   const [referencedPublicationIds, setReferencedPublicationIds] = useState([]);
   const [referencedFacultyIds, setReferencedFacultyIds] = useState([]);
 
+  // v2 (Beta) state (allowlisted, strictly in memory)
+  const [v2Context, setV2Context] = useState(() => ({ ...EMPTY_V2_CONTEXT }));
+  const [v2Turns, setV2Turns] = useState([]);
+
+  const abortActiveRequest = useCallback(() => {
+    if (activeAbortRef.current) {
+      activeAbortRef.current.abort();
+      activeAbortRef.current = null;
+    }
+  }, []);
+
+  const beginRequest = useCallback(() => {
+    abortActiveRequest();
+    const epoch = requestEpochRef.current + 1;
+    requestEpochRef.current = epoch;
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+    return { epoch, signal: controller.signal };
+  }, [abortActiveRequest]);
+
+  const finishRequest = useCallback((epoch) => {
+    if (requestEpochRef.current === epoch) {
+      activeAbortRef.current = null;
+    }
+  }, []);
+
+  const isCurrentEpoch = useCallback((epoch) => requestEpochRef.current === epoch, []);
+
   const clearConversation = useCallback(() => {
+    requestEpochRef.current += 1;
+    abortActiveRequest();
     setMessages([]);
     setReferencedPublicationIds([]);
     setReferencedFacultyIds([]);
-  }, []);
+  }, [abortActiveRequest]);
 
-  // Reset conversation whenever authentication identity changes (logout, login, or switch).
+  const clearV2Conversation = useCallback(() => {
+    requestEpochRef.current += 1;
+    abortActiveRequest();
+    setV2Context({ ...EMPTY_V2_CONTEXT });
+    setV2Turns([]);
+  }, [abortActiveRequest]);
+
+  const clearAllConversations = useCallback(() => {
+    requestEpochRef.current += 1;
+    abortActiveRequest();
+    setMessages([]);
+    setReferencedPublicationIds([]);
+    setReferencedFacultyIds([]);
+    setV2Context({ ...EMPTY_V2_CONTEXT });
+    setV2Turns([]);
+  }, [abortActiveRequest]);
+
+  // Reset all conversation state & cancel in-flight requests whenever auth identity changes.
   useEffect(() => {
     if (prevUserIdRef.current !== userId) {
       prevUserIdRef.current = userId;
-      clearConversation();
+      clearAllConversations();
     }
-  }, [userId, clearConversation]);
+  }, [userId, clearAllConversations]);
+
+  // Cancel any active fetch on unmount.
+  useEffect(() => () => abortActiveRequest(), [abortActiveRequest]);
 
   const recordTurn = useCallback(
     ({ role, content, publicationIds = [], facultyIds = [], replaceRefs = false }) => {
@@ -60,7 +114,6 @@ export function AssistantProvider({ children }) {
         }
       }
       if (replaceRefs) {
-        // Replace with the most recent turn's entities so stale references never override follow-ups.
         setReferencedPublicationIds(trimUniqueIds(publicationIds));
         setReferencedFacultyIds(trimUniqueIds(facultyIds));
       } else {
@@ -75,6 +128,13 @@ export function AssistantProvider({ children }) {
     []
   );
 
+  const recordV2Turn = useCallback((turn, nextContext) => {
+    setV2Turns((prev) => [...prev, turn]);
+    if (nextContext !== undefined && nextContext !== null) {
+      setV2Context(sanitizeConversationContext(nextContext));
+    }
+  }, []);
+
   const conversationPayload = useMemo(
     () => ({
       recent_messages: messages,
@@ -87,12 +147,24 @@ export function AssistantProvider({ children }) {
   return (
     <AssistantContext.Provider
       value={{
+        // Legacy v1
         messages,
         referencedPublicationIds,
         referencedFacultyIds,
         conversationPayload,
         recordTurn,
         clearConversation,
+        // v2 (Beta)
+        v2Context,
+        v2Turns,
+        recordV2Turn,
+        clearV2Conversation,
+        clearAllConversations,
+        // Race-safety helpers
+        beginRequest,
+        finishRequest,
+        isCurrentEpoch,
+        abortActiveRequest,
       }}
     >
       {children}

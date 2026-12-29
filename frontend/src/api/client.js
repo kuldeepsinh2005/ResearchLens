@@ -97,7 +97,7 @@ async function getValidRefreshedToken() {
 
 export async function apiRequest(
   path,
-  { method = "GET", body = null, auth = false, _retry = false } = {}
+  { method = "GET", body = null, auth = false, signal = undefined, _retry = false } = {}
 ) {
   const headers = { Accept: "application/json" };
   if (body !== null) {
@@ -114,13 +114,14 @@ export async function apiRequest(
   const response = await fetch(`${API_BASE_URL}${path}`, {
     method,
     headers,
+    signal,
     body: body !== null ? JSON.stringify(body) : undefined,
   });
 
   if (response.status === 401 && auth && !_retry && getRefreshToken()) {
     try {
       await getValidRefreshedToken();
-      return apiRequest(path, { method, body, auth, _retry: true });
+      return apiRequest(path, { method, body, auth, signal, _retry: true });
     } catch (refreshErr) {
       throw refreshErr;
     }
@@ -380,8 +381,15 @@ export const duplicateDecisionsApi = {
 };
 
 export const assistantApi = {
-  plan: (payload) =>
-    apiRequest("/assistant/plan/", { method: "POST", body: payload }),
-  ask: (payload) =>
-    apiRequest("/assistant/ask/", { method: "POST", body: payload }),
+  plan: (payload, { signal } = {}) =>
+    apiRequest("/assistant/plan/", { method: "POST", body: payload, signal }),
+  ask: (payload, { signal } = {}) =>
+    apiRequest("/assistant/ask/", { method: "POST", body: payload, signal }),
+};
+
+export const assistantV2Api = {
+  plan: (payload, { signal } = {}) =>
+    apiRequest("/assistant/v2/plan/", { method: "POST", body: payload, signal }),
+  ask: (payload, { signal } = {}) =>
+    apiRequest("/assistant/v2/ask/", { method: "POST", body: payload, signal }),
 };

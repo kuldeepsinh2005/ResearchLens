@@ -21,7 +21,9 @@ from assistant.config import OVERALL_REQUEST_TIMEOUT_S
 from assistant.types import CallerScope, DomainState
 
 from .agent import run_agent_ask
+from .answer_generator import synthesize_and_verify_answer
 from .domain_gate import check_stage1_hard_block
+from .evidence_builder import build_evidence_bundle
 from .ollama_client import OllamaPlannerError
 from .planner import plan_with_llm
 from .serializers import RequestValidationError, validate_assistant_v2_request
@@ -262,12 +264,46 @@ class AssistantV2AskView(APIView):
                     "error_code": exc.code,
                     "next_conversation_context": None,
                     "duration_ms": _elapsed_ms(started),
+                    "answer": str(exc),
+                    "citations": [],
+                    "evidence": None,
+                    "verification_status": "not_applicable",
+                    "verification_issues": [],
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         result = run_agent_ask(question=question, validated_context=validated_ctx)
-        return Response(result["body"], status=result["http_status"])
+        body = dict(result["body"])
+        deadline_mono = result.get("_deadline_monotonic")
+        remaining_deadline_s = (
+            max(0.0, float(deadline_mono) - time.monotonic())
+            if isinstance(deadline_mono, (int, float))
+            else 0.0
+        )
+
+        # QA-5: Evidence construction, bounded synthesis (when factual data exists),
+        # and deterministic claim-to-evidence verification — strictly outside DB timeouts.
+        bundle = build_evidence_bundle(body)
+        verified, extra_warnings = synthesize_and_verify_answer(
+            question=question,
+            ask_body=body,
+            bundle=bundle,
+            remaining_deadline_s=remaining_deadline_s,
+        )
+
+        warnings = list(body.get("warnings") or [])
+        for ew in extra_warnings:
+            if ew not in warnings:
+                warnings.append(ew)
+        body["warnings"] = warnings
+        body["answer"] = verified.answer
+        body["citations"] = bundle.citations if bundle.has_factual_data else []
+        body["evidence"] = bundle.to_api_dict()
+        body["verification_status"] = verified.verification_status
+        body["verification_issues"] = verified.issues
+        body["duration_ms"] = _elapsed_ms(started)
+        return Response(body, status=result["http_status"])
 
 
 __all__ = [

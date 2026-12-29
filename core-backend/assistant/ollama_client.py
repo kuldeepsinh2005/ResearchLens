@@ -63,17 +63,20 @@ def _parse_and_log_ollama_response(
     response: httpx.Response,
     *,
     model: str,
+    log_label: str = "planner",
 ) -> tuple[dict[str, Any], dict[str, int | None]]:
+    label_prefix = "QA-5 Ollama answer" if log_label == "answer" else "QA-4 Ollama planner"
+    role_desc = "Answer generator" if log_label == "answer" else "Query planner"
     if response.status_code == 404:
-        logger.warning("QA-4 Ollama model '%s' not found (HTTP 404).", model)
+        logger.warning("%s model '%s' not found (HTTP 404).", label_prefix, model)
         raise OllamaPlannerError(
-            "Configured query planner model is not available.",
+            f"Configured {role_desc.lower()} model is not available.",
             code="model_not_found",
         )
     if response.status_code >= 300:
-        logger.warning("QA-4 Ollama planner returned HTTP %s.", response.status_code)
+        logger.warning("%s returned HTTP %s.", label_prefix, response.status_code)
         raise OllamaPlannerError(
-            "Query planner upstream service returned an error.",
+            f"{role_desc} upstream service returned an error.",
             code="upstream_error",
         )
 
@@ -81,13 +84,13 @@ def _parse_and_log_ollama_response(
         envelope = response.json()
     except (ValueError, json.JSONDecodeError) as exc:
         raise OllamaPlannerError(
-            "Query planner returned an unreadable response envelope.",
+            f"{role_desc} returned an unreadable response envelope.",
             code="malformed_planner_output",
         ) from exc
 
     if not isinstance(envelope, dict):
         raise OllamaPlannerError(
-            "Query planner returned an unexpected response shape.",
+            f"{role_desc} returned an unexpected response shape.",
             code="malformed_planner_output",
         )
 
@@ -100,7 +103,8 @@ def _parse_and_log_ollama_response(
     }
     if usage["prompt_eval_count"] is not None or usage["eval_count"] is not None:
         logger.info(
-            "QA-4 Ollama planner tokens: prompt_eval_count=%s eval_count=%s",
+            "%s tokens: prompt_eval_count=%s eval_count=%s",
+            label_prefix,
             usage["prompt_eval_count"],
             usage["eval_count"],
         )
@@ -109,7 +113,7 @@ def _parse_and_log_ollama_response(
     raw_content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(raw_content, str) or not raw_content.strip():
         raise OllamaPlannerError(
-            "Query planner returned empty output.",
+            f"{role_desc} returned empty output.",
             code="malformed_planner_output",
         )
 
@@ -117,44 +121,55 @@ def _parse_and_log_ollama_response(
         parsed = json.loads(raw_content)
     except json.JSONDecodeError as exc:
         raise OllamaPlannerError(
-            "Query planner returned malformed JSON.",
+            f"{role_desc} returned malformed JSON.",
             code="malformed_planner_output",
         ) from exc
 
     if not isinstance(parsed, dict):
         raise OllamaPlannerError(
-            "Query planner JSON output must be an object.",
+            f"{role_desc} JSON output must be an object.",
             code="malformed_planner_output",
         )
     return parsed, usage
 
 
-def call_ollama_planner_with_usage(
+def call_ollama_chat_json(
     *,
     system_prompt: str,
     user_payload: dict[str, Any],
+    json_schema: dict[str, Any],
     remaining_deadline_s: float,
-    model_override: str | None = None,
+    timeout_s: float,
+    model: str,
+    num_predict: int = 512,
+    log_label: str = "planner",
+    include_num_predict: bool = True,
 ) -> tuple[dict[str, Any], dict[str, int | None]]:
-    """Invoke Ollama /api/chat and return `(parsed_plan, integer_token_usage)`."""
+    """Low-level deadline-aware Ollama /api/chat JSON helper (strictly outside DB timeouts)."""
+    label_prefix = "QA-5 Ollama answer" if log_label == "answer" else "QA-4 Ollama planner"
+    role_desc = "Answer generator" if log_label == "answer" else "Query planner"
     if remaining_deadline_s < MIN_OLLAMA_DEADLINE_S:
         raise OllamaPlannerError(
-            "Insufficient request time remaining to invoke the query planner.",
+            f"Insufficient request time remaining to invoke the {role_desc.lower()}.",
             code="timeout",
         )
 
-    base_url, default_model, planner_timeout_s = get_ollama_planner_config()
-    model = (model_override or default_model).strip()
-    effective_timeout = min(planner_timeout_s, float(remaining_deadline_s))
+    base_url = str(
+        getattr(settings, "OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL) or DEFAULT_OLLAMA_BASE_URL
+    ).strip().rstrip("/")
+    effective_timeout = min(float(timeout_s), float(remaining_deadline_s))
+    options: dict[str, Any] = {
+        "temperature": 0,
+        "num_ctx": PLANNER_NUM_CTX,
+    }
+    if include_num_predict:
+        options["num_predict"] = int(num_predict)
 
     body = {
-        "model": model,
+        "model": model.strip(),
         "stream": False,
-        "format": PLANNER_JSON_SCHEMA,
-        "options": {
-            "temperature": 0,
-            "num_ctx": PLANNER_NUM_CTX,
-        },
+        "format": json_schema,
+        "options": options,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, separators=(",", ":"))},
@@ -165,16 +180,38 @@ def call_ollama_planner_with_usage(
         with httpx.Client(timeout=effective_timeout, follow_redirects=False) as client:
             response = client.post(f"{base_url}/api/chat", json=body)
     except httpx.TimeoutException as exc:
-        logger.warning("QA-4 Ollama planner timed out (timeout=%.2fs).", effective_timeout)
-        raise OllamaPlannerError("Query planner request timed out.", code="timeout") from exc
+        logger.warning("%s timed out (timeout=%.2fs).", label_prefix, effective_timeout)
+        raise OllamaPlannerError(f"{role_desc} request timed out.", code="timeout") from exc
     except httpx.RequestError as exc:
-        logger.warning("QA-4 Ollama planner unreachable (%s).", type(exc).__name__)
+        logger.warning("%s unreachable (%s).", label_prefix, type(exc).__name__)
         raise OllamaPlannerError(
-            "Query planner service is currently unavailable.",
+            f"{role_desc} service is currently unavailable.",
             code="service_unavailable",
         ) from exc
 
-    return _parse_and_log_ollama_response(response, model=model)
+    return _parse_and_log_ollama_response(response, model=model.strip(), log_label=log_label)
+
+
+def call_ollama_planner_with_usage(
+    *,
+    system_prompt: str,
+    user_payload: dict[str, Any],
+    remaining_deadline_s: float,
+    model_override: str | None = None,
+) -> tuple[dict[str, Any], dict[str, int | None]]:
+    """Invoke Ollama /api/chat and return `(parsed_plan, integer_token_usage)`."""
+    _, default_model, planner_timeout_s = get_ollama_planner_config()
+    model = (model_override or default_model).strip()
+    return call_ollama_chat_json(
+        system_prompt=system_prompt,
+        user_payload=user_payload,
+        json_schema=PLANNER_JSON_SCHEMA,
+        remaining_deadline_s=remaining_deadline_s,
+        timeout_s=planner_timeout_s,
+        model=model,
+        log_label="planner",
+        include_num_predict=False,
+    )
 
 
 def call_ollama_planner(
@@ -201,6 +238,7 @@ __all__ = [
     "MIN_OLLAMA_DEADLINE_S",
     "OllamaPlannerError",
     "PLANNER_NUM_CTX",
+    "call_ollama_chat_json",
     "call_ollama_planner",
     "call_ollama_planner_with_usage",
     "get_ollama_planner_config",

@@ -1,7 +1,13 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { assistantApi } from "../api/client.js";
+import { assistantApi, assistantV2Api } from "../api/client.js";
+import AssistantV2ResponseCard from "../components/assistant/AssistantV2ResponseCard.jsx";
 import { useAssistantContext } from "../context/AssistantContext.jsx";
+import { useAuth } from "../context/AuthContext.jsx";
+import {
+  getFriendlyHttpError,
+  sanitizeConversationContext,
+} from "../utils/assistantV2.js";
 
 const STATUS_STYLES = {
   ok: "bg-emerald-50 text-emerald-700 border-emerald-200",
@@ -35,29 +41,105 @@ const EXAMPLE_QUESTIONS = [
 ];
 
 export default function AssistantPage() {
-  const { conversationPayload, recordTurn, clearConversation } = useAssistantContext();
+  const {
+    conversationPayload,
+    recordTurn,
+    clearConversation,
+    v2Context,
+    v2Turns,
+    recordV2Turn,
+    clearV2Conversation,
+    beginRequest,
+    finishRequest,
+    isCurrentEpoch,
+  } = useAssistantContext();
+  const { user } = useAuth();
+  const userId = user?.id ?? null;
+  const prevUserIdRef = useRef(userId);
+  const [mode, setMode] = useState("v2"); // "v2" (default Beta) | "v1" (legacy)
   const [question, setQuestion] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [turns, setTurns] = useState([]);
-  const [errorBanner, setErrorBanner] = useState("");
+  const [errorState, setErrorState] = useState(null);
+
+  useEffect(() => {
+    if (prevUserIdRef.current !== userId) {
+      prevUserIdRef.current = userId;
+      setTurns([]);
+      setErrorState(null);
+      setSubmitting(false);
+      setQuestion("");
+    }
+  }, [userId]);
 
   const handleClear = () => {
-    setTurns([]);
-    setErrorBanner("");
-    clearConversation();
+    setErrorState(null);
+    if (mode === "v2") {
+      clearV2Conversation();
+    } else {
+      setTurns([]);
+      clearConversation();
+    }
   };
 
-  const submitQuestion = async (rawText) => {
+  const switchToLegacyV1 = (preservedQuestion = "") => {
+    setErrorState(null);
+    if (typeof preservedQuestion === "string" && preservedQuestion.trim()) {
+      setQuestion(preservedQuestion.trim());
+    }
+    setMode("v1");
+  };
+
+  const submitV2Question = async (rawText) => {
     const cleaned = rawText.trim();
     if (!cleaned || submitting) return;
 
+    const { epoch, signal } = beginRequest();
     setSubmitting(true);
-    setErrorBanner("");
+    setErrorState(null);
     try {
-      const data = await assistantApi.ask({
-        question: cleaned,
-        conversation_context: conversationPayload,
-      });
+      const data = await assistantV2Api.ask(
+        {
+          question: cleaned,
+          conversation_context: sanitizeConversationContext(v2Context),
+        },
+        { signal }
+      );
+      if (!isCurrentEpoch(epoch)) return;
+      recordV2Turn({ question: cleaned, response: data }, data?.next_conversation_context);
+      setQuestion("");
+    } catch (err) {
+      if (err?.name === "AbortError" || !isCurrentEpoch(epoch)) return;
+      // Preserve structured 503 response cards when backend returns an ask payload.
+      if (err?.status === 503 && err?.data && typeof err.data === "object" && err.data.status) {
+        recordV2Turn({ question: cleaned, response: err.data }, err.data.next_conversation_context);
+        return;
+      }
+      setErrorState(getFriendlyHttpError(err));
+    } finally {
+      finishRequest(epoch);
+      if (isCurrentEpoch(epoch)) {
+        setSubmitting(false);
+      }
+    }
+  };
+
+  const submitV1Question = async (rawText) => {
+    const cleaned = rawText.trim();
+    if (!cleaned || submitting) return;
+
+    const { epoch, signal } = beginRequest();
+    setSubmitting(true);
+    setErrorState(null);
+    try {
+      const data = await assistantApi.ask(
+        {
+          question: cleaned,
+          conversation_context: conversationPayload,
+        },
+        { signal }
+      );
+      if (!isCurrentEpoch(epoch)) return;
 
       const pubIds = data?.evidence?.evidence_ids?.publications || [];
       const facIds = data?.evidence?.evidence_ids?.faculty || [];
@@ -74,7 +156,7 @@ export default function AssistantPage() {
       setTurns((prev) => [...prev, { question: cleaned, response: data }]);
       setQuestion("");
     } catch (err) {
-      // On 503 Ollama failure, backend still returns structured evidence + safe message.
+      if (err?.name === "AbortError" || !isCurrentEpoch(epoch)) return;
       const fallback = err?.data;
       if (fallback && fallback.answer) {
         const fbPubIds = fallback?.evidence?.evidence_ids?.publications || [];
@@ -92,11 +174,21 @@ export default function AssistantPage() {
         setTurns((prev) => [...prev, { question: cleaned, response: fallback }]);
         setQuestion("");
       } else {
-        setErrorBanner(err?.message || "Unable to process your question right now.");
+        setErrorState(getFriendlyHttpError(err));
       }
     } finally {
-      setSubmitting(false);
+      finishRequest(epoch);
+      if (isCurrentEpoch(epoch)) {
+        setSubmitting(false);
+      }
     }
+  };
+
+  const submitQuestion = (rawText) => {
+    if (mode === "v2") {
+      return submitV2Question(rawText);
+    }
+    return submitV1Question(rawText);
   };
 
   const handleSubmit = (e) => {
@@ -104,25 +196,64 @@ export default function AssistantPage() {
     submitQuestion(question);
   };
 
+  const activeTurnsCount = mode === "v2" ? v2Turns.length : turns.length;
+
   return (
     <div className="max-w-4xl mx-auto space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900">Research Assistant</h1>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h1 className="text-2xl font-bold text-slate-900">Research Assistant</h1>
+            {mode === "v2" ? (
+              <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                v2 (Beta)
+              </span>
+            ) : (
+              <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-300">
+                Legacy v1
+              </span>
+            )}
+          </div>
           <p className="text-sm text-slate-600 mt-1">
             Ask questions about public DDU faculty profiles, publications, and repository counts.
             Answers are grounded in retrieved metadata with validated citations.
           </p>
+          {mode === "v2" && (
+            <p className="text-xs text-amber-700 mt-1">
+              v2 (Beta) uses strict query validation and may report planning failures on complex questions while model evaluation is in progress.
+            </p>
+          )}
         </div>
-        {turns.length > 0 && (
-          <button
-            type="button"
-            onClick={handleClear}
-            className="px-3 py-1.5 text-sm font-medium rounded-md border border-slate-300 text-slate-700 hover:bg-slate-100"
-          >
-            Clear Conversation
-          </button>
-        )}
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="inline-flex rounded-md border border-slate-300 bg-white overflow-hidden text-xs font-medium">
+            <button
+              type="button"
+              onClick={() => {
+                setErrorState(null);
+                setMode("v2");
+              }}
+              className={`px-3 py-1.5 ${mode === "v2" ? "bg-indigo-600 text-white" : "text-slate-700 hover:bg-slate-50"}`}
+            >
+              v2 (Beta)
+            </button>
+            <button
+              type="button"
+              onClick={() => switchToLegacyV1(question)}
+              className={`px-3 py-1.5 border-l border-slate-300 ${mode === "v1" ? "bg-slate-800 text-white" : "text-slate-700 hover:bg-slate-50"}`}
+            >
+              Legacy v1
+            </button>
+          </div>
+          {activeTurnsCount > 0 && (
+            <button
+              type="button"
+              onClick={handleClear}
+              className="px-3 py-1.5 text-sm font-medium rounded-md border border-slate-300 text-slate-700 hover:bg-slate-100"
+            >
+              Clear Conversation
+            </button>
+          )}
+        </div>
       </div>
 
       <form onSubmit={handleSubmit} className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3">
@@ -134,7 +265,7 @@ export default function AssistantPage() {
             id="assistant-question"
             type="text"
             value={question}
-            maxLength={500}
+            maxLength={mode === "v2" ? 1000 : 500}
             onChange={(e) => setQuestion(e.target.value)}
             placeholder="e.g., Find papers about bot detection"
             className="flex-1 rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
@@ -166,13 +297,37 @@ export default function AssistantPage() {
         </p>
       </form>
 
-      {errorBanner && (
-        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
-          {errorBanner}
+      {errorState && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 space-y-2">
+          <div className="font-semibold">{errorState.title}</div>
+          <div>{errorState.message}</div>
+          {errorState.offerLegacyFallback && mode === "v2" && (
+            <button
+              type="button"
+              onClick={() => switchToLegacyV1(question)}
+              className="text-xs font-medium px-3 py-1 rounded border border-indigo-300 bg-white text-indigo-700 hover:bg-indigo-50"
+            >
+              Try legacy v1
+            </button>
+          )}
         </div>
       )}
 
-      <div className="space-y-4">
+      {mode === "v2" ? (
+        <div className="space-y-4">
+          {v2Turns.map((turn, idx) => (
+            <AssistantV2ResponseCard
+              key={idx}
+              question={turn.question}
+              response={turn.response}
+              onTryLegacyV1={switchToLegacyV1}
+              onSelectClarification={(clarQ) => submitV2Question(clarQ)}
+              submitting={submitting}
+            />
+          ))}
+        </div>
+      ) : (
+        <div className="space-y-4">
         {turns.map((turn, idx) => {
           const res = turn.response;
           const badgeClass = STATUS_STYLES[res.status] || STATUS_STYLES.unsupported;
@@ -580,7 +735,8 @@ export default function AssistantPage() {
             </div>
           );
         })}
-      </div>
+        </div>
+      )}
     </div>
   );
 }

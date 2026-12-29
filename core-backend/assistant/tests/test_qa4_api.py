@@ -51,6 +51,12 @@ EXPECTED_ASK_KEYS = {
     "error_code",
     "next_conversation_context",
     "duration_ms",
+    # Additive QA-5 keys:
+    "answer",
+    "citations",
+    "evidence",
+    "verification_status",
+    "verification_issues",
 }
 
 
