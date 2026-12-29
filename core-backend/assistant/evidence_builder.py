@@ -430,8 +430,13 @@ class EvidenceBundle:
         }
 
     def to_llm_dict(self) -> dict[str, Any]:
-        """Compact JSON-safe view passed strictly as untrusted data in the synthesis user message."""
+        """Compact JSON-safe view passed strictly as untrusted data in the synthesis user message.
+
+        Strips raw UUID fields from `items` so the LLM cites opaque tags ([P1], [F1], [D1], [A1])
+        rather than echoing UUID fragments (e.g. '0651'). `to_api_dict()` remains untouched.
+        """
         payload = self.to_api_dict()
+        payload["items"] = [_strip_uuids_for_llm(it) for it in self.items]
         payload["valid_citations"] = [
             {"tag": c["tag"], "entity_name": c["entity_name"], "label": c["label"]}
             for c in self.citations
@@ -441,6 +446,82 @@ class EvidenceBundle:
 
     def serialized_size(self) -> int:
         return len(json.dumps(self.to_llm_dict(), ensure_ascii=False, separators=(",", ":")))
+
+
+_LLM_STRIP_UUID_KEYS: frozenset[str] = frozenset({
+    "id",
+    "record_id",
+    "department_id",
+    "faculty_id",
+    "publication_id",
+    "source_faculty_id",
+    "source_publication_id",
+    "source_author_id",
+    "source_department_id",
+    "via_faculty_id",
+    "shared_publication_ids",
+    "approved_publication_ids",
+})
+
+
+def _strip_uuids_for_llm(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            bare = _strip_prefix(ks).lower()
+            if bare in _LLM_STRIP_UUID_KEYS:
+                continue
+            if isinstance(v, str) and _is_valid_uuid(v):
+                continue
+            out[ks] = _strip_uuids_for_llm(v)
+        return out
+    if isinstance(obj, list):
+        return [_strip_uuids_for_llm(x) for x in obj]
+    return obj
+
+
+def _enrich_grouped_faculty_rows(
+    rows: list[dict[str, Any]],
+    *,
+    result_type: str | None,
+    entity_name: str | None,
+) -> list[dict[str, Any]]:
+    """Attach canonical active public `full_name`/`designation` on faculty-ID Grouped/Ranked rows."""
+    if result_type not in {"GroupedResult", "RankedResult"}:
+        return rows
+    missing_ids: list[str] = []
+    for r in rows:
+        has_name = bool(r.get("FacultyProfile.full_name") or r.get("full_name"))
+        if has_name:
+            continue
+        fid = r.get("FacultyProfile.id") or (r.get("id") if entity_name == "FacultyProfile" else None)
+        if isinstance(fid, str) and _is_valid_uuid(fid):
+            missing_ids.append(fid.strip())
+    if not missing_ids:
+        return rows
+    from publications.retrieval import get_active_public_faculty_queryset
+
+    lookup = {
+        str(fid): (fname, desig)
+        for fid, fname, desig in get_active_public_faculty_queryset()
+        .filter(id__in=list(dict.fromkeys(missing_ids)))
+        .values_list("id", "full_name", "designation")
+    }
+    enriched: list[dict[str, Any]] = []
+    for r in rows:
+        fid = r.get("FacultyProfile.id") or (r.get("id") if entity_name == "FacultyProfile" else None)
+        fid_s = fid.strip() if isinstance(fid, str) else ""
+        if fid_s in lookup and not (r.get("FacultyProfile.full_name") or r.get("full_name")):
+            fname, desig = lookup[fid_s]
+            nr = dict(r)
+            nr["FacultyProfile.full_name"] = fname
+            if desig:
+                nr["FacultyProfile.designation"] = desig
+            enriched.append(nr)
+        else:
+            enriched.append(r)
+    return enriched
 
 
 def _is_explain_rows(rows: list[dict[str, Any]]) -> bool:
@@ -541,7 +622,11 @@ def build_evidence_bundle(ask_body: dict[str, Any]) -> EvidenceBundle:
         )
 
     entity_name = data.get("entity_name")
-    raw_rows = [r for r in (data.get("rows") or []) if isinstance(r, dict)]
+    raw_rows = _enrich_grouped_faculty_rows(
+        [r for r in (data.get("rows") or []) if isinstance(r, dict)],
+        result_type=result_type,
+        entity_name=entity_name,
+    )
     resolved_bindings = [b for b in (data.get("resolved_bindings") or []) if isinstance(b, dict)]
     is_explain = _is_explain_rows(raw_rows)
 

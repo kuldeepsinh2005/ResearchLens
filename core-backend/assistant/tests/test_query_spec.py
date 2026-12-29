@@ -6,14 +6,18 @@ import time
 from unittest.mock import patch
 import uuid
 
+from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase, TestCase, override_settings
 
 from assistant.answer_generator import _SYSTEM_PROMPT_NO_CITATIONS, synthesize_and_verify_answer
+from assistant.answer_verifier import build_deterministic_answer, verify_generated_answer
 from assistant.compiler import QueryPlanValidationError, compile_plan
 from assistant.entity_resolver import normalize_faculty_query
 from assistant.evidence_builder import build_evidence_bundle
+from assistant.executor import execute_plan
 from assistant.query_spec import (
     QUERY_SPEC_JSON_SCHEMA,
+    _apply_clarification_selection,
     _empty_spec,
     _query_spec_few_shot_examples,
     build_query_spec_prompt,
@@ -22,7 +26,10 @@ from assistant.query_spec import (
 )
 from assistant.runtime_types import TrustedResolutionBinding
 from assistant.session_context import ValidatedConversationContext
-from assistant.types import CallerScope, DomainState, OperationType, ResolutionOutcome
+from assistant.types import CallerScope, DomainState, ObservationStatus, OperationType, ResolutionOutcome
+from departments.models import Department
+from faculty.models import FacultyProfile
+from publications.models import ApprovalStatus, Publication, PublicationAuthor
 
 
 class TestQuerySpecCompilerAndSchema(SimpleTestCase):
@@ -180,3 +187,185 @@ class TestQuerySpecCompilerAndSchema(SimpleTestCase):
         self.assertEqual(out.repair_attempts, 1)
         self.assertEqual(out.status, "non_answerable")
         self.assertEqual(out.compiled_plan.domain_state, DomainState.IN_DOMAIN_UNAVAILABLE_DATA)
+
+    def test_department_scoped_publication_count_rank_and_author_role(self):
+        scope = CallerScope(mode="PUBLIC")
+        dept_ce = TrustedResolutionBinding("Department", str(uuid.uuid4()), ResolutionOutcome.EXACT, scope, "CE — Computer Engineering")
+        fac_b = TrustedResolutionBinding("FacultyProfile", str(uuid.uuid4()), ResolutionOutcome.EXACT, scope, "Brijesh S. Bhatt")
+
+        # Dept-scoped Publication count (semi-join + aggregate UNIQUE_PUBLICATIONS, <= 8 nodes)
+        cnt_spec = _empty_spec(
+            intent="count",
+            target_entity="Publication",
+            subject_entities=[{"entity": "Department", "query": "CE"}],
+            filters=[{"kind": "literal", "field": "publication_year", "op": "eq", "value": 2026}],
+            count_unit="UNIQUE_PUBLICATIONS",
+        )
+        cp_cnt = compile_plan(compile_query_spec_to_plan(cnt_spec, trusted_bindings=(dept_ce,), caller_scope=scope), caller_scope=scope)
+        self.assertIn(OperationType.JOIN, [n.op_type for n in cp_cnt.nodes])
+        self.assertIn(OperationType.AGGREGATE, [n.op_type for n in cp_cnt.nodes])
+        self.assertLessEqual(len(cp_cnt.nodes), 8)
+
+        # Dept-scoped Publication rank by faculty (traverse -> filter dept_id -> group id -> rank, <= 8 nodes)
+        rnk_spec = _empty_spec(
+            intent="rank",
+            target_entity="Publication",
+            subject_entities=[{"entity": "Department", "query": "CE"}],
+            filters=[{"kind": "literal", "field": "publication_year", "op": "eq", "value": 2026}],
+            relationship="approved_faculty",
+            group_by=["id"],
+            requested_k=1,
+            descending=True,
+            include_ties=True,
+        )
+        cp_rnk = compile_plan(compile_query_spec_to_plan(rnk_spec, trusted_bindings=(dept_ce,), caller_scope=scope), caller_scope=scope)
+        self.assertIn(OperationType.TRAVERSE, [n.op_type for n in cp_rnk.nodes])
+        self.assertIn(OperationType.RANK, [n.op_type for n in cp_rnk.nodes])
+        self.assertLessEqual(len(cp_rnk.nodes), 8)
+
+        # Bound faculty publication count with author_role='FIRST' passes author_role into approved_faculty reverse traverse
+        first_spec = _empty_spec(
+            intent="count",
+            target_entity="Publication",
+            subject_entities=[{"entity": "FacultyProfile", "query": "Brijesh S. Bhatt"}],
+            relationship="approved_faculty",
+            author_role="FIRST",
+            count_unit="UNIQUE_PUBLICATIONS",
+        )
+        cp_first = compile_plan(compile_query_spec_to_plan(first_spec, trusted_bindings=(fac_b,), caller_scope=scope), caller_scope=scope)
+        trav = next(n for n in cp_first.nodes if n.op_type == OperationType.TRAVERSE)
+        self.assertEqual(trav.args["relationship"], "approved_faculty")
+        self.assertEqual(trav.args["direction"], "reverse")
+        self.assertEqual(trav.args["author_role"], "FIRST")
+
+    def test_relationship_evidence_counts_no_zero_omitted_and_llm_uuid_stripping(self):
+        fid = str(uuid.uuid4())
+        pid = str(uuid.uuid4())
+        rel_ask = {
+            "status": "ok",
+            "result_type": "RelationshipSet",
+            "data": {
+                "entity_name": "FacultyProfile",
+                "rows": [
+                    {
+                        "id": fid,
+                        "FacultyProfile.id": fid,
+                        "FacultyProfile.full_name": "Dr. Partner One",
+                        "hop_distance": 1,
+                        "raw_count": 10,
+                        "approved_count": 10,
+                        "shared_publication_ids": [pid],
+                        "approved_publication_ids": [pid],
+                    }
+                ],
+                "total_count": 1,
+            },
+            "provenance": {"truncated": True, "actual_count": 1, "requested_count": 1},
+        }
+        bundle = build_evidence_bundle(rel_ask)
+        self.assertEqual(bundle.items[0]["raw_count"], 10)
+        self.assertEqual(bundle.items[0]["approved_count"], 10)
+        llm_json = str(bundle.to_llm_dict())
+        self.assertNotIn(fid, llm_json)
+        self.assertNotIn(pid, llm_json)
+        # Verifier accepts agreed raw/approved count 10
+        ver = verify_generated_answer(
+            raw_output={"segments": [{"text": "Dr. Partner One co-authored 10 papers (raw_count=10, approved_count=10) [F1].", "citations": ["F1"]}]},
+            bundle=bundle,
+            ask_body=rel_ask,
+        )
+        self.assertEqual(ver.verification_status, "verified")
+        # Zero omitted rows must never print "0 row(s) omitted"
+        det = build_deterministic_answer(rel_ask, bundle)
+        self.assertNotIn("0 row(s) omitted", det)
+
+
+class TestQuerySpecPolishDB(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        User = get_user_model()
+        cls.dept = Department.objects.create(code="CE", name="Computer Engineering", is_active=True)
+        u1 = User.objects.create_user(email="b@ddu.ac.in", password="pw", role="FACULTY", is_active=True)
+        u2 = User.objects.create_user(email="c@ddu.ac.in", password="pw", role="FACULTY", is_active=True)
+        cls.fac1 = FacultyProfile.objects.create(user=u1, department=cls.dept, full_name="Brijesh S. Bhatt", designation="Professor", is_active=True)
+        cls.fac2 = FacultyProfile.objects.create(user=u2, department=cls.dept, full_name="Dr. C. K. Bhensdadia", designation="Professor", is_active=True)
+
+    def test_ranked_faculty_id_enriches_full_name_and_verifies_count(self):
+        ask_body = {
+            "status": "ok",
+            "result_type": "RankedResult",
+            "data": {
+                "entity_name": "FacultyProfile",
+                "group_by_fields": ["FacultyProfile.id"],
+                "rows": [{"id": str(self.fac1.id), "FacultyProfile.id": str(self.fac1.id), "count": 6, "rank": 1, "value": 6}],
+                "total_count": 1,
+            },
+            "provenance": {"truncated": True, "requested_count": 1, "actual_count": 1},
+        }
+        bundle = build_evidence_bundle(ask_body)
+        self.assertEqual(bundle.items[0]["FacultyProfile.full_name"], "Brijesh S. Bhatt")
+        self.assertNotIn(str(self.fac1.id), str(bundle.to_llm_dict()))
+        det = build_deterministic_answer(ask_body, bundle)
+        self.assertIn("Brijesh S. Bhatt", det)
+        self.assertIn("6 publication(s)", det)
+        self.assertNotIn("0 row(s) omitted", det)
+        ver = verify_generated_answer(
+            raw_output={"segments": [{"text": "Brijesh S. Bhatt leads at rank 1 with 6 publications [F1].", "citations": ["F1"]}]},
+            bundle=bundle,
+            ask_body=ask_body,
+        )
+        self.assertEqual(ver.verification_status, "verified")
+
+    def test_clarification_prefix_replaces_typo_only_on_unique_exact_match(self):
+        typo_spec = _empty_spec(
+            intent="list",
+            target_entity="Publication",
+            subject_entities=[{"entity": "FacultyProfile", "query": "Brijesh Bhat"}],
+        )
+        fixed = _apply_clarification_selection(
+            'Regarding "Brijesh S. Bhatt": papers by Brijesh Bhat',
+            typo_spec,
+            caller_scope=CallerScope(mode="PUBLIC"),
+        )
+        self.assertEqual(fixed["subject_entities"][0]["query"], "Brijesh S. Bhatt")
+        # Non-exact / unknown label must NOT override silently
+        untouched = _apply_clarification_selection(
+            'Regarding "Unknown Person": papers by Brijesh Bhat',
+            typo_spec,
+            caller_scope=CallerScope(mode="PUBLIC"),
+        )
+        self.assertEqual(untouched["subject_entities"][0]["query"], "Brijesh Bhat")
+
+    def test_dept_scoped_publication_count_executes_after_semijoin_and_rel_pub_title(self):
+        pub = Publication.objects.create(title="CE SemiJoin Paper", publication_year=2026, venue_type="JOURNAL")
+        PublicationAuthor.objects.create(
+            publication=pub, faculty=self.fac1, author_name="Brijesh S. Bhatt",
+            author_position=1, approval_status=ApprovalStatus.APPROVED,
+        )
+        scope = CallerScope(mode="PUBLIC")
+        dept_b = TrustedResolutionBinding("Department", str(self.dept.id), ResolutionOutcome.EXACT, scope, "CE — Computer Engineering")
+        cnt_spec = _empty_spec(
+            intent="count",
+            target_entity="Publication",
+            subject_entities=[{"entity": "Department", "query": "CE"}],
+            filters=[{"kind": "literal", "field": "publication_year", "op": "eq", "value": 2026}],
+            count_unit="UNIQUE_PUBLICATIONS",
+        )
+        compiled = compile_plan(compile_query_spec_to_plan(cnt_spec, trusted_bindings=(dept_b,), caller_scope=scope), caller_scope=scope)
+        obs = execute_plan(compiled)
+        self.assertEqual(obs.status, ObservationStatus.OK)
+        self.assertEqual(obs.final_result.scalar_value, 1)
+
+        rel_pub_ask = {
+            "status": "ok",
+            "result_type": "RelationshipSet",
+            "data": {
+                "entity_name": "Publication",
+                "rows": [{"id": str(pub.id), "Publication.id": str(pub.id), "Publication.title": "CE SemiJoin Paper", "Publication.publication_year": 2026}],
+                "total_count": 1,
+            },
+            "provenance": {"truncated": False, "actual_count": 1},
+        }
+        det = build_deterministic_answer(rel_pub_ask, build_evidence_bundle(rel_pub_ask))
+        self.assertIn("CE SemiJoin Paper (2026)", det)
+        self.assertNotIn("Record [P1]", det)

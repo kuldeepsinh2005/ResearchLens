@@ -1177,6 +1177,8 @@ def _execute_node(
         total = len(joined_rows)
         sliced = joined_rows[: ctx.max_intermediate_records]
         combined_entities = tuple(sorted(set(left.entity_names) | set(right.entity_names)))
+        out_entity_name = left.entity_name if join_mode in {"semi", "anti"} else None
+        out_entity_names = left.entity_names if join_mode in {"semi", "anti"} else combined_entities
         is_truncated = upstream_truncated or tout.truncated or tout.scan_incomplete or (total > len(sliced))
         join_notes = [f"join_mode={join_mode}", f"relationship={rel.name}"]
         if upstream_truncated or tout.truncated:
@@ -1194,7 +1196,7 @@ def _execute_node(
             result_type=ResultType.RECORD_SET,
             status=status,
             caller_scope=scope,
-            source_ids=_typed_source_ids_from_rows(combined_entities, sliced),
+            source_ids=_typed_source_ids_from_rows(out_entity_names, sliced),
             association_scope=rel.association_scope,
             actual_count=total,
             truncated=is_truncated,
@@ -1205,8 +1207,8 @@ def _execute_node(
             result_type=ResultType.RECORD_SET,
             status=status,
             provenance=prov,
-            entity_name=None,
-            entity_names=combined_entities,
+            entity_name=out_entity_name,
+            entity_names=out_entity_names,
             rows=sliced,
             total_count=total,
         )

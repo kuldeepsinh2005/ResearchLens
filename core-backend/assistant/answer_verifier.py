@@ -279,11 +279,11 @@ def _item_numeric_buckets(item: dict[str, Any], bundle: EvidenceBundle) -> dict[
     for d in _item_dates(item):
         buckets["year"].add(float(int(d[:4])))
 
-    if bundle.result_type == "GroupedResult":
+    if bundle.result_type in {"GroupedResult", "RankedResult"}:
         group_keys = set(bundle.group_by_fields)
         group_bare = {g.split(".", 1)[1] if "." in g else g for g in group_keys}
         for k, v in item.items():
-            if k in {"citation_tag", "entity_name", "id"}:
+            if k in {"citation_tag", "entity_name", "id", "rank", "hop_distance", "raw_count", "approved_count"}:
                 continue
             bare = k.split(".", 1)[1] if "." in k else k
             if k in group_keys or bare in group_bare:
@@ -445,7 +445,7 @@ def _validate_sentence_numbers(
     # 3. Validate each remaining numeric token against its semantic evidence bucket only.
     if cited_items:
         buckets = _merge_buckets(cited_items, bundle)
-    elif bundle.result_type == "GroupedResult":
+    elif bundle.result_type in {"GroupedResult", "RankedResult"}:
         grp_matches = _matching_group_items(bundle, scrubbed)
         buckets = _merge_buckets(grp_matches, bundle) if grp_matches else {}
     else:
@@ -484,7 +484,7 @@ def _validate_sentence_numbers(
         elif cue == "year":
             if cited_items:
                 allowed = buckets.get("year", set())
-            elif bundle.result_type == "GroupedResult":
+            elif bundle.result_type in {"GroupedResult", "RankedResult"}:
                 allowed = buckets.get("year", set()) | buckets.get("group_key", set())
             else:
                 allowed = set(summary_nums)
@@ -502,7 +502,7 @@ def _validate_sentence_numbers(
                     allowed = buckets.get("agreed_rel_count", set())
             elif bundle.result_type in {"AggregateResult", "ScalarResult", "ComparisonResult"}:
                 allowed = set(summary_nums)
-            elif bundle.result_type == "GroupedResult":
+            elif bundle.result_type in {"GroupedResult", "RankedResult"}:
                 allowed = buckets.get("group_value", set()) if buckets else retrieved_nums
             else:
                 allowed = retrieved_nums
@@ -511,11 +511,13 @@ def _validate_sentence_numbers(
             if cited_items:
                 if bundle.result_type == "RelationshipSet":
                     allowed = buckets.get("agreed_rel_count", set())
+                elif bundle.result_type == "RankedResult":
+                    allowed = buckets.get("group_value", set())
                 elif is_limitation:
                     allowed = comp_nums | ({float(bundle.omitted_row_count)} if bundle.evidence_truncated else set())
                 else:
                     allowed = set()
-            elif bundle.result_type == "GroupedResult":
+            elif bundle.result_type in {"GroupedResult", "RankedResult"}:
                 allowed = buckets.get("group_value", set())
             elif bundle.result_type in {"AggregateResult", "ScalarResult", "ComparisonResult"}:
                 allowed = set(summary_nums)
@@ -650,7 +652,18 @@ def _build_item_line(item: dict[str, Any], result_type: str | None) -> str:
         name = item.get("PublicationAuthor.author_name") or item.get("author_name") or "Listed author"
         return f"{name}{tag} — ambiguous external author slot (not merged)."
     if result_type == "RelationshipSet" or "hop_distance" in item:
-        name = item.get("FacultyProfile.full_name") or item.get("full_name") or item.get("PublicationAuthor.author_name") or item.get("author_name") or "Record"
+        name = (
+            item.get("FacultyProfile.full_name")
+            or item.get("full_name")
+            or item.get("Publication.title")
+            or item.get("title")
+            or item.get("PublicationAuthor.author_name")
+            or item.get("author_name")
+            or "Record"
+        )
+        pub_yr = item.get("Publication.publication_year") or item.get("publication_year")
+        if pub_yr is not None and (item.get("Publication.title") or item.get("title")) and "hop_distance" not in item:
+            name = f"{name} ({pub_yr})"
         hop = item.get("hop_distance")
         raw_c = item.get("raw_count")
         app_c = item.get("approved_count")
@@ -675,17 +688,25 @@ def _build_item_line(item: dict[str, Any], result_type: str | None) -> str:
         detail = "; ".join(parts)
         return f"{name}{tag}" + (f" ({detail})" if detail else "")
     if ent == "Publication":
-        title = item.get("Publication.title") or item.get("title") or "Untitled publication"
+        title = item.get("Publication.title") or item.get("title")
         yr = item.get("Publication.publication_year") or item.get("publication_year")
+        cnt = item.get("count")
         rank_txt = f"Rank {item['rank']}: " if result_type == "RankedResult" and item.get("rank") is not None else ""
+        if not title and yr is not None:
+            cnt_txt = f" ({cnt} publication(s))" if cnt is not None else ""
+            return f"{rank_txt}Year {yr}{cnt_txt}{tag}"
+        title = title or "Untitled publication"
         yr_txt = f" ({yr})" if yr is not None else ""
-        return f"{rank_txt}{title}{yr_txt}{tag}"
+        cnt_txt = f" — {cnt} publication(s)" if result_type == "RankedResult" and cnt is not None else ""
+        return f"{rank_txt}{title}{yr_txt}{cnt_txt}{tag}"
     if ent == "FacultyProfile":
         name = item.get("FacultyProfile.full_name") or item.get("full_name") or item.get("label") or "Faculty member"
         desig = item.get("FacultyProfile.designation") or item.get("designation")
+        cnt = item.get("count")
         rank_txt = f"Rank {item['rank']}: " if result_type == "RankedResult" and item.get("rank") is not None else ""
+        cnt_txt = f" ({cnt} publication(s))" if result_type in {"RankedResult", "GroupedResult"} and cnt is not None else ""
         desig_txt = f" — {desig}" if desig else ""
-        return f"{rank_txt}{name}{desig_txt}{tag}"
+        return f"{rank_txt}{name}{cnt_txt}{desig_txt}{tag}"
     if ent == "Department":
         code = item.get("Department.code") or item.get("code")
         name = item.get("Department.name") or item.get("name") or item.get("label") or "Department"
@@ -822,9 +843,14 @@ def build_deterministic_answer(ask_body: dict[str, Any], bundle: EvidenceBundle)
     if flags.get("partial_lexical"):
         disclosures.append("Used relaxed lexical matching fallback.")
     if bundle.evidence_truncated:
-        disclosures.append(
-            f"Evidence is truncated ({bundle.omitted_row_count} row(s) omitted) and is not a complete list."
-        )
+        if bundle.omitted_row_count > 0:
+            disclosures.append(
+                f"Evidence is truncated ({bundle.omitted_row_count} row(s) omitted) and is not a complete list."
+            )
+        else:
+            disclosures.append(
+                f"Result set is limited upstream (all {len(bundle.items)} returned row(s) shown); not a complete list."
+            )
     if rt == "RankedResult" and bundle.requested_count is not None and (bundle.actual_count or 0) < bundle.requested_count:
         disclosures.append(
             f"Only {bundle.actual_count or 0} matching record(s) were available for the requested top {bundle.requested_count}."

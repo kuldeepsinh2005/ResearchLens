@@ -185,8 +185,11 @@ export default function AssistantV2ResponseCard({
     );
   }
   if (evidence?.evidence_truncated) {
+    const omitted = evidence.omitted_row_count ?? 0;
     notices.push(
-      `Evidence truncated (${evidence.omitted_row_count ?? 0} row(s) omitted); not a complete list.`
+      omitted > 0
+        ? `Evidence truncated (${omitted} row(s) omitted); not a complete list.`
+        : "Result set is limited upstream (all returned row(s) shown); not a complete list."
     );
   }
 
@@ -465,11 +468,24 @@ export default function AssistantV2ResponseCard({
           </p>
           <ul className="space-y-1.5">
             {suggestions.map((sug, sIdx) => {
-              const title = sug.title || sug.full_name || sug.label || "Suggested record";
-              const safeUrl = getSafeExternalUrl(sug.paper_url || sug.source_url);
+              const title =
+                sug["Publication.title"] ||
+                sug.title ||
+                sug["FacultyProfile.full_name"] ||
+                sug.full_name ||
+                sug.label ||
+                "Suggested record";
+              const isFacultySug = Boolean(sug["FacultyProfile.full_name"] || sug.full_name);
+              const sugYear = sug["Publication.publication_year"] ?? sug.publication_year;
+              const safeUrl = getSafeExternalUrl(
+                sug["Publication.paper_url"] ||
+                  sug.paper_url ||
+                  sug["Publication.source_url"] ||
+                  sug.source_url
+              );
               const safeLink =
                 sug.id && /^[0-9a-fA-F-]{36}$/.test(sug.id)
-                  ? getSafeInternalPath(`/${sug.full_name ? "faculty" : "publications"}/${sug.id}`)
+                  ? getSafeInternalPath(`/${isFacultySug ? "faculty" : "publications"}/${sug.id}`)
                   : null;
               return (
                 <li
@@ -484,7 +500,7 @@ export default function AssistantV2ResponseCard({
                     ) : (
                       <span className="font-medium text-slate-800">{title}</span>
                     )}
-                    {sug.publication_year && <span className="text-slate-500 ml-1">({sug.publication_year})</span>}
+                    {sugYear && <span className="text-slate-500 ml-1">({sugYear})</span>}
                   </div>
                   {safeUrl ? (
                     <a

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from typing import Any
 
@@ -280,6 +281,49 @@ def _query_spec_few_shot_examples() -> list[dict[str, Any]]:
             ),
         },
         {
+            "q": "How many papers did the IT department publish in 2025?",
+            "spec": _empty_spec(
+                intent="count",
+                target_entity="Publication",
+                subject_entities=[{"entity": "Department", "query": "IT"}],
+                filters=[{"kind": "literal", "field": "publication_year", "op": "eq", "value": 2025}],
+                count_unit="UNIQUE_PUBLICATIONS",
+            ),
+        },
+        {
+            "q": "Which faculty member from the IT department published the most papers in 2025?",
+            "spec": _empty_spec(
+                intent="rank",
+                target_entity="Publication",
+                subject_entities=[{"entity": "Department", "query": "IT"}],
+                filters=[{"kind": "literal", "field": "publication_year", "op": "eq", "value": 2025}],
+                relationship="approved_faculty",
+                group_by=["id"],
+                requested_k=1,
+                descending=True,
+                include_ties=True,
+            ),
+        },
+        {
+            "q": "Show papers by Example Faculty Name.",
+            "spec": _empty_spec(
+                intent="list",
+                target_entity="Publication",
+                subject_entities=[{"entity": "FacultyProfile", "query": "Example Faculty Name"}],
+            ),
+        },
+        {
+            "q": "In how many papers is Example Faculty Name the first author?",
+            "spec": _empty_spec(
+                intent="count",
+                target_entity="Publication",
+                subject_entities=[{"entity": "FacultyProfile", "query": "Example Faculty Name"}],
+                relationship="approved_faculty",
+                author_role="FIRST",
+                count_unit="UNIQUE_PUBLICATIONS",
+            ),
+        },
+        {
             "q": "With whom has Example Faculty Name co-authored at least two papers?",
             "spec": _empty_spec(
                 intent="relationship",
@@ -420,14 +464,19 @@ def build_query_spec_prompt() -> str:
         "3. filters[] items are strictly either {kind:'literal',field,op,value} OR {kind:'relative_date',field,op,amount,unit,direction}. "
         "Never use moderation fields (approval_status, is_removed) or denied fields.\n"
         "4. 'current calendar year' -> relative_date(publication_year, eq, 1, 'years', 'current_calendar_year'). "
+        "Explicit year Y (e.g. 'in 2026') -> kind='literal', field='publication_year', op='eq', value=Y (NEVER relative_date with amount=Y). "
         "'past 2 years' -> relative_date(publication_date, gte, 2, 'years', 'past').\n"
         "5. 'who published the most in year Y' -> intent='rank', target_entity='Publication', filter publication_year eq Y, "
-        "relationship='approved_faculty', group_by=['id'], requested_k=1, descending=true, include_ties=true.\n"
-        "6. Co-authors: DDU-only='coauthored_with' (depth=1 unless 2-hop asked); all listed including external='coauthored_with_listed'. "
-        "'multiple papers' -> min_count=2.\n"
-        "7. For two-faculty or two-year comparison, set intent='compare' and fill subject_entities (faculty) OR compare.left/right (field/value). "
+        "relationship='approved_faculty', group_by=['id'], requested_k=1, descending=true, include_ties=true. "
+        "If a department is named, include {entity:'Department',query:'CODE'} in subject_entities.\n"
+        "6. Distinguish strictly:\n"
+        "   - 'papers/publications by X' -> intent='list', target_entity='Publication', subject_entities=[FacultyProfile(X)], relationship=null (NEVER coauthored_with).\n"
+        "   - 'how many papers is X the first/last author of?' -> intent='count', target_entity='Publication', subject_entities=[FacultyProfile(X)], relationship='approved_faculty', author_role='FIRST'|'LAST', count_unit='UNIQUE_PUBLICATIONS' (NEVER coauthored_with_listed).\n"
+        "   - 'co-authors / collaborates with X' -> intent='relationship', target_entity='FacultyProfile', subject_entities=[FacultyProfile(X)], relationship='coauthored_with' (inside dept) or 'coauthored_with_listed' (all incl. external); 'multiple papers' -> min_count=2.\n"
+        "7. If question begins with 'Regarding \"<Exact Name>\":', copy <Exact Name> VERBATIM into subject_entities[].query (never use a misspelled name later in the question).\n"
+        "8. For two-faculty or two-year comparison, set intent='compare' and fill subject_entities (faculty) OR compare.left/right (field/value). "
         "Use count_unit='UNIQUE_PUBLICATIONS' for Publication counts and 'FACULTY_MEMBERS' for FacultyProfile counts.\n"
-        "8. Never invent UUIDs or SQL. On repair_request, preserve original intent and fix all listed errors.\n\n"
+        "9. Never invent UUIDs or SQL. On repair_request, preserve original intent and fix all listed errors.\n\n"
         f"{registry}\n\n"
         f"EXAMPLES:{examples_json}"
     )
@@ -1026,12 +1075,125 @@ def compile_query_spec_to_plan(
         _validate_dag_budget(nodes)
         return {"plan_id": "qs_fac_with_pubs", "domain_state": ds_raw, "output_node_id": nj, "nodes": nodes}
 
+    # 4b. Department-scoped Publication list / count / group_count / rank (<= MAX_DAG_NODES=8)
+    if bound_depts and target_entity == "Publication" and not bound_facs and not bound_pubs:
+        by_ent, ferrs = _split_filters_by_entity(filters, ("Publication",))
+        if ferrs:
+            raise QueryPlanValidationError(ferrs)
+        dept_uuid = bound_depts[0].resolved_id
+        # Faculty-ranking inside a department (e.g. "who published most in CE in 2026"):
+        # scan(Publication) -> filters -> traverse(approved_faculty, fwd) -> filter(dept_id) -> group(["id"]) -> rank
+        if intent in {"rank", "group_count"} and (
+            (rel_spec is not None and rel_spec.name == "approved_faculty")
+            or [g.strip() for g in (spec.get("group_by") or []) if isinstance(g, str) and g.strip()] == ["id"]
+        ):
+            n_pub = _next_id()
+            nodes.append(_make_node(n_pub, OperationType.SCAN, [], "EntitySet", entity="Publication"))
+            pub_cur, p_errs = _append_filter_nodes(nodes, n_pub, "Publication", by_ent["Publication"], counter)
+            if p_errs:
+                raise QueryPlanValidationError(p_errs)
+            n_trav = _next_id()
+            trav_kw: dict[str, Any] = {
+                "relationship": "approved_faculty",
+                "direction": "forward",
+                "depth": 1,
+            }
+            if spec.get("author_role") in {r.value for r in AuthorRole}:
+                trav_kw["author_role"] = spec["author_role"]
+            nodes.append(_make_node(n_trav, OperationType.TRAVERSE, [pub_cur], "RelationshipSet", **trav_kw))
+            n_df = _next_id()
+            nodes.append(_make_node(n_df, OperationType.FILTER, [n_trav], "RecordSet", field="department_id", predicate_op="eq", value=dept_uuid))
+            n_grp = _next_id()
+            nodes.append(_make_node(n_grp, OperationType.GROUP, [n_df], "GroupedResult", group_by=["id"]))
+            out_id = n_grp
+            if intent == "rank":
+                rk = spec.get("requested_k") if isinstance(spec.get("requested_k"), int) and spec["requested_k"] >= 1 else 1
+                desc = True if spec.get("descending") is None else bool(spec["descending"])
+                ties = True if spec.get("include_ties") is None else bool(spec["include_ties"])
+                n_rk = _next_id()
+                nodes.append(
+                    _make_node(
+                        n_rk,
+                        OperationType.RANK,
+                        [n_grp],
+                        "RankedResult",
+                        ranking_basis="count",
+                        requested_k=rk,
+                        descending=desc,
+                        include_ties=ties,
+                    )
+                )
+                out_id = n_rk
+            _validate_dag_budget(nodes)
+            return {"plan_id": "qs_dept_pub_rank", "domain_state": ds_raw, "output_node_id": out_id, "nodes": nodes}
+
+        # Deduplicated Publication list / count / year-group / year-rank via semi-join on approved_faculty:
+        # scan(Publication) -> filters -> join_semi(filter(scan(FacultyProfile), dept_id == uuid)) -> optional aggregate/group/rank
+        n_pub = _next_id()
+        nodes.append(_make_node(n_pub, OperationType.SCAN, [], "EntitySet", entity="Publication"))
+        pub_cur, p_errs = _append_filter_nodes(nodes, n_pub, "Publication", by_ent["Publication"], counter)
+        if p_errs:
+            raise QueryPlanValidationError(p_errs)
+        n_fac = _next_id()
+        nodes.append(_make_node(n_fac, OperationType.SCAN, [], "EntitySet", entity="FacultyProfile"))
+        n_df = _next_id()
+        nodes.append(_make_node(n_df, OperationType.FILTER, [n_fac], "RecordSet", field="department_id", predicate_op="eq", value=dept_uuid))
+        nj = _next_id()
+        nodes.append(
+            _make_node(
+                nj,
+                OperationType.JOIN,
+                [pub_cur, n_df],
+                "RecordSet",
+                relationship="approved_faculty",
+                direction="forward",
+                join_mode="semi",
+            )
+        )
+        cur = nj
+        if intent == "count":
+            na = _next_id()
+            nodes.append(
+                _make_node(na, OperationType.AGGREGATE, [cur], "AggregateResult", count_unit=CountUnit.UNIQUE_PUBLICATIONS.value)
+            )
+            cur = na
+        elif intent in {"group_count", "rank"}:
+            gbs = [g.strip() for g in (spec.get("group_by") or []) if isinstance(g, str) and g.strip()]
+            if not gbs:
+                raise QueryPlanValidationError([f"intent='{intent}' on department-scoped 'Publication' requires 'group_by'."])
+            n_grp = _next_id()
+            nodes.append(_make_node(n_grp, OperationType.GROUP, [cur], "GroupedResult", group_by=gbs))
+            cur = n_grp
+            if intent == "rank":
+                rk = spec.get("requested_k") if isinstance(spec.get("requested_k"), int) and spec["requested_k"] >= 1 else 1
+                desc = True if spec.get("descending") is None else bool(spec["descending"])
+                ties = True if spec.get("include_ties") is None else bool(spec["include_ties"])
+                n_rk = _next_id()
+                nodes.append(
+                    _make_node(
+                        n_rk,
+                        OperationType.RANK,
+                        [cur],
+                        "RankedResult",
+                        ranking_basis="count",
+                        requested_k=rk,
+                        descending=desc,
+                        include_ties=ties,
+                    )
+                )
+                cur = n_rk
+        _validate_dag_budget(nodes)
+        return {"plan_id": "qs_dept_pubs", "domain_state": ds_raw, "output_node_id": cur, "nodes": nodes}
+
     # 5. Relationship traversal (coauthored_with, coauthored_with_listed, approved_faculty rank/list, etc.)
-    if rel_spec is not None and (
+    if rel_spec is not None and not (
+        len(bound_facs) == 1
+        and target_entity == "Publication"
+        and rel_spec.name == "approved_faculty"
+    ) and (
         intent == "relationship"
         or rel_spec.name in {"coauthored_with", "coauthored_with_listed"}
         or (intent in {"rank", "group_count"} and target_entity == "Publication" and rel_spec.name == "approved_faculty")
-        or (len(bound_facs) == 1 and target_entity == "Publication")
     ):
         if rel_spec.name in {"coauthored_with", "coauthored_with_listed"}:
             direction = _safe_direction(rel_spec, spec.get("relationship_direction"))
@@ -1125,15 +1287,20 @@ def compile_query_spec_to_plan(
         if s_errs:
             raise QueryPlanValidationError(s_errs)
         n_trav = _next_id()
+        trav_kwargs = {
+            "relationship": rel_spec.name,
+            "direction": direction,
+            "depth": 1,
+        }
+        if spec.get("author_role") in {r.value for r in AuthorRole}:
+            trav_kwargs["author_role"] = spec["author_role"]
         nodes.append(
             _make_node(
                 n_trav,
                 OperationType.TRAVERSE,
                 [cur],
                 rel_spec.result_type.value,
-                relationship=rel_spec.name,
-                direction=direction,
-                depth=1,
+                **trav_kwargs,
             )
         )
         cur = n_trav
@@ -1148,7 +1315,7 @@ def compile_query_spec_to_plan(
         _validate_dag_budget(nodes)
         return {"plan_id": "qs_trav", "domain_state": ds_raw, "output_node_id": cur, "nodes": nodes}
 
-    # 6. Single bound FacultyProfile asking for their Publications (e.g. MT-01 Turn 2!)
+    # 6. Single bound FacultyProfile asking for their Publications (e.g. MT-01 Turn 2, first-author count!)
     if len(bound_facs) == 1 and target_entity == "Publication":
         by_ent, ferrs = _split_filters_by_entity(filters, ("Publication",))
         if ferrs:
@@ -1158,15 +1325,20 @@ def compile_query_spec_to_plan(
         n_flt = _next_id()
         nodes.append(_make_node(n_flt, OperationType.FILTER, [n_scan], "RecordSet", field="id", predicate_op="eq", value=bound_facs[0].resolved_id))
         n_trav = _next_id()
+        trav_kwargs = {
+            "relationship": "approved_faculty",
+            "direction": "reverse",
+            "depth": 1,
+        }
+        if spec.get("author_role") in {r.value for r in AuthorRole}:
+            trav_kwargs["author_role"] = spec["author_role"]
         nodes.append(
             _make_node(
                 n_trav,
                 OperationType.TRAVERSE,
                 [n_flt],
                 "RelationshipSet",
-                relationship="approved_faculty",
-                direction="reverse",
-                depth=1,
+                **trav_kwargs,
             )
         )
         cur, p_errs = _append_filter_nodes(nodes, n_trav, "Publication", by_ent["Publication"], counter)
@@ -1289,6 +1461,51 @@ def compile_query_spec_to_plan(
     }
 
 
+_CLARIFICATION_PREFIX_RE = re.compile(r'^Regarding\s+"((?:\\.|[^"\\]){1,160})":\s*')
+
+
+def _apply_clarification_selection(
+    question: str,
+    raw_spec: dict[str, Any],
+    *,
+    caller_scope: CallerScope,
+) -> dict[str, Any]:
+    """Honor an explicit UI `Regarding "<canonical>":` selection only on unique EXACT/NORMALIZED match."""
+    m = _CLARIFICATION_PREFIX_RE.match(question.strip())
+    if not m or not isinstance(raw_spec, dict):
+        return raw_spec
+    if raw_spec.get("domain_state") != DomainState.IN_DOMAIN_ANSWERABLE.value:
+        return raw_spec
+    try:
+        canonical = json.loads(f'"{m.group(1)}"').strip()
+    except json.JSONDecodeError:
+        canonical = m.group(1).strip()
+    if not canonical:
+        return raw_spec
+
+    subjs = raw_spec.get("subject_entities")
+    if not isinstance(subjs, list) or len(subjs) != 1 or not isinstance(subjs[0], dict):
+        return raw_spec
+    ent = subjs[0].get("entity")
+    cur_q = str(subjs[0].get("query") or "").strip()
+    if not ent or cur_q.lower() == canonical.lower() or not get_entity(ent):
+        return raw_spec
+
+    from .entity_resolver import resolve_entity
+    from .types import ResolutionOutcome
+
+    res = resolve_entity(ent, canonical, caller_scope=caller_scope)
+    if (
+        res.resolved_id is not None
+        and res.outcome in {ResolutionOutcome.EXACT, ResolutionOutcome.NORMALIZED}
+        and len(res.candidates) == 1
+    ):
+        updated = dict(raw_spec)
+        updated["subject_entities"] = [{"entity": ent, "query": canonical}]
+        return updated
+    return raw_spec
+
+
 def _build_query_spec_user_payload(
     *,
     question: str,
@@ -1393,6 +1610,8 @@ def plan_with_query_spec(
             num_predict=QUERY_SPEC_NUM_PREDICT,
             model_override=model_override,
         )
+        if isinstance(raw_spec, dict):
+            raw_spec = _apply_clarification_selection(question, raw_spec, caller_scope=caller_scope)
         last_spec = raw_spec
 
         # Preserve empty-result adaptive SEMANTIC_SUGGESTION safety directly.
