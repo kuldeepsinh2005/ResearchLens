@@ -545,6 +545,7 @@ def execute_traverse_relationship(
         for sfid in source_fids:
             hop1 = _direct_ddu_neighbors(sfid, partner_role=author_role)
             hop1_all = _direct_ddu_neighbors(sfid, partner_role=None) if depth >= 2 else hop1
+            unfiltered_hop1_fids = set(hop1_all.keys())
             seen_partners: dict[str, int] = {}
             for pfid, stats in sorted(hop1.items()):
                 seen_partners[pfid] = 1
@@ -563,13 +564,15 @@ def execute_traverse_relationship(
                     "association_scope": "BOTH_SEPARATED",
                 })
             if depth >= 2:
-                # Hop-2 expands ONLY across approved hop-1 edges and reports ONLY approved hop-2 edges/counts.
+                # Hop-2 expands ONLY across approved hop-1 edges, reports ONLY approved hop-2 edges/counts,
+                # and excludes ALL unfiltered hop-1 partners so a direct co-author filtered out by
+                # author_role at hop-1 cannot reappear as a hop-2 partner.
                 for mid_fid, mid_stats in sorted(hop1_all.items()):
                     if not mid_stats["approved_pubs"]:
                         continue
                     hop2 = _direct_ddu_neighbors(mid_fid, partner_role=author_role)
                     for pfid, stats in sorted(hop2.items()):
-                        if pfid == sfid or pfid in seen_partners or not stats["approved_pubs"]:
+                        if pfid == sfid or pfid in seen_partners or pfid in unfiltered_hop1_fids or not stats["approved_pubs"]:
                             continue
                         seen_partners[pfid] = 2
                         used_pubs.update(stats["approved_pubs"])
@@ -717,8 +720,10 @@ def execute_traverse_relationship(
 
         for sfid in source_fids:
             hop1_partners, approved_hop1_ddu = _collect_listed_partners(sfid, partner_role=author_role)
+            unfiltered_hop1_pkeys = set(hop1_partners.keys())
             if depth >= 2:
-                _, approved_hop1_ddu = _collect_listed_partners(sfid, partner_role=None)
+                all_hop1_partners, approved_hop1_ddu = _collect_listed_partners(sfid, partner_role=None)
+                unfiltered_hop1_pkeys = set(all_hop1_partners.keys())
             seen_pkeys: set[str] = set()
             for pkey, entry in sorted(hop1_partners.items()):
                 seen_pkeys.add(pkey)
@@ -746,7 +751,9 @@ def execute_traverse_relationship(
                     "association_scope": "RAW_LISTED_ALL",
                 })
             if depth >= 2:
-                # Hop-2 expands ONLY across approved hop-1 edges and includes ONLY approved hop-2 edges.
+                # Hop-2 expands ONLY across approved hop-1 edges, includes ONLY approved hop-2 edges,
+                # and excludes ALL unfiltered hop-1 partners so role-filtered direct co-authors cannot
+                # reappear as hop-2 partners.
                 for mid_fid in sorted(approved_hop1_ddu):
                     hop2_partners, _ = _collect_listed_partners(
                         mid_fid,
@@ -754,7 +761,7 @@ def execute_traverse_relationship(
                         approved_edges_only=True,
                     )
                     for pkey, entry in sorted(hop2_partners.items()):
-                        if pkey == f"ddu:{sfid}" or pkey in seen_pkeys:
+                        if pkey == f"ddu:{sfid}" or pkey in seen_pkeys or pkey in unfiltered_hop1_pkeys:
                             continue
                         seen_pkeys.add(pkey)
                         used_pubs.update(entry["approved_pubs"])

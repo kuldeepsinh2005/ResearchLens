@@ -382,6 +382,17 @@ def search_publications_hybrid_qa3(
         )
 
     fused = reciprocal_rank_fusion(ranked_lists, entity_key="publication", k=RRF_K, limit=limit)
+    # Tag every fused row with accurate row-level match_quality so callers never label
+    # vector-only additions with response-level lexical match_quality.
+    lex_quality_by_id = {it["id"]: it.get("match_quality") for it in lex.items if it.get("id")}
+    for row in fused:
+        sources = row.get("sources") or []
+        if sources == ["vector"]:
+            row["match_quality"] = MatchQuality.SEMANTIC_SUGGESTION.value
+        elif "fts" in sources:
+            row["match_quality"] = lex_quality_by_id.get(row["id"]) or (
+                lex.match_quality.value if lex.match_quality else MatchQuality.STRONG_LEXICAL.value
+            )
     total_unique = len({it["id"] for src in ranked_lists.values() for it in src if it.get("id")})
     return RetrievalResponse(
         entity_name="Publication",

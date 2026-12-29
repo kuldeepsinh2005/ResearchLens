@@ -21,7 +21,7 @@ from rest_framework.exceptions import ValidationError as DrfValidationError
 from departments.models import Department
 from faculty.identifiers import normalize_openalex_id, normalize_orcid
 from publications.author_matching import author_names_match_for_slot, normalize_person_name
-from publications.models import ApprovalStatus, PublicationAuthor
+from publications.models import PublicationAuthor
 from publications.retrieval import get_active_public_faculty_queryset
 from publications.services import get_public_publications_queryset, normalize_doi, normalize_title
 
@@ -340,7 +340,11 @@ def _resolve_faculty(raw_query: str) -> ResolutionResultData:
             continue
 
         if norm_q and not single_token and author_names_match_for_slot(norm_q, norm_name):
-            scored.append(ResolutionCandidate("FacultyProfile", str(prof.id), prof.full_name, 0.93, "initial_or_middle_variant", extra))
+            # Initial-only queries (e.g. 'A. Patel' against stored 'Dr. A. K. Patel') must NOT
+            # reach HIGH_CONFIDENCE even when author_names_match_for_slot() returns True.
+            score = (HIGH_CONFIDENCE_MIN_SCORE - 0.01) if first_initial_only else 0.93
+            reason = "initial_only_slot_variant" if first_initial_only else "initial_or_middle_variant"
+            scored.append(ResolutionCandidate("FacultyProfile", str(prof.id), prof.full_name, score, reason, extra))
             continue
 
         if norm_q and _token_surname_hit(norm_q, norm_name):
@@ -443,20 +447,13 @@ def _resolve_publication(raw_query: str) -> ResolutionResultData:
 
 
 def _resolve_publication_author(raw_query: str) -> ResolutionResultData:
-    active_fac_ids = set(str(x) for x in get_active_public_faculty_queryset().values_list("id", flat=True))
     qs = _public_author_qs()
 
     def _safe_author_extra(row: PublicationAuthor) -> dict[str, Any]:
-        is_approved_active = (
-            row.faculty_id is not None
-            and str(row.faculty_id) in active_fac_ids
-            and row.approval_status == ApprovalStatus.APPROVED
-            and not row.is_removed
-        )
+        # Public candidate metadata must NEVER expose faculty FK existence or moderation state.
         return {
             "publication_id": str(row.publication_id),
             "author_position": row.author_position,
-            "is_approved_faculty": is_approved_active,
         }
 
     parsed_uuid = _parse_uuid_or_none(raw_query)
@@ -479,13 +476,26 @@ def _resolve_publication_author(raw_query: str) -> ResolutionResultData:
     single_token = len(norm_q.split()) == 1
     first_initial_only = len(norm_q.split()) >= 2 and len(norm_q.split()[0]) <= 1
 
-    # SQL pre-filter by query substring/tokens before bounded materialization (avoids skipping R-Z rows past 500)
+    # Primary bounded SQL substring pre-filter (avoids skipping R-Z rows past row 500)
     pre_q = Q(author_name__icontains=raw_query.strip())
     for tok in q_tokens:
         pre_q |= Q(author_name__icontains=tok)
     candidate_qs = qs.filter(pre_q) if q_tokens or raw_query.strip() else qs
     budget = 500
     rows = list(candidate_qs[: budget + 1])
+
+    # Single bounded prefix/suffix anchor fallback for single-word typos (e.g. 'Rajeshwr' -> 'Rajeshwar')
+    # Triggered ONLY when primary icontains returns 0 rows; never unbounded, no pg_trgm required.
+    used_anchor_fallback = False
+    if not rows and q_tokens:
+        anchor_q = Q()
+        for tok in q_tokens:
+            if len(tok) >= 3:
+                anchor_q |= Q(author_name__istartswith=tok[:3]) | Q(author_name__iendswith=tok[-3:])
+        if anchor_q:
+            used_anchor_fallback = True
+            rows = list(qs.filter(anchor_q)[: budget + 1])
+
     truncated = len(rows) > budget
     if truncated:
         rows = rows[:budget]
@@ -520,15 +530,18 @@ def _resolve_publication_author(raw_query: str) -> ResolutionResultData:
 
     if truncated and len(exact) == 0 and len(normalized) == 0:
         ordered = tuple(sorted(scored, key=lambda x: (-x.score, x.display_label, x.record_id))[:MAX_CANDIDATES])
+        evidence_msg = (
+            f"Candidate population exceeded resolution budget ({budget}); result is truncated and not auto-resolved."
+            if ordered
+            else f"Bounded resolution budget ({budget}) exceeded with no qualifying candidates scored; NOT_FOUND is not definitive."
+        )
         return ResolutionResultData(
             entity_name="PublicationAuthor",
             query=raw_query,
             outcome=ResolutionOutcome.AMBIGUOUS if len(ordered) > 1 else (ResolutionOutcome.SUGGESTED if ordered else ResolutionOutcome.AMBIGUOUS),
             resolved_id=None,
             candidates=ordered,
-            match_evidence=(
-                f"Candidate population exceeded resolution budget ({budget}); result is truncated and not auto-resolved.",
-            ),
+            match_evidence=(evidence_msg,),
         )
 
     res = _finalize_scored_candidates("PublicationAuthor", raw_query, exact, normalized, scored, single_token_query=single_token)
@@ -543,6 +556,15 @@ def _resolve_publication_author(raw_query: str) -> ResolutionResultData:
             match_evidence=(
                 f"Candidate population exceeded resolution budget ({budget}); exact/normalized uniqueness cannot be guaranteed.",
             ),
+        )
+    if used_anchor_fallback and res.outcome == ResolutionOutcome.NOT_FOUND:
+        return ResolutionResultData(
+            entity_name="PublicationAuthor",
+            query=raw_query,
+            outcome=ResolutionOutcome.NOT_FOUND,
+            resolved_id=None,
+            candidates=(),
+            match_evidence=("No candidate matched within bounded substring or prefix/suffix anchor search.",),
         )
     return res
 

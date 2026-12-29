@@ -58,7 +58,7 @@ from .relationships_exec import (
     execute_traverse_relationship,
     is_publicly_approved_author_link,
 )
-from publications.author_matching import author_names_match_for_slot
+from publications.author_matching import author_names_match_for_slot, normalize_person_name
 from .retrieval_adapter import (
     search_faculty_topic_lexical,
     search_faculty_vector_qa3,
@@ -316,6 +316,33 @@ _ALLOWED_COUNT_UNIT_ENTITIES: dict[str, frozenset[str]] = {
 }
 
 
+_AUTHOR_BASED_COUNT_UNITS: frozenset[str] = frozenset({
+    CountUnit.LISTED_AUTHOR_SLOTS.value,
+    CountUnit.EXTERNAL_AUTHORS.value,
+    CountUnit.DISTINCT_AUTHORS.value,
+    CountUnit.FACULTY_ASSOCIATIONS.value,
+})
+
+
+def _validate_count_unit_contract(entity_name: str | None, count_unit: str | None, assoc_scope: str | None) -> None:
+    """Shared contract validator for both non-grouped and grouped count_unit execution."""
+    if count_unit is None:
+        return
+    allowed_ents = _ALLOWED_COUNT_UNIT_ENTITIES.get(count_unit)
+    if allowed_ents is None or entity_name not in allowed_ents:
+        raise RuntimeContractError(
+            f"Incompatible count_unit '{count_unit}' for entity '{entity_name}' (fail-closed).",
+            code="incompatible_count_unit",
+        )
+    if count_unit == CountUnit.FACULTY_ASSOCIATIONS.value and assoc_scope is not None:
+        if assoc_scope != AssociationScope.APPROVED_FACULTY.value:
+            raise RuntimeContractError(
+                f"association_scope '{assoc_scope}' is disallowed for FACULTY_ASSOCIATIONS under PUBLIC scope; "
+                "only APPROVED_FACULTY (or omitted) is permitted.",
+                code="incompatible_association_scope",
+            )
+
+
 def _count_queryset_exact(
     qs,
     entity_name: str,
@@ -324,13 +351,7 @@ def _count_queryset_exact(
     assoc_scope: str | None,
 ) -> int:
     """Compute exact SQL totals over the full filtered queryset with strict contract checks."""
-    if count_unit is not None:
-        allowed_ents = _ALLOWED_COUNT_UNIT_ENTITIES.get(count_unit)
-        if allowed_ents is None or entity_name not in allowed_ents:
-            raise RuntimeContractError(
-                f"Incompatible count_unit '{count_unit}' for entity '{entity_name}' (fail-closed).",
-                code="incompatible_count_unit",
-            )
+    _validate_count_unit_contract(entity_name, count_unit, assoc_scope)
 
     if count_unit == CountUnit.UNIQUE_PUBLICATIONS.value:
         return qs.distinct().count()
@@ -344,13 +365,10 @@ def _count_queryset_exact(
         return qs.count()
 
     if count_unit == CountUnit.FACULTY_ASSOCIATIONS.value:
-        if assoc_scope is not None and assoc_scope != AssociationScope.APPROVED_FACULTY.value:
-            raise RuntimeContractError(
-                f"association_scope '{assoc_scope}' is disallowed for FACULTY_ASSOCIATIONS under PUBLIC scope; "
-                "only APPROVED_FACULTY (or omitted) is permitted.",
-                code="incompatible_association_scope",
-            )
+        # Defense-in-depth: explicitly restrict to public publications across ALL 3 entity paths.
+        public_pub_ids = get_public_publications_queryset().values("id")
         base_pa = PublicationAuthor.objects.filter(
+            publication_id__in=public_pub_ids,
             faculty__isnull=False,
             approval_status=ApprovalStatus.APPROVED,
             is_removed=False,
@@ -377,9 +395,13 @@ def _count_queryset_exact(
         for a in authors:
             if is_publicly_approved_author_link(a, active_fac_ids):
                 continue
-            # Exclude unlinked slots uniquely matching an active public DDU faculty member (B1 consistency)
             fac_matches = [f for f in active_fac if author_names_match_for_slot(a.author_name, f.full_name)]
             if len(fac_matches) == 1:
+                continue
+            if len(fac_matches) >= 2:
+                # Ambiguous multi-token or initial match against active DDU faculty -> non-merging per-slot key!
+                norm = normalize_person_name(a.author_name)
+                ext_keys.add(f"ambig_fac:{a.publication_id}:{a.author_position}:{norm}")
                 continue
             key, _ = _external_partner_key(a)
             ext_keys.add(key)
@@ -400,6 +422,9 @@ def _count_queryset_exact(
             fac_matches = [f for f in active_fac if author_names_match_for_slot(a.author_name, f.full_name)]
             if len(fac_matches) == 1:
                 keys.add(f"ddu:{fac_matches[0].id}")
+            elif len(fac_matches) >= 2:
+                norm = normalize_person_name(a.author_name)
+                keys.add(f"ambig_fac:{a.publication_id}:{a.author_position}:{norm}")
             else:
                 key, _ = _external_partner_key(a)
                 keys.add(key)
@@ -1525,8 +1550,21 @@ def _execute_node(
                 "aggregate with metric_unit='DURATION_YEARS' requires explicit valid 'aggregate_fn' and 'field' (fail-closed)."
             )
 
-        # Case A: GroupedResult -> exact SQL per-group aggregates (or in-memory bucket aggregates)
+        # Case A: GroupedResult -> shared contract checks + exact SQL/bucket per-group aggregates
         if inp.result_type == ResultType.GROUPED_RESULT:
+            if cu is not None:
+                ent_for_check = inp.entity_name if len(inp.entity_names) == 1 else None
+                _validate_count_unit_contract(ent_for_check, cu.value, asc_raw)
+                if cu.value in _AUTHOR_BASED_COUNT_UNITS:
+                    if afn == "count" and fref is not None:
+                        raise RuntimeContractError(
+                            f"Grouped count_unit '{cu.value}' cannot pair aggregate_fn='count' with field '{fref}'.",
+                            code="incompatible_grouped_count_unit",
+                        )
+                    raise RuntimeContractError(
+                        f"Grouped author-based count_unit '{cu.value}' is not supported without dedicated per-group author aggregation (fail-closed).",
+                        code="unsupported_grouped_count_unit",
+                    )
             alias = afn or ("count" if cu is not None else "value")
             out_rows = []
             if inp.source_queryset is not None and inp.group_specs and len(inp.entity_names) == 1:

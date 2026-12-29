@@ -7,7 +7,7 @@ from django.contrib.auth import get_user_model
 from django.db import connection
 from django.test import TestCase
 
-from assistant.compiler import compile_plan
+from assistant.compiler import QueryPlanValidationError, compile_plan
 from assistant.db_safety import read_only_timeout_block
 from assistant.entity_resolver import resolve_entity
 from assistant.executor import execute_plan
@@ -91,7 +91,7 @@ class TestQA3WorkstreamsARegressions(TestCase):
         PublicationAuthor.objects.create(publication=cls.p2, faculty=cls.fac_inact, author_name="Hidden Inactive", author_position=3, approval_status=ApprovalStatus.APPROVED)
 
         # P3: Approved Bob (pos 1) + Unlinked Alice (pos 2) for symmetry & unlinked DDU classification test
-        #     (Carol is NOT on P3 so Carol is strictly hop-2 via Alice->Dev->Carol!)
+        #     (Esha is NOT on P1-P4 so Esha is strictly hop-2 via Alice->Dev->Esha!)
         cls.p3 = Publication.objects.create(
             title="Systems Benchmark", publication_year=2022, publication_date=date(2022, 5, 1),
             venue_type="JOURNAL", keywords=["machine learning"],
@@ -316,14 +316,14 @@ class TestQA3WorkstreamsARegressions(TestCase):
         )
         self.assertTrue(obs_set.final_result.provenance.truncated)
 
-        # F: RelationshipSet set_operation fails closed
-        obs_rset = execute_plan(compile_plan(_plan([
-            _n("n1", "scan", [], "EntitySet", entity="Publication"),
-            _n("n2", "traverse", ["n1"], "RelationshipSet", relationship="approved_faculty", direction="forward"),
-            _n("n3", "traverse", ["n1"], "RelationshipSet", relationship="approved_faculty", direction="forward"),
-            _n("n4", "set_operation", ["n2", "n3"], "RecordSet", set_op="union"),
-        ]))) if False else None  # QA-2 already blocks RelationshipSet at compile time!
-        self.assertIsNone(obs_rset)
+        # F: RelationshipSet set_operation fails closed at compile time under QA-2 semantic validation
+        with self.assertRaises(QueryPlanValidationError):
+            compile_plan(_plan([
+                _n("n1", "scan", [], "EntitySet", entity="Publication"),
+                _n("n2", "traverse", ["n1"], "RelationshipSet", relationship="approved_faculty", direction="forward"),
+                _n("n3", "traverse", ["n1"], "RelationshipSet", relationship="approved_faculty", direction="forward"),
+                _n("n4", "set_operation", ["n2", "n3"], "RecordSet", set_op="union"),
+            ]))
 
     # --- Workstream G: Initial-only, fuzzy caps, PublicationAuthor >500 ---
     def test_g1_g2_g3_resolver_safety(self):
@@ -417,3 +417,208 @@ class TestQA3WorkstreamsARegressions(TestCase):
             after = cur.fetchone()[0]
         self.assertEqual(before, after)
         self.assertEqual(Publication.objects.count(), 5)
+
+    # --- QA-3 Correctness II: Corrections A, B, C, D, E, F, G, H, I ---
+    def test_corr_a_resolver_never_leaks_moderation_metadata(self):
+        # Check UUID-based resolution for approved, pending, rejected, removed, inactive link + name-based
+        pa_approved = PublicationAuthor.objects.get(publication=self.p1, author_position=1)
+        pa_inactive = PublicationAuthor.objects.get(publication=self.p2, author_position=3)
+        for pa_row in (pa_approved, self.pa_pending, self.pa_rejected, self.pa_removed, pa_inactive):
+            res = resolve_entity("PublicationAuthor", str(pa_row.id))
+            self.assertEqual(res.outcome, ResolutionOutcome.EXACT)
+            cand = res.candidates[0].to_dict()
+            self.assertNotIn("is_approved_faculty", cand)
+            self.assertNotIn("faculty_id", cand)
+            self.assertNotIn("approval_status", cand)
+            self.assertNotIn("is_removed", cand)
+            self.assertNotIn("is_external", cand)
+            self.assertIn("publication_id", cand)
+            self.assertIn("author_position", cand)
+
+        res_name = resolve_entity("PublicationAuthor", "Bob Patel")
+        for c in res_name.candidates:
+            d = c.to_dict()
+            self.assertNotIn("is_approved_faculty", d)
+            self.assertNotIn("faculty_id", d)
+            self.assertNotIn("approval_status", d)
+
+    def test_corr_b_e_grouped_count_unit_validation_and_author_units_fail_closed(self):
+        # Valid grouped UNIQUE_PUBLICATIONS on Publication -> OK
+        obs_ok = execute_plan(compile_plan(_plan([
+            _n("n1", "scan", [], "EntitySet", entity="Publication"),
+            _n("n2", "group", ["n1"], "GroupedResult", group_by=["venue_type"]),
+            _n("n3", "aggregate", ["n2"], "AggregateResult", count_unit="UNIQUE_PUBLICATIONS"),
+        ])))
+        self.assertEqual(obs_ok.status, ObservationStatus.OK)
+
+        # Valid grouped FACULTY_MEMBERS on FacultyProfile -> OK
+        obs_fm = execute_plan(compile_plan(_plan([
+            _n("n1", "scan", [], "EntitySet", entity="FacultyProfile"),
+            _n("n2", "group", ["n1"], "GroupedResult", group_by=["department_id"]),
+            _n("n3", "aggregate", ["n2"], "AggregateResult", count_unit="FACULTY_MEMBERS"),
+        ])))
+        self.assertEqual(obs_fm.status, ObservationStatus.OK)
+
+        # Invalid count_unit/entity combos rejected on GroupedResult
+        for ent, gfield, bad_cu in (
+            ("Publication", "venue_type", "FACULTY_MEMBERS"),
+            ("FacultyProfile", "department_id", "UNIQUE_PUBLICATIONS"),
+        ):
+            obs_bad = execute_plan(compile_plan(_plan([
+                _n("n1", "scan", [], "EntitySet", entity=ent),
+                _n("n2", "group", ["n1"], "GroupedResult", group_by=[gfield]),
+                _n("n3", "aggregate", ["n2"], "AggregateResult", count_unit=bad_cu),
+            ])))
+            self.assertEqual(obs_bad.status, ObservationStatus.FAILED, msg=f"{ent}/{bad_cu}")
+            self.assertEqual(obs_bad.error_code, "incompatible_count_unit")
+
+        # Author-based grouped count units fail closed (never silently substitute Count("id", distinct=True))
+        for auth_cu in ("LISTED_AUTHOR_SLOTS", "EXTERNAL_AUTHORS", "DISTINCT_AUTHORS", "FACULTY_ASSOCIATIONS"):
+            obs_au = execute_plan(compile_plan(_plan([
+                _n("n1", "scan", [], "EntitySet", entity="Publication"),
+                _n("n2", "group", ["n1"], "GroupedResult", group_by=["venue_type"]),
+                _n("n3", "aggregate", ["n2"], "AggregateResult", count_unit=auth_cu),
+            ])))
+            self.assertEqual(obs_au.status, ObservationStatus.FAILED, msg=f"grouped/{auth_cu}")
+            self.assertEqual(obs_au.error_code, "unsupported_grouped_count_unit")
+
+        # Disallowed scope on grouped FACULTY_ASSOCIATIONS rejected
+        obs_sc = execute_plan(compile_plan(_plan([
+            _n("n1", "scan", [], "EntitySet", entity="Publication"),
+            _n("n2", "group", ["n1"], "GroupedResult", group_by=["venue_type"]),
+            _n("n3", "aggregate", ["n2"], "AggregateResult", count_unit="FACULTY_ASSOCIATIONS", association_scope="RAW_LISTED_ALL"),
+        ])))
+        self.assertEqual(obs_sc.status, ObservationStatus.FAILED)
+        self.assertEqual(obs_sc.error_code, "incompatible_association_scope")
+
+        # Author-based count_unit paired with aggregate_fn="count" + unrelated field rejected
+        obs_pair = execute_plan(compile_plan(_plan([
+            _n("n1", "scan", [], "EntitySet", entity="Publication"),
+            _n("n2", "group", ["n1"], "GroupedResult", group_by=["venue_type"]),
+            _n("n3", "aggregate", ["n2"], "AggregateResult", count_unit="LISTED_AUTHOR_SLOTS", aggregate_fn="count", field="venue_name"),
+        ])))
+        self.assertEqual(obs_pair.status, ObservationStatus.FAILED)
+        self.assertEqual(obs_pair.error_code, "incompatible_grouped_count_unit")
+
+    def test_corr_c_faculty_associations_defense_in_depth_public_pub_filter(self):
+        # Under the live 5-condition visibility rule, an APPROVED active row guarantees its pub is public.
+        # Verify the FacultyProfile path applies get_public_publications_queryset() defense-in-depth
+        # by restricting the mocked public queryset to exclude P4.
+        limited_pub_qs = Publication.objects.filter(id=self.p1.id)
+        with patch("assistant.executor.get_public_publications_queryset", return_value=limited_pub_qs):
+            obs = execute_plan(compile_plan(_plan([
+                _n("n1", "scan", [], "EntitySet", entity="FacultyProfile"),
+                _n("n2", "filter", ["n1"], "RecordSet", field="id", predicate_op="eq", value=str(self.fac_a.id)),
+                _n("n3", "aggregate", ["n2"], "AggregateResult", count_unit="FACULTY_ASSOCIATIONS"),
+            ])))
+        self.assertEqual(obs.status, ObservationStatus.OK)
+        self.assertEqual(obs.final_result.scalar_value, 1)  # P1 only (P2, P4 excluded by mocked public pub set)
+
+    def test_corr_d_hybrid_rrf_preserves_sources_and_row_match_quality(self):
+        # Create second embedded publication that will NOT match lexical "Security"
+        p_vec_only = Publication.objects.create(title="Unrelated Quantum Physics", publication_year=2025, venue_type="JOURNAL")
+        PublicationAuthor.objects.create(publication=p_vec_only, faculty=self.fac_a, author_name="Alice K. Patel", author_position=1, approval_status=ApprovalStatus.APPROVED)
+        PublicationEmbedding.objects.create(publication=p_vec_only, model_name="BAAI/bge-small-en-v1.5", content_hash="hv2", embedding=_unit_vec(0))
+
+        with patch("assistant.retrieval_adapter.generate_embeddings", return_value={"model": "BAAI/bge-small-en-v1.5", "dimensions": 384, "embeddings": [_unit_vec(0)]}):
+            hyb = search_publications_hybrid_qa3("Security", context=ExecutionContext())
+        self.assertEqual(hyb.status, ObservationStatus.OK)
+        by_id = {r["id"]: r for r in hyb.items}
+        # P1 matched both fts and vector -> lexical match_quality preserved + both sources
+        self.assertEqual(sorted(by_id[str(self.p1.id)]["sources"]), ["fts", "vector"])
+        self.assertNotEqual(by_id[str(self.p1.id)]["match_quality"], "SEMANTIC_SUGGESTION")
+        # p_vec_only matched vector ONLY -> tagged SEMANTIC_SUGGESTION and sources == ["vector"]
+        self.assertEqual(by_id[str(p_vec_only.id)]["sources"], ["vector"])
+        self.assertEqual(by_id[str(p_vec_only.id)]["match_quality"], "SEMANTIC_SUGGESTION")
+
+    def test_corr_f_stored_initial_name_cannot_auto_resolve_initial_query(self):
+        u_init = User.objects.create_user(email="akp@ddu.ac.in", password="pw", role="FACULTY", is_active=True)
+        fac_init = FacultyProfile.objects.create(
+            user=u_init, department=self.dept_ec, full_name="Dr. A. K. Sharma",
+            designation="Professor", is_active=True,
+        )
+        # Initial-only query 'A. Sharma' against stored 'Dr. A. K. Sharma' MUST NOT become HIGH_CONFIDENCE
+        r_short = resolve_entity("FacultyProfile", "A. Sharma")
+        self.assertNotEqual(r_short.outcome, ResolutionOutcome.HIGH_CONFIDENCE)
+        self.assertIsNone(r_short.resolved_id)
+        # Normalized exact match 'A. K. Sharma' still resolves deterministically via NORMALIZED
+        r_norm = resolve_entity("FacultyProfile", "A. K. Sharma")
+        self.assertEqual(r_norm.outcome, ResolutionOutcome.NORMALIZED)
+        self.assertEqual(r_norm.resolved_id, str(fac_init.id))
+
+    def test_corr_g_publication_author_single_word_typo_anchor_fallback(self):
+        PublicationAuthor.objects.create(publication=self.p1, faculty=None, author_name="Rajeshwar", author_position=6)
+        r_typo = resolve_entity("PublicationAuthor", "Rajeshwr")
+        self.assertEqual(r_typo.outcome, ResolutionOutcome.SUGGESTED)
+        self.assertIsNone(r_typo.resolved_id)
+        self.assertTrue(any(c.display_label == "Rajeshwar" for c in r_typo.candidates))
+
+    def test_corr_h_ambiguous_multi_token_faculty_names_never_merge_as_external(self):
+        # Two active public faculty BOTH named "Riya Mehta" + two unlinked author slots named "Riya Mehta"
+        u1 = User.objects.create_user(email="rm1@ddu.ac.in", password="pw", role="FACULTY", is_active=True)
+        u2 = User.objects.create_user(email="rm2@ddu.ac.in", password="pw", role="FACULTY", is_active=True)
+        FacultyProfile.objects.create(user=u1, department=self.dept_ce, full_name="Riya Mehta", designation="Professor", is_active=True)
+        FacultyProfile.objects.create(user=u2, department=self.dept_ec, full_name="Riya Mehta", designation="Professor", is_active=True)
+        PublicationAuthor.objects.create(publication=self.p1, faculty=None, author_name="Riya Mehta", author_position=7)
+        PublicationAuthor.objects.create(publication=self.p2, faculty=None, author_name="Riya Mehta", author_position=7)
+        # Genuinely external repeated author SHOULD merge to count 1
+        PublicationAuthor.objects.create(publication=self.p1, faculty=None, author_name="Nadia External", author_position=8)
+        PublicationAuthor.objects.create(publication=self.p2, faculty=None, author_name="Nadia External", author_position=8)
+
+        # EXTERNAL_AUTHORS count:
+        # Zara External (1) + Hidden Inactive (1) + Nadia External (1, merged!) + 2 SEPARATE ambiguous Riya Mehta slots (2) = 5!
+        obs_ext = execute_plan(compile_plan(_plan([
+            _n("n1", "scan", [], "EntitySet", entity="Publication"),
+            _n("n2", "aggregate", ["n1"], "AggregateResult", count_unit="EXTERNAL_AUTHORS"),
+        ])))
+        self.assertEqual(obs_ext.final_result.scalar_value, 5)
+
+        # coauthored_with_listed keeps ambiguous Riya Mehta unlinked, is_ambiguous_faculty_match=True, non-merging
+        col = execute_traverse_relationship(get_relationship("coauthored_with_listed"), source_ids=[str(self.fac_a.id)], direction="forward", depth=1)
+        riya_rows = [r for r in col.rows if r["PublicationAuthor.author_name"] == "Riya Mehta"]
+        self.assertEqual(len(riya_rows), 2)
+        self.assertTrue(all(r["is_ambiguous_faculty_match"] for r in riya_rows))
+        self.assertTrue(all(r["approved_count"] == 0 for r in riya_rows))
+
+    def test_corr_i_hop2_role_filtering_never_reintroduces_hop1_partner(self):
+        # Alice (pos 1) <-> Dev (pos 2) on P4 (APPROVED).
+        # Dev (pos 1) <-> Esha (pos 2) on P5 (APPROVED).
+        # With author_role=FIRST from Alice:
+        #   - Dev is a DIRECT hop-1 partner at pos 2 (excluded by FIRST at hop-1).
+        #   - Without unfiltered_hop1 exclusion, Dev could not be excluded safely.
+        # Add a third pub P6: Alice (pos 1, APPROVED) <-> Esha (pos 2, APPROVED) so Esha is DIRECT hop-1 at pos 2.
+        # With author_role=FIRST from Alice, Esha is excluded at hop-1 and MUST NOT reappear at hop-2 via Dev!
+        p6 = Publication.objects.create(title="Direct Edge P6", publication_year=2025, venue_type="JOURNAL")
+        PublicationAuthor.objects.create(publication=p6, faculty=self.fac_a, author_name="Alice K. Patel", author_position=1, approval_status=ApprovalStatus.APPROVED)
+        PublicationAuthor.objects.create(publication=p6, faculty=self.fac_e, author_name="Esha Trivedi", author_position=2, approval_status=ApprovalStatus.APPROVED)
+
+        co_first = execute_traverse_relationship(
+            get_relationship("coauthored_with"),
+            source_ids=[str(self.fac_a.id)],
+            direction="symmetric",
+            depth=2,
+            author_role="FIRST",
+        )
+        self.assertNotIn(str(self.fac_e.id), {r["id"] for r in co_first.rows})
+
+        # Same invariant in coauthored_with_listed
+        col_first = execute_traverse_relationship(
+            get_relationship("coauthored_with_listed"),
+            source_ids=[str(self.fac_a.id)],
+            direction="forward",
+            depth=2,
+            author_role="FIRST",
+        )
+        self.assertNotIn(f"ddu:{self.fac_e.id}", {r["partner_key"] for r in col_first.rows})
+
+        # With depth=2 and author_role=LAST, Esha IS at pos 2 (max=2) at hop-1 (NOT duplicated at hop-2)
+        co_last = execute_traverse_relationship(
+            get_relationship("coauthored_with"),
+            source_ids=[str(self.fac_a.id)],
+            direction="symmetric",
+            depth=2,
+            author_role="LAST",
+        )
+        esha_rows = [r for r in co_last.rows if r["id"] == str(self.fac_e.id)]
+        self.assertEqual(len(esha_rows), 1)
+        self.assertEqual(esha_rows[0]["hop_distance"], 1)
