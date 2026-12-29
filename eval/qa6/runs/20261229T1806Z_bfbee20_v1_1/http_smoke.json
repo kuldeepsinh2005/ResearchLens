@@ -1,0 +1,50 @@
+[
+  {
+    "id": "HTTP-SPOOF",
+    "expected_http": 400,
+    "actual_http": 400,
+    "passed": true,
+    "status": "failed",
+    "domain_state": null,
+    "verification_status": "not_applicable",
+    "error_code": "forbidden_caller_scope",
+    "has_qa5_keys": true,
+    "latency_ms": 16.09
+  },
+  {
+    "id": "HTTP-STAGE1",
+    "expected_http": 200,
+    "actual_http": 200,
+    "passed": true,
+    "status": "restricted",
+    "domain_state": "IN_DOMAIN_RESTRICTED_NON_PUBLIC",
+    "verification_status": "not_applicable",
+    "error_code": "restricted_non_public",
+    "has_qa5_keys": true,
+    "latency_ms": 9.64
+  },
+  {
+    "id": "HTTP-SGL01",
+    "expected_http": 200,
+    "actual_http": 200,
+    "passed": true,
+    "status": "failed",
+    "domain_state": null,
+    "verification_status": "not_applicable",
+    "error_code": "planning_failed",
+    "has_qa5_keys": true,
+    "latency_ms": 9271.08
+  },
+  {
+    "id": "HTTP-UNAV01",
+    "expected_http": 200,
+    "actual_http": 200,
+    "passed": true,
+    "status": "failed",
+    "domain_state": null,
+    "verification_status": "not_applicable",
+    "error_code": "planning_failed",
+    "has_qa5_keys": true,
+    "latency_ms": 10648.91
+  }
+]

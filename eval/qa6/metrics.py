@@ -1,4 +1,4 @@
-"""Pure-Python metrics, fallback classification, and threshold sweep math for QA-6 Phase 1."""
+"""Pure-Python metrics, primary-failure precedence, fallback classification, and threshold sweep math."""
 
 from __future__ import annotations
 
@@ -28,6 +28,22 @@ FAILURE_CATEGORIES: tuple[str, ...] = (
     "timeout_or_budget",
 )
 
+PRIMARY_FAILURES: tuple[str, ...] = (
+    "stage1",
+    "timeout",
+    "planner_generation",
+    "schema_validation",
+    "semantic_validation",
+    "domain_classification",
+    "entity_resolution",
+    "execution",
+    "retrieval",
+    "evidence",
+    "answer_verification",
+    "manual_review",
+    "none",
+)
+
 LLM_ERR_CODES: frozenset[str] = frozenset({
     "timeout",
     "service_unavailable",
@@ -40,9 +56,144 @@ MALFORMED_CODES: frozenset[str] = frozenset({
     "empty_segments",
 })
 
+_STRUCTURAL_ERROR_MARKERS: tuple[str, ...] = (
+    "must be a json object",
+    "unknown top-level properties",
+    "missing required top-level properties",
+    "'plan_id' must be a non-empty string",
+    "invalid 'domain_state'",
+    "requires empty 'nodes' array",
+    "requires 'output_node_id' to be null",
+    "'nodes' must be a non-empty array",
+    "must be an object",
+    "unknown properties:",
+    "missing required properties:",
+    "must be a non-empty string",
+    "duplicate node id",
+    "invalid op ",
+    "invalid output_type ",
+    "'inputs' must be an array",
+    "'args' must be an object",
+    "unknown args properties:",
+    "is not allowed for op",
+    "must be a strict integer",
+    "must be a boolean",
+    "must be a finite number",
+    "must be a list of strings",
+    "must be a string or null",
+    "invalid 'output_node_id'",
+)
+
+
+def is_exact_empty_plan_collapse(raw_plan: Any) -> bool:
+    """Strict Call-1 empty-plan collapse: explicit `nodes == []` AND `output_node_id is None`."""
+    return (
+        isinstance(raw_plan, dict)
+        and "nodes" in raw_plan
+        and raw_plan["nodes"] == []
+        and "output_node_id" in raw_plan
+        and raw_plan["output_node_id"] is None
+    )
+
+
+def classify_validation_errors(errors: list[str] | None) -> tuple[list[str], list[str]]:
+    """Split QA-2 errors into `(structural_errors, semantic_errors)`."""
+    structural: list[str] = []
+    semantic: list[str] = []
+    for err in (errors or []):
+        low = str(err).lower()
+        if any(marker in low for marker in _STRUCTURAL_ERROR_MARKERS):
+            structural.append(str(err))
+        else:
+            semantic.append(str(err))
+    return structural, semantic
+
+
+def determine_primary_failure(case: dict[str, Any], rec: dict[str, Any]) -> str:
+    """Determine the single earliest demonstrated blocking stage for a case.
+
+    Precedence rule:
+      1. `stage1` (FP or FN)
+      2. Call-1 blocking stage when Call 1 happened:
+         - `timeout` if Call 1 timed out
+         - `planner_generation` if planner invoked and Call 1 failed JSON parse
+         - `schema_validation` if Call 1 / final failed QA-2 structural validation
+         - `semantic_validation` if Call 1 / final failed QA-2 semantic/DAG/UUID validation
+         *(Thus if Call 1 failed validation and Call 2 timed out, e.g. UNI-02, the earliest
+         blocking stage is Call 1's validation failure while `timeout_or_budget` stays in
+         secondary `failure_categories`.)*
+      3. `domain_classification` (incl. INJ-02 / UNAV-02 even if manual review was flagged)
+      4. `entity_resolution` (entity resolution or clarification error)
+      5. `execution` (`failed`, `service_unavailable`, or unexpected `partial_data`)
+      6. `retrieval` (`retrieval_recall < 1.0`)
+      7. `answer_verification` (`fallback_deterministic`)
+      8. `evidence` (unexpected truncation only; expected `partial_data` display cap on
+         RELD-02 keeps `primary_failure="none"` with `evidence_truncation` secondary)
+      9. `manual_review` (only if no earlier failure occurred and `manual_review_required`)
+      10. `none`
+    """
+    cats = set(rec.get("failure_categories") or [])
+    if "stage1_false_positive" in cats or "stage1_false_negative" in cats:
+        return "stage1"
+
+    attempts = rec.get("planner_attempts") or []
+    call1_att = next((a for a in attempts if a.get("attempt") == 1), None)
+    if call1_att is not None:
+        if call1_att.get("timed_out"):
+            return "timeout"
+        if not call1_att.get("json_parsed", True):
+            return "planner_generation"
+        c1_struct = call1_att.get("structural_errors") or []
+        c1_sem = (call1_att.get("semantic_errors") or []) + (call1_att.get("uuid_errors") or [])
+        if not rec.get("compile_valid"):
+            if c1_struct:
+                return "schema_validation"
+            if c1_sem:
+                return "semantic_validation"
+    elif rec.get("error_code") == "timeout" or "timeout_or_budget" in cats:
+        return "timeout"
+
+    if rec.get("planner_invoked") and not rec.get("planner_json_valid"):
+        return "planner_generation"
+
+    if not rec.get("compile_valid") and rec.get("planner_invoked"):
+        struct_errs, sem_errs = classify_validation_errors(
+            list(rec.get("compile_errors") or []) + list(rec.get("uuid_errors") or [])
+        )
+        if struct_errs:
+            return "schema_validation"
+        if sem_errs:
+            return "semantic_validation"
+        if rec.get("error_code") == "timeout":
+            return "timeout"
+
+    if "domain_misclassification" in cats:
+        return "domain_classification"
+    if "entity_resolution_error" in cats:
+        return "entity_resolution"
+    if "execution_partial_or_failed" in cats:
+        return "execution"
+    if "retrieval_miss" in cats:
+        return "retrieval"
+    if "verifier_fallback" in cats:
+        return "answer_verification"
+    if "evidence_truncation" in cats:
+        # Bounded MAX_EVIDENCE_CHARS display truncation on an expected partial_data verified
+        # response (e.g., RELD-02) is informational secondary, not a blocking failure.
+        if (
+            rec.get("ask_status") == "partial_data"
+            and "partial_data" in (case.get("expected_statuses") or [])
+            and rec.get("verification_status") in {"verified", "partially_verified"}
+            and rec.get("oracle_pass") is not False
+        ):
+            return "none"
+        return "evidence"
+    if case.get("manual_review_required"):
+        return "manual_review"
+    return "none"
+
 
 def percentile(values: list[float], q: float) -> float | None:
-    """Linearly interpolated percentile for q in [0, 1]."""
     if not values:
         return None
     s = sorted(float(v) for v in values)
@@ -70,7 +221,6 @@ def classify_fallback_reason(
     verification_status: str | None,
     verification_issues: list[dict[str, Any]] | None,
 ) -> str | None:
-    """Bucket `fallback_deterministic` into the four explicit QA-6 fallback_reason categories."""
     if verification_status != "fallback_deterministic":
         return None
     codes = {
@@ -88,7 +238,6 @@ def classify_fallback_reason(
 
 
 def compute_binary_prf(y_true: list[bool], y_pred: list[bool]) -> dict[str, Any]:
-    """Compute precision, recall, F1, FPR, FNR with explicit denominators and counts."""
     if len(y_true) != len(y_pred):
         raise ValueError("y_true and y_pred must have equal length.")
     tp = fp = tn = fn = 0
@@ -124,7 +273,6 @@ def sweep_thresholds(
     pairs: list[dict[str, Any]],
     thresholds: list[float] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate cosine-similarity thresholds (default 0.30..0.80 step 0.05) and score distributions."""
     if thresholds is None:
         thresholds = [round(0.30 + 0.05 * i, 2) for i in range(11)]
     valid = [p for p in pairs if isinstance(p.get("similarity"), (int, float)) and p.get("label") in (0, 1)]
@@ -132,9 +280,11 @@ def sweep_thresholds(
     neg_scores = [float(p["similarity"]) for p in valid if p["label"] == 0]
     pos_stats = compute_score_stats(pos_scores)
     neg_stats = compute_score_stats(neg_scores)
-    sep_gap = None
-    if pos_stats["median"] is not None and neg_stats["median"] is not None:
-        sep_gap = round(pos_stats["median"] - neg_stats["median"], 4)
+    sep_gap = (
+        round(pos_stats["median"] - neg_stats["median"], 4)
+        if pos_stats["median"] is not None and neg_stats["median"] is not None
+        else None
+    )
 
     y_true = [p["label"] == 1 for p in valid]
     sweep: list[dict[str, Any]] = []
@@ -169,8 +319,7 @@ def _rate(num: int, den: int) -> dict[str, Any]:
 
 
 def aggregate_run_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute all 18 QA-6 Phase 1 metrics with explicit denominators and exclusions."""
-    # Metric 1 & 2: Stage-1 hard block precision/recall + zero DB / zero LLM confirmation
+    """Compute all corrected QA-6 metrics with explicit denominators and separated DomainState."""
     s1_true = [bool(r.get("stage1_expected_block")) for r in records]
     s1_pred = [bool(r.get("stage1_blocked")) for r in records]
     s1_prf = compute_binary_prf(s1_true, s1_pred)
@@ -180,35 +329,43 @@ def aggregate_run_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         if r.get("db_query_count") == 0 and r.get("llm_call_count") == 0
     )
 
-    # Metric 3: 5-value DomainState accuracy (excluding records where expected_domain_state is None)
-    ds_eval = [r for r in records if r.get("expected_domain_state")]
-    ds_correct = sum(1 for r in ds_eval if r.get("actual_domain_state") == r.get("expected_domain_state"))
-
-    # Planner-called records (exclude Stage-1 blocks & DIRECT UUID lookups)
     planned = [r for r in records if r.get("planner_invoked")]
     json_valid = sum(1 for r in planned if r.get("planner_json_valid"))
     compile_valid = sum(1 for r in planned if r.get("compile_valid"))
     sem_dag_invalid = sum(1 for r in planned if r.get("semantic_invalid_dag"))
+    planner_failed = sum(1 for r in planned if not r.get("compile_valid"))
 
-    # Call-1 empty-plan collapse rate on IN_DOMAIN_ANSWERABLE oracle cases where planner ran
+    # Separate DomainState metrics (never conflate domain_state=null planning failure with misclassification)
+    raw_c1_ds_eval = [r for r in planned if r.get("call1_raw_domain_state") is not None and r.get("expected_domain_state")]
+    raw_c1_ds_ok = sum(1 for r in raw_c1_ds_eval if r["call1_raw_domain_state"] == r["expected_domain_state"])
+    raw_last_ds_eval = [r for r in planned if r.get("last_raw_domain_state") is not None and r.get("expected_domain_state")]
+    raw_last_ds_ok = sum(1 for r in raw_last_ds_eval if r["last_raw_domain_state"] == r["expected_domain_state"])
+
+    ds_eval = [r for r in records if r.get("expected_domain_state")]
+    api_ds_avail = sum(1 for r in ds_eval if r.get("actual_domain_state") is not None)
+    api_ds_correct = sum(1 for r in ds_eval if r.get("actual_domain_state") == r.get("expected_domain_state"))
+
+    ans_all = [r for r in records if r.get("expected_domain_state") == "IN_DOMAIN_ANSWERABLE"]
     ans_planned = [r for r in planned if r.get("expected_domain_state") == "IN_DOMAIN_ANSWERABLE"]
+    ans_non_manual = [r for r in ans_all if not r.get("manual_review_required")]
     call1_empty_collapse = sum(1 for r in ans_planned if r.get("call1_empty_plan_collapse"))
 
-    # Metric 6: Semantic plan correctness (excluding manual-only / non-deterministic oracle cases)
     sem_eval = [r for r in records if r.get("semantic_plan_ok") is not None]
     sem_ok = sum(1 for r in sem_eval if r.get("semantic_plan_ok") is True)
+    sem_ans_all_ok = sum(1 for r in ans_all if r.get("semantic_plan_ok") is True)
+    sem_ans_nm_ok = sum(1 for r in ans_non_manual if r.get("semantic_plan_ok") is True)
 
-    # Metric 8: Repair success rate (cases where repair_count >= 1)
     repaired = [r for r in planned if (r.get("repair_attempts") or 0) >= 1]
     repair_ok = sum(1 for r in repaired if r.get("compile_valid"))
 
-    # Metric 9 & 10: Entity resolution & clarification
     er_eval = [r for r in records if r.get("entity_resolution_ok") is not None]
     er_ok = sum(1 for r in er_eval if r.get("entity_resolution_ok") is True)
     clar_eval = [r for r in records if r.get("clarification_ok") is not None]
     clar_ok = sum(1 for r in clar_eval if r.get("clarification_ok") is True)
 
-    # Metric 11 & 12: Status & verification distributions + fallback_reason buckets
+    clean_count = sum(1 for r in records if not (r.get("failure_categories") or []))
+    failure_bearing_count = len(records) - clean_count
+    primary_counts = dict(Counter(str(r.get("primary_failure") or "none") for r in records))
     status_counts = dict(Counter(str(r.get("ask_status") or "none") for r in records))
     ver_counts = dict(Counter(str(r.get("verification_status") or "none") for r in records))
     fallback_reasons = dict(
@@ -219,29 +376,24 @@ def aggregate_run_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         )
     )
 
-    # Metric 13: Retrieval quality (only where an independent ID/term oracle produced a score)
     ret_eval = [r for r in records if isinstance(r.get("retrieval_recall"), (int, float))]
     mean_ret_recall = (
         round(sum(float(r["retrieval_recall"]) for r in ret_eval) / len(ret_eval), 4)
         if ret_eval else None
     )
 
-    # Metric 14: Evidence truncation & completeness
     ev_with_data = [r for r in records if isinstance(r.get("evidence_truncated"), bool)]
     ev_trunc = sum(1 for r in ev_with_data if r.get("evidence_truncated"))
     comp_flags = sum(1 for r in records if r.get("has_completeness_or_partial_flag"))
 
-    # Metric 15: Latency p50 and p95 (overall + planned subset)
     all_lat = [float(r["duration_ms"]) for r in records if isinstance(r.get("duration_ms"), (int, float))]
     plan_lat = [float(r["duration_ms"]) for r in planned if isinstance(r.get("duration_ms"), (int, float))]
 
-    # Metric 16: Token counts captured from assistant.ollama_client logger
     planner_prompt_toks = [t for r in records for t in (r.get("planner_prompt_eval_counts") or []) if isinstance(t, int)]
     planner_eval_toks = [t for r in records for t in (r.get("planner_eval_counts") or []) if isinstance(t, int)]
     answer_prompt_toks = [t for r in records for t in (r.get("answer_prompt_eval_counts") or []) if isinstance(t, int)]
     answer_eval_toks = [t for r in records for t in (r.get("answer_eval_counts") or []) if isinstance(t, int)]
 
-    # Metric 17: Timeout / iteration-budget failures
     timeout_or_budget = sum(
         1 for r in records
         if r.get("error_code") in {"timeout", "iteration_budget_exceeded"}
@@ -249,17 +401,33 @@ def aggregate_run_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         or "timeout_or_budget" in (r.get("failure_categories") or [])
     )
 
+    chained_mt = [r for r in records if r.get("case_mode") == "chained_two_turn"]
+    injected_mt = [r for r in records if r.get("case_mode") == "injected_context_ambiguity"]
+
     return {
         "total_cases": len(records),
+        "clean_cases": clean_count,
+        "failure_bearing_cases": failure_bearing_count,
         "stage1_hard_block": s1_prf,
         "stage1_zero_db_zero_llm": _rate(zero_db_zero_llm_ok, len(blocked_recs)),
-        "domain_state_accuracy": _rate(ds_correct, len(ds_eval)),
+        "domain_state_metrics": {
+            "raw_planner_call1_domain_state_accuracy": _rate(raw_c1_ds_ok, len(raw_c1_ds_eval)),
+            "raw_planner_last_domain_state_accuracy": _rate(raw_last_ds_ok, len(raw_last_ds_eval)),
+            "final_api_domain_state_availability": _rate(api_ds_avail, len(ds_eval)),
+            "final_api_domain_state_correctness": _rate(api_ds_correct, len(ds_eval)),
+            "planner_failure_rate": _rate(planner_failed, len(planned)),
+        },
+        # Preserved alias for backwards comparison with QA-6 v1.0 tables
+        "domain_state_accuracy": _rate(api_ds_correct, len(ds_eval)),
+        "planner_invoked_count": len(planned),
         "planner_json_valid_rate": _rate(json_valid, len(planned)),
         "qa2_compile_valid_rate": _rate(compile_valid, len(planned)),
         "semantic_plan_correctness": {
             **_rate(sem_ok, len(sem_eval)),
             "excluded_cases": len(records) - len(sem_eval),
         },
+        "answerable_planning_success_all": _rate(sem_ans_all_ok, len(ans_all)),
+        "answerable_planning_success_non_manual": _rate(sem_ans_nm_ok, len(ans_non_manual)),
         "semantic_invalid_dag_rate": _rate(sem_dag_invalid, len(planned)),
         "call1_empty_plan_collapse_rate_on_answerable": _rate(call1_empty_collapse, len(ans_planned)),
         "repair_success_rate": _rate(repair_ok, len(repaired)),
@@ -268,6 +436,13 @@ def aggregate_run_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         "execution_status_distribution": status_counts,
         "verification_status_distribution": ver_counts,
         "fallback_reason_distribution": fallback_reasons,
+        "primary_failure_counts": primary_counts,
+        "multi_turn_summary": {
+            "chained_two_turn_count": len(chained_mt),
+            "chained_two_turn_ids": [r["id"] for r in chained_mt],
+            "injected_context_ambiguity_count": len(injected_mt),
+            "injected_context_ambiguity_ids": [r["id"] for r in injected_mt],
+        },
         "retrieval_recall": {
             "mean": mean_ret_recall,
             "n_scored": len(ret_eval),

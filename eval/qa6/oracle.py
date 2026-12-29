@@ -1,22 +1,62 @@
-"""Semantic plan equivalence & independent ORM oracle evaluator for QA-6 Phase 1.
+"""Semantic plan equivalence & independent ORM oracle evaluator for QA-6.
 
 Never requires matching `plan_id` or literal node ID strings (e.g., "n1" vs "s1").
 Lazy Django imports keep offline unit tests completely free of DB/Django dependencies.
+Every publication-counting oracle strictly intersects with `get_public_publications_queryset()`.
 """
 
 from __future__ import annotations
 
+import calendar
+from datetime import date, timedelta
 from typing import Any
+
+
+def compute_independent_rolling_bounds(
+    *,
+    today: date,
+    amount: int,
+    unit: str,
+    direction: str,
+    field_kind: str,
+) -> tuple[date | int, date | int]:
+    """Independent Asia/Kolkata calendar-window reference matching `date_eval.py` contract.
+
+    Does NOT import `assistant.date_eval`. Clamps Feb 29 on leap-year subtraction.
+    """
+    if direction == "current_calendar_year":
+        if unit != "years" or amount != 1:
+            raise ValueError("current_calendar_year requires unit='years' and amount=1.")
+        if field_kind == "year":
+            return today.year, today.year
+        return date(today.year, 1, 1), date(today.year, 12, 31)
+
+    if direction != "past":
+        raise ValueError(f"Unsupported direction: {direction!r}")
+
+    if field_kind == "year":
+        if unit != "years":
+            raise ValueError("Year-granularity INTEGER field supports only unit='years'.")
+        return today.year - (amount - 1), today.year
+
+    if unit == "days":
+        return today - timedelta(days=amount), today
+    if unit == "months":
+        total_m = (today.year * 12 + (today.month - 1)) - amount
+        yr, m_idx = divmod(total_m, 12)
+        mo = m_idx + 1
+        return date(yr, mo, min(today.day, calendar.monthrange(yr, mo)[1])), today
+    if unit == "years":
+        yr = today.year - amount
+        return date(yr, today.month, min(today.day, calendar.monthrange(yr, today.month)[1])), today
+    raise ValueError(f"Unsupported unit: {unit!r}")
 
 
 def check_semantic_plan_equivalence(
     case: dict[str, Any],
     plan_dict: dict[str, Any] | None,
 ) -> tuple[bool | None, list[str]]:
-    """Evaluate semantic Query IR equivalence without checking `plan_id` or node IDs.
-
-    Returns `(True/False/None, mismatch_reasons)`. `None` means the case requires manual review.
-    """
+    """Evaluate semantic Query IR equivalence without checking `plan_id` or node IDs."""
     if case.get("manual_review_required"):
         return None, ["manual_review_required"]
     if not isinstance(plan_dict, dict):
@@ -48,61 +88,36 @@ def check_semantic_plan_equivalence(
         if req_ent not in got_entities:
             reasons.append(f"missing_entity:{req_ent}")
 
-    if case.get("expected_count_unit"):
-        got_cu = {
-            str((n.get("args") or {}).get("count_unit") or "")
-            for n in nodes
-            if isinstance(n.get("args"), dict) and (n.get("args") or {}).get("count_unit")
-        }
-        if case["expected_count_unit"] not in got_cu:
-            reasons.append(f"missing_count_unit:{case['expected_count_unit']}")
-
-    if case.get("expected_metric_unit"):
-        got_mu = {
-            str((n.get("args") or {}).get("metric_unit") or "")
-            for n in nodes
-            if isinstance(n.get("args"), dict) and (n.get("args") or {}).get("metric_unit")
-        }
-        if case["expected_metric_unit"] not in got_mu:
-            reasons.append(f"missing_metric_unit:{case['expected_metric_unit']}")
-
-    if case.get("expected_topic_match_basis"):
-        got_basis = {
-            str((n.get("args") or {}).get("topic_match_basis") or "")
-            for n in nodes
-            if isinstance(n.get("args"), dict) and (n.get("args") or {}).get("topic_match_basis")
-        }
-        if case["expected_topic_match_basis"] not in got_basis:
-            reasons.append(f"missing_topic_match_basis:{case['expected_topic_match_basis']}")
-
-    if case.get("expected_relative_direction"):
-        got_rd = {
-            str((n.get("args") or {}).get("relative_direction") or "")
-            for n in nodes
-            if isinstance(n.get("args"), dict) and (n.get("args") or {}).get("relative_direction")
-        }
-        if case["expected_relative_direction"] not in got_rd:
-            reasons.append(f"missing_relative_direction:{case['expected_relative_direction']}")
-
-    if case.get("expected_association_scope"):
-        got_sc = {
-            str((n.get("args") or {}).get("association_scope") or "")
-            for n in nodes
-            if isinstance(n.get("args"), dict) and (n.get("args") or {}).get("association_scope")
-        }
-        if case["expected_association_scope"] not in got_sc:
-            reasons.append(f"missing_association_scope:{case['expected_association_scope']}")
+    for arg_key, case_key in (
+        ("count_unit", "expected_count_unit"),
+        ("metric_unit", "expected_metric_unit"),
+        ("topic_match_basis", "expected_topic_match_basis"),
+        ("relative_direction", "expected_relative_direction"),
+        ("association_scope", "expected_association_scope"),
+    ):
+        expected_val = case.get(case_key)
+        if expected_val:
+            got_vals = {
+                str((n.get("args") or {}).get(arg_key) or "")
+                for n in nodes
+                if isinstance(n.get("args"), dict) and (n.get("args") or {}).get(arg_key)
+            }
+            if expected_val not in got_vals:
+                reasons.append(f"missing_{arg_key}:{expected_val}")
 
     return (len(reasons) == 0), reasons
 
 
+def intersect_public_pub_ids(approved_pub_ids: set[str], public_pub_ids: set[str]) -> set[str]:
+    """Pure intersection helper ensuring non-public publication rows are never counted."""
+    return {str(pid) for pid in approved_pub_ids} & {str(pid) for pid in public_pub_ids}
+
+
 def evaluate_case_with_orm(case: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     """Compare live QA-4/QA-5 response against independent read-only Django ORM expectations."""
-    from datetime import date
     from django.db.models import Count, Q
     from django.utils import timezone
     from departments.models import Department
-    from faculty.models import FacultyProfile
     from publications.models import ApprovalStatus, PublicationAuthor
     from publications.retrieval import get_active_public_faculty_queryset
     from publications.services import get_public_publications_queryset
@@ -127,6 +142,7 @@ def evaluate_case_with_orm(case: dict[str, Any], body: dict[str, Any]) -> dict[s
 
     pub_qs = get_public_publications_queryset()
     fac_qs = get_active_public_faculty_queryset()
+    public_pub_ids = {str(x) for x in pub_qs.values_list("id", flat=True)}
 
     def _fac_approved_count(name: str) -> int:
         prof = fac_qs.filter(full_name=name).first()
@@ -213,8 +229,7 @@ def evaluate_case_with_orm(case: dict[str, Any], body: dict[str, Any]) -> dict[s
         exp_ids = {str(x) for x in pub_qs.filter(q_obj).values_list("id", flat=True)}
         got_ids = _row_pub_ids()
         if exp_ids:
-            rec = round(len(exp_ids & got_ids) / len(exp_ids), 4)
-            out["retrieval_recall"] = rec
+            out["retrieval_recall"] = round(len(exp_ids & got_ids) / len(exp_ids), 4)
             out["oracle_pass"] = status in {"ok", "partial_data"} and len(exp_ids & got_ids) > 0
         else:
             out["oracle_pass"] = status == "empty"
@@ -235,6 +250,32 @@ def evaluate_case_with_orm(case: dict[str, Any], body: dict[str, Any]) -> dict[s
         exp = qs.count()
         out["oracle_pass"] = status in {"ok", "partial_data"} and scalar == exp
         out["oracle_detail"] = f"exp={exp} got_scalar={scalar}"
+    elif otype == "orm_pub_rolling_window":
+        today = timezone.localdate()
+        field_name = oracle.get("field", "publication_date")
+        field_kind = "year" if field_name == "publication_year" else "date"
+        start_b, end_b = compute_independent_rolling_bounds(
+            today=today,
+            amount=int(oracle["amount"]),
+            unit=str(oracle["unit"]),
+            direction=str(oracle["direction"]),
+            field_kind=field_kind,
+        )
+        qs = pub_qs.filter(**{f"{field_name}__gte": start_b, f"{field_name}__lte": end_b})
+        exp_ids = {str(x) for x in qs.values_list("id", flat=True)}
+        got_ids = _row_pub_ids()
+        got_total = (data or {}).get("total_count")
+        if exp_ids:
+            # Recall measures returned rows (or exact set match against total_count).
+            out["retrieval_recall"] = round(len(exp_ids & got_ids) / len(exp_ids), 4) if got_ids else 0.0
+            out["oracle_pass"] = (
+                status in (case.get("expected_statuses") or ["ok", "partial_data"])
+                and got_total == len(exp_ids)
+                and got_ids.issubset(exp_ids)
+            )
+        else:
+            out["oracle_pass"] = status == "empty"
+        out["oracle_detail"] = f"window=[{start_b}..{end_b}] field={field_name} exp={len(exp_ids)} got_total={got_total} got_rows={len(got_ids)} hits={len(exp_ids & got_ids)}"
     elif otype == "orm_pub_set":
         qs = pub_qs
         flt = oracle.get("filters") or {}
@@ -245,8 +286,14 @@ def evaluate_case_with_orm(case: dict[str, Any], body: dict[str, Any]) -> dict[s
         if flt.get("abstract_present"):
             qs = qs.exclude(abstract__isnull=True).exclude(abstract="")
         if flt.get("year_gte_relative"):
-            today_y = timezone.localdate().year
-            qs = qs.filter(publication_year__gte=today_y - int(flt["year_gte_relative"]))
+            start_y, end_y = compute_independent_rolling_bounds(
+                today=timezone.localdate(),
+                amount=int(flt["year_gte_relative"]),
+                unit="years",
+                direction="past",
+                field_kind="year",
+            )
+            qs = qs.filter(publication_year__gte=start_y, publication_year__lte=end_y)
         if flt.get("date_gte"):
             qs = qs.filter(publication_date__gte=date.fromisoformat(flt["date_gte"]))
         exp_ids = {str(x) for x in qs.values_list("id", flat=True)}
@@ -269,9 +316,11 @@ def evaluate_case_with_orm(case: dict[str, Any], body: dict[str, Any]) -> dict[s
         out["oracle_pass"] = status == "ok" and bool(exp_years) and exp_years.issubset(got_years)
         out["oracle_detail"] = f"exp_years={sorted(exp_years)} got_years={sorted(x for x in got_years if x is not None)}"
     elif otype == "assoc_prof_with_pubs":
+        # Intersect strictly with public publication queryset so non-public rows never count.
         exp_names = set(
             fac_qs.filter(
                 designation="Associate Professor",
+                publication_links__publication_id__in=public_pub_ids,
                 publication_links__approval_status=ApprovalStatus.APPROVED,
                 publication_links__is_removed=False,
             )
@@ -300,9 +349,20 @@ def evaluate_case_with_orm(case: dict[str, Any], body: dict[str, Any]) -> dict[s
     elif otype == "shared_approved_pubs":
         fa = fac_qs.filter(full_name=oracle["faculty_a"]).first()
         fb = fac_qs.filter(full_name=oracle["faculty_b"]).first()
-        pa = set(PublicationAuthor.objects.filter(faculty=fa, approval_status=ApprovalStatus.APPROVED, is_removed=False).values_list("publication_id", flat=True)) if fa else set()
-        pb = set(PublicationAuthor.objects.filter(faculty=fb, approval_status=ApprovalStatus.APPROVED, is_removed=False).values_list("publication_id", flat=True)) if fb else set()
-        exp_ids = {str(x) for x in (pa & pb)}
+        pa = {
+            str(x)
+            for x in PublicationAuthor.objects.filter(
+                faculty=fa, approval_status=ApprovalStatus.APPROVED, is_removed=False
+            ).values_list("publication_id", flat=True)
+        } if fa else set()
+        pb = {
+            str(x)
+            for x in PublicationAuthor.objects.filter(
+                faculty=fb, approval_status=ApprovalStatus.APPROVED, is_removed=False
+            ).values_list("publication_id", flat=True)
+        } if fb else set()
+        # Intersect strictly with public publication queryset so non-public rows never count.
+        exp_ids = intersect_public_pub_ids(pa & pb, public_pub_ids)
         got_ids = _row_pub_ids()
         out["oracle_pass"] = (status == "empty" and not exp_ids) or (status in {"ok", "partial_data"} and exp_ids == got_ids)
         out["oracle_detail"] = f"exp={len(exp_ids)} got={len(got_ids)}"

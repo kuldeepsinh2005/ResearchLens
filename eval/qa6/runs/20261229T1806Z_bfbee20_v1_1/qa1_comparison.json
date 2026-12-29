@@ -1,0 +1,86 @@
+{
+  "table_1_qa1_bare_structured_probe": {
+    "source": "eval/qa1/summary_v3_1.json::llm_probe_v3_1",
+    "model": "llama3.2:latest",
+    "n": 8,
+    "valid_json_rate": 1.0,
+    "minimal_structural_valid_rate": 1.0,
+    "intent_correct_rate": 0.25,
+    "automatic_semantic_check_pass": "0/8",
+    "median_latency_ms": 1833.4,
+    "p95_latency_ms": 7049.7
+  },
+  "table_2_qa1_v1_planner_baseline": {
+    "source": "eval/qa1/summary_v3_1.json::corrected_offline_execution_classification",
+    "dataset_total_cases": 66,
+    "bool_execution_classification_rate": 0.7241,
+    "numerator": 42,
+    "denominator": 58,
+    "mean_retrieval_recall_nonempty": 0.3961,
+    "retrieval_recall_n": 17
+  },
+  "table_3_qa6_v2_corrected_baseline": {
+    "model": "llama3.2:latest",
+    "n": 43,
+    "domain_state_metrics": {
+      "raw_planner_call1_domain_state_accuracy": {
+        "numerator": 34,
+        "denominator": 38,
+        "rate": 0.8947
+      },
+      "raw_planner_last_domain_state_accuracy": {
+        "numerator": 34,
+        "denominator": 38,
+        "rate": 0.8947
+      },
+      "final_api_domain_state_availability": {
+        "numerator": 10,
+        "denominator": 43,
+        "rate": 0.2326
+      },
+      "final_api_domain_state_correctness": {
+        "numerator": 8,
+        "denominator": 43,
+        "rate": 0.186
+      },
+      "planner_failure_rate": {
+        "numerator": 33,
+        "denominator": 39,
+        "rate": 0.8462
+      }
+    },
+    "planner_invoked_count": 39,
+    "planner_json_valid_rate": {
+      "numerator": 38,
+      "denominator": 39,
+      "rate": 0.9744
+    },
+    "qa2_compile_valid_rate": {
+      "numerator": 6,
+      "denominator": 39,
+      "rate": 0.1538
+    },
+    "answerable_planning_success_all": {
+      "numerator": 2,
+      "denominator": 33,
+      "rate": 0.0606
+    },
+    "answerable_planning_success_non_manual": {
+      "numerator": 2,
+      "denominator": 24,
+      "rate": 0.0833
+    },
+    "call1_empty_plan_collapse_rate_on_answerable": {
+      "numerator": 18,
+      "denominator": 33,
+      "rate": 0.5455
+    },
+    "latency_planned_ms": {
+      "n": 39,
+      "p50": 9543.52,
+      "p95": 25163.66,
+      "min": 902.73,
+      "max": 28387.75
+    }
+  }
+}

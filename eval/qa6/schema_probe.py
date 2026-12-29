@@ -1,123 +1,244 @@
-"""Experiment H — Isolated per-operation anyOf/oneOf JSON Schema compatibility probe.
+"""Experiment H — Full 19-operation per-op `anyOf` discriminated JSON Schema probe.
 
-Does NOT modify production PLANNER_JSON_SCHEMA or QA-2 validators.
+Derives allowed entities, relationships, arg keys, and enums directly from QA-2 registries
+and `assistant.validators.structural.OP_ALLOWED_ARG_KEYS` without inventing any argument.
+Includes an isolated `nodes`-before-`output_node_id` property-ordering variant.
+Does NOT modify production `PLANNER_JSON_SCHEMA` or QA-2 validators.
 """
 
 from __future__ import annotations
 
+import json
 import time
 from typing import Any
 
+from django.utils import timezone
+
 from assistant.compiler import QueryPlanValidationError, compile_plan
+from assistant.expressions import PredicateOperator, RelativeDateUnit
 from assistant.ollama_client import (
     OllamaPlannerError,
     call_ollama_chat_json,
     get_ollama_planner_config,
 )
 from assistant.planner import build_system_prompt
+from assistant.planner_schema import PLANNER_JSON_SCHEMA
+from assistant.registries import ALLOWED_ENTITIES, RELATIONSHIP_REGISTRY
 from assistant.session_context import validate_plan_uuids
-from assistant.types import CallerScope, DomainState, OperationType, ResultType
+from assistant.types import (
+    AggregateFunction,
+    AssociationScope,
+    AuthorRole,
+    CallerScope,
+    CountUnit,
+    DerivedOperator,
+    DomainState,
+    MetricUnit,
+    OperationType,
+    ResultType,
+    SearchMode,
+    SetOperator,
+    TopicMatchBasis,
+)
+from assistant.validators.structural import OP_ALLOWED_ARG_KEYS, validate_structural
 
 from oracle import check_semantic_plan_equivalence
 
+ALL_19_OPS: tuple[str, ...] = tuple(o.value for o in OperationType)
 
-def build_discriminated_anyof_schema() -> dict[str, Any]:
-    """Build a compact candidate per-operation `anyOf` discriminated Query IR schema."""
-    common_props = {
-        "id": {"type": "string"},
-        "inputs": {"type": "array", "items": {"type": "string"}},
-        "output_type": {"type": "string", "enum": [t.value for t in ResultType]},
+
+def _arg_property_schema(arg_name: str) -> dict[str, Any]:
+    """Exact JSON Schema type/enum matching QA-2 `structural.py` + registry enums."""
+    entity_enum = sorted(ALLOWED_ENTITIES.keys())
+    rel_enum = sorted(RELATIONSHIP_REGISTRY.keys())
+    enum_map: dict[str, list[str]] = {
+        "entity": entity_enum,
+        "relationship": rel_enum,
+        "predicate_op": sorted(p.value for p in PredicateOperator),
+        "relative_unit": sorted(u.value for u in RelativeDateUnit),
+        "relative_direction": ["current_calendar_year", "past"],
+        "direction": ["forward", "reverse", "both"],
+        "author_role": sorted(r.value for r in AuthorRole),
+        "topic_match_basis": sorted(b.value for b in TopicMatchBasis),
+        "association_scope": sorted(s.value for s in AssociationScope),
+        "count_unit": sorted(u.value for u in CountUnit),
+        "metric_unit": sorted(u.value for u in MetricUnit),
+        "aggregate_fn": sorted(a.value for a in AggregateFunction),
+        "derived_op": sorted(d.value for d in DerivedOperator),
+        "set_op": sorted(s.value for s in SetOperator),
+        "search_mode": sorted(m.value for m in SearchMode),
+    }
+    if arg_name == "value":
+        return {}
+    if arg_name in enum_map:
+        return {"type": ["string", "null"], "enum": [*enum_map[arg_name], None]}
+    if arg_name in {"depth", "requested_k", "limit", "relative_amount"}:
+        return {"type": ["integer", "null"]}
+    if arg_name in {"include_zero_entities", "include_ties", "descending"}:
+        return {"type": ["boolean", "null"]}
+    if arg_name == "constant":
+        return {"type": ["number", "null"]}
+    if arg_name in {"group_by", "fields"}:
+        return {"type": ["array", "null"], "items": {"type": "string"}}
+    return {"type": ["string", "null"]}
+
+
+def build_discriminated_anyof_schema(*, nodes_before_output: bool = False) -> dict[str, Any]:
+    """Construct a complete 19-operation `anyOf` Query IR schema from QA-2 registries."""
+    branches: list[dict[str, Any]] = []
+    # Minimal op-specific required keys grounded in QA-2 contracts (optional fields stay nullable).
+    op_required_args: dict[OperationType, list[str]] = {
+        OperationType.SCAN: ["entity"],
+        OperationType.RESOLVE_ENTITY: ["entity", "query"],
+        OperationType.SEARCH: ["entity", "query", "search_mode"],
+        OperationType.FILTER: ["field", "predicate_op"],
+        OperationType.TRAVERSE: ["relationship"],
+        OperationType.JOIN: ["relationship"],
+        OperationType.PROJECT: ["fields"],
+        OperationType.DISTINCT: [],
+        OperationType.GROUP: ["group_by"],
+        OperationType.SET_OPERATION: ["set_op"],
+        OperationType.AGGREGATE: [],
+        OperationType.HAVING: ["field", "predicate_op"],
+        OperationType.RANK: ["requested_k"],
+        OperationType.COMPARE: ["comparison_mode"],
+        OperationType.COMPUTE: ["derived_op"],
+        OperationType.SORT: ["field"],
+        OperationType.LIMIT: ["limit"],
+        OperationType.GET_DETAILS: [],
+        OperationType.EXPLAIN_RESULT: ["explain_target"],
     }
 
-    def _op_branch(op: str, arg_props: dict[str, Any], required_args: list[str]) -> dict[str, Any]:
-        return {
+    for op_enum in OperationType:
+        allowed_keys = sorted(OP_ALLOWED_ARG_KEYS[op_enum])
+        arg_props = {ak: _arg_property_schema(ak) for ak in allowed_keys}
+        req_args = [rk for rk in op_required_args[op_enum] if rk in arg_props]
+        for rk in req_args:
+            # Required string args must be non-null when required.
+            if isinstance(arg_props[rk].get("type"), list) and "null" in arg_props[rk]["type"]:
+                non_null_types = [t for t in arg_props[rk]["type"] if t != "null"]
+                prop_copy = dict(arg_props[rk])
+                prop_copy["type"] = non_null_types[0] if len(non_null_types) == 1 else non_null_types
+                if "enum" in prop_copy:
+                    prop_copy["enum"] = [e for e in prop_copy["enum"] if e is not None]
+                arg_props[rk] = prop_copy
+
+        branches.append({
             "type": "object",
             "additionalProperties": False,
             "required": ["id", "op", "inputs", "args", "output_type"],
             "properties": {
-                **common_props,
-                "op": {"type": "string", "const": op},
+                "id": {"type": "string"},
+                "op": {"type": "string", "const": op_enum.value},
+                "inputs": {"type": "array", "items": {"type": "string"}},
+                "output_type": {"type": "string", "enum": [t.value for t in ResultType]},
                 "args": {
                     "type": "object",
                     "additionalProperties": False,
-                    "required": required_args,
+                    "required": req_args,
                     "properties": arg_props,
                 },
             },
+        })
+
+    if nodes_before_output:
+        props = {
+            "plan_id": {"type": "string"},
+            "domain_state": {"type": "string", "enum": [s.value for s in DomainState]},
+            "nodes": {"type": "array", "items": {"anyOf": branches}},
+            "output_node_id": {"type": ["string", "null"]},
         }
-
-    branches = [
-        _op_branch("scan", {"entity": {"type": "string", "enum": ["Department", "FacultyProfile", "Publication", "PublicationAuthor"]}}, ["entity"]),
-        _op_branch("resolve_entity", {"entity": {"type": "string", "enum": ["Department", "FacultyProfile", "Publication"]}, "query": {"type": "string"}}, ["entity", "query"]),
-        _op_branch("search", {
-            "entity": {"type": "string", "enum": ["FacultyProfile", "Publication"]},
-            "query": {"type": "string"},
-            "search_mode": {"type": "string", "enum": ["FACTUAL", "SEMANTIC_SUGGESTION"]},
-            "topic_match_basis": {"type": ["string", "null"]},
-        }, ["entity", "query", "search_mode"]),
-        _op_branch("filter", {
-            "field": {"type": "string"},
-            "predicate_op": {"type": "string"},
-            "value": {},
-            "relative_amount": {"type": ["integer", "null"]},
-            "relative_unit": {"type": ["string", "null"]},
-            "relative_direction": {"type": ["string", "null"]},
-        }, ["field", "predicate_op"]),
-        _op_branch("traverse", {
-            "relationship": {"type": "string"},
-            "direction": {"type": ["string", "null"]},
-            "depth": {"type": ["integer", "null"]},
-            "author_role": {"type": ["string", "null"]},
-        }, ["relationship"]),
-        _op_branch("group", {"group_by": {"type": "array", "items": {"type": "string"}}}, ["group_by"]),
-        _op_branch("aggregate", {
-            "aggregate_fn": {"type": ["string", "null"]},
-            "count_unit": {"type": ["string", "null"]},
-            "metric_unit": {"type": ["string", "null"]},
-            "field": {"type": ["string", "null"]},
-        }, []),
-        _op_branch("rank", {
-            "requested_k": {"type": "integer"},
-            "descending": {"type": ["boolean", "null"]},
-            "include_ties": {"type": ["boolean", "null"]},
-            "ranking_basis": {"type": ["string", "null"]},
-        }, ["requested_k"]),
-        _op_branch("compare", {
-            "comparison_mode": {"type": "string"},
-            "left_ref": {"type": ["string", "null"]},
-            "right_ref": {"type": ["string", "null"]},
-        }, ["comparison_mode"]),
-        _op_branch("sort", {"field": {"type": "string"}, "descending": {"type": ["boolean", "null"]}}, ["field"]),
-        _op_branch("limit", {"limit": {"type": "integer"}}, ["limit"]),
-        _op_branch("get_details", {"limit": {"type": ["integer", "null"]}}, []),
-        _op_branch("distinct", {}, []),
-        _op_branch("set_operation", {"set_op": {"type": "string"}}, ["set_op"]),
-        _op_branch("explain_result", {"explain_target": {"type": "string"}}, ["explain_target"]),
-    ]
-
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["plan_id", "domain_state", "output_node_id", "nodes"],
-        "properties": {
+        req = ["plan_id", "domain_state", "nodes", "output_node_id"]
+    else:
+        props = {
             "plan_id": {"type": "string"},
             "domain_state": {"type": "string", "enum": [s.value for s in DomainState]},
             "output_node_id": {"type": ["string", "null"]},
             "nodes": {"type": "array", "items": {"anyOf": branches}},
-        },
+        }
+        req = ["plan_id", "domain_state", "output_node_id", "nodes"]
+
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": req,
+        "properties": props,
     }
+
+
+def validate_layered(
+    raw_plan: dict[str, Any],
+    *,
+    schema: dict[str, Any],
+    case: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate a parsed plan through distinct layers (never substring heuristics)."""
+    out: dict[str, Any] = {
+        "json_parsed": True,
+        "jsonschema_valid": "unavailable",
+        "jsonschema_error": None,
+        "qa2_structural_valid": False,
+        "structural_errors": [],
+        "qa2_compile_valid": False,
+        "compile_errors": [],
+        "qa2_uuid_valid": False,
+        "uuid_errors": [],
+        "semantic_plan_ok": None,
+        "semantic_reasons": [],
+    }
+    try:
+        import jsonschema  # type: ignore
+
+        try:
+            jsonschema.validate(instance=raw_plan, schema=schema)
+            out["jsonschema_valid"] = True
+        except jsonschema.ValidationError as exc:
+            out["jsonschema_valid"] = False
+            out["jsonschema_error"] = exc.message[:200]
+    except ImportError:
+        out["jsonschema_valid"] = "unavailable"
+
+    struct_errs, _ = validate_structural(raw_plan)
+    out["qa2_structural_valid"] = len(struct_errs) == 0
+    out["structural_errors"] = struct_errs[:5]
+
+    caller_scope = CallerScope(mode="PUBLIC")
+    compiled = None
+    try:
+        compiled = compile_plan(raw_plan, caller_scope=caller_scope)
+        out["qa2_compile_valid"] = True
+    except QueryPlanValidationError as exc:
+        out["compile_errors"] = list(exc.errors)[:5]
+
+    if compiled is not None:
+        uuid_errs = validate_plan_uuids(compiled, frozenset())
+        out["qa2_uuid_valid"] = len(uuid_errs) == 0
+        out["uuid_errors"] = uuid_errs[:5]
+        if not uuid_errs:
+            sem_ok, sem_reasons = check_semantic_plan_equivalence(case, compiled.to_dict())
+            out["semantic_plan_ok"] = sem_ok
+            out["semantic_reasons"] = sem_reasons
+    return out
+
+
+def _check_nodes_before_output(raw_dict: dict[str, Any]) -> bool | None:
+    keys = list(raw_dict.keys())
+    if "nodes" in keys and "output_node_id" in keys:
+        return keys.index("nodes") < keys.index("output_node_id")
+    return None
 
 
 def run_schema_probe(
     cases: list[dict[str, Any]],
     *,
     flat_baseline_by_id: dict[str, dict[str, Any]] | None = None,
+    nodes_before_output: bool = True,
 ) -> dict[str, Any]:
-    """Compare candidate per-op `anyOf` schema vs flat-union schema on a representative subset."""
+    """Compare full 19-op `anyOf` schema (nodes-before-output variant) vs flat-union baseline."""
     _, model, timeout_s = get_ollama_planner_config()
     sys_prompt = build_system_prompt()
-    candidate_schema = build_discriminated_anyof_schema()
-    caller_scope = CallerScope(mode="PUBLIC")
+    candidate_schema = build_discriminated_anyof_schema(nodes_before_output=nodes_before_output)
+    local_today = timezone.localdate().isoformat()
     results: list[dict[str, Any]] = []
     grammar_accepted_any = False
 
@@ -125,24 +246,35 @@ def run_schema_probe(
         t0 = time.monotonic()
         user_payload = {
             "question": case["question"],
-            "local_today": "2026-12-29",
+            "local_today": local_today,
             "time_zone": "Asia/Kolkata",
-            "conversation_context": {"recent_messages": [], "referenced_publication_ids": [], "referenced_faculty_ids": [], "referenced_department_ids": [], "last_interpreted_summary": None},
+            "conversation_context": {
+                "recent_messages": [],
+                "referenced_publication_ids": [],
+                "referenced_faculty_ids": [],
+                "referenced_department_ids": [],
+                "last_interpreted_summary": None,
+            },
             "trusted_bindings": [],
         }
         entry: dict[str, Any] = {
             "id": case["id"],
             "category": case["category"],
             "schema_accepted": False,
-            "json_valid": False,
-            "compile_valid": False,
-            "arg_valid": False,
+            "json_parsed": False,
+            "jsonschema_valid": "unavailable",
+            "qa2_structural_valid": False,
+            "qa2_compile_valid": False,
+            "qa2_uuid_valid": False,
             "semantic_plan_ok": None,
             "semantic_reasons": [],
+            "nodes_before_output_in_raw": None,
             "domain_state": None,
             "prompt_eval_count": None,
             "eval_count": None,
             "latency_ms": None,
+            "structural_errors": [],
+            "compile_errors": [],
             "error": None,
         }
         try:
@@ -158,24 +290,12 @@ def run_schema_probe(
             )
             grammar_accepted_any = True
             entry["schema_accepted"] = True
-            entry["json_valid"] = True
             entry["prompt_eval_count"] = usage.get("prompt_eval_count")
             entry["eval_count"] = usage.get("eval_count")
             entry["domain_state"] = raw.get("domain_state")
-            try:
-                compiled = compile_plan(raw, caller_scope=caller_scope)
-                uuid_errs = validate_plan_uuids(compiled, frozenset())
-                if not uuid_errs:
-                    entry["compile_valid"] = True
-                    entry["arg_valid"] = True
-                    sem_ok, sem_reasons = check_semantic_plan_equivalence(case, compiled.to_dict())
-                    entry["semantic_plan_ok"] = sem_ok
-                    entry["semantic_reasons"] = sem_reasons
-                else:
-                    entry["error"] = "; ".join(uuid_errs[:3])
-            except QueryPlanValidationError as exc:
-                entry["arg_valid"] = not any("arg" in e.lower() or "unexpected" in e.lower() for e in exc.errors)
-                entry["error"] = "; ".join(exc.errors[:3])
+            entry["nodes_before_output_in_raw"] = _check_nodes_before_output(raw)
+            layered = validate_layered(raw, schema=candidate_schema, case=case)
+            entry.update(layered)
         except OllamaPlannerError as exc:
             entry["error"] = f"{exc.code}: {exc}"
         entry["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
@@ -188,16 +308,22 @@ def run_schema_probe(
             entry["flat_baseline_domain_state"] = fb.get("actual_domain_state")
         results.append(entry)
 
-    n = len(results)
     return {
-        "schema_type": "per_op_anyOf_discriminated",
+        "schema_type": "per_op_anyOf_19_ops",
+        "nodes_before_output_variant": nodes_before_output,
+        "operations_covered": list(ALL_19_OPS),
+        "operations_count": len(ALL_19_OPS),
+        "production_schema_operations_count": len(PLANNER_JSON_SCHEMA["properties"]["nodes"]["items"]["properties"]["op"]["enum"]),
         "model": model,
-        "subset_size": n,
+        "local_today_used": local_today,
+        "subset_size": len(results),
         "grammar_accepted_by_ollama": grammar_accepted_any,
-        "json_valid_count": sum(1 for r in results if r["json_valid"]),
-        "compile_valid_count": sum(1 for r in results if r["compile_valid"]),
-        "arg_valid_count": sum(1 for r in results if r["arg_valid"]),
+        "json_parsed_count": sum(1 for r in results if r["json_parsed"]),
+        "qa2_structural_valid_count": sum(1 for r in results if r["qa2_structural_valid"]),
+        "qa2_compile_valid_count": sum(1 for r in results if r["qa2_compile_valid"]),
+        "qa2_uuid_valid_count": sum(1 for r in results if r["qa2_uuid_valid"]),
         "semantic_ok_count": sum(1 for r in results if r["semantic_plan_ok"] is True),
         "semantic_den": sum(1 for r in results if r["semantic_plan_ok"] is not None),
+        "nodes_before_output_observed_count": sum(1 for r in results if r["nodes_before_output_in_raw"] is True),
         "results": results,
     }

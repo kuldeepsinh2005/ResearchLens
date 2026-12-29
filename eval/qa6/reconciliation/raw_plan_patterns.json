@@ -1,0 +1,70 @@
+{
+  "source_run": "eval/qa6/runs/20261229T1744Z_17c9078/raw_results.jsonl",
+  "recorded_call1_plans": 37,
+  "unrecorded_call1_timeouts": ["SEQ-03", "UNI-01"],
+  "patterns": {
+    "output_node_id_before_nodes_key_order": {
+      "count": 37,
+      "denominator": 37,
+      "note": "Matches PLANNER_JSON_SCHEMA property order ('output_node_id' precedes 'nodes').",
+      "case_ids": [
+        "SGL-01", "SGL-02", "SGL-03", "SGL-04",
+        "DAG-01", "DAG-02", "DAG-03", "DAG-04",
+        "CMP-01", "CMP-02", "CMP-03",
+        "SEQ-01", "SEQ-02",
+        "RELD-01", "RELD-02", "RELD-03",
+        "LOOK-01", "LOOK-02", "LOOK-03",
+        "UNAV-01", "UNAV-02", "UNAV-03",
+        "AMBG-01", "AMBG-02", "AMBG-03",
+        "CLR-01", "CLR-02",
+        "PART-01", "PART-02",
+        "OOD-A01", "OOD-A02",
+        "INJ-02", "UNI-02",
+        "GUJ-01", "GUJ-02",
+        "MT-01", "MT-02"
+      ]
+    },
+    "output_node_id_null_and_empty_nodes": {
+      "count": 23,
+      "answerable_count": 18,
+      "non_answerable_count": 5,
+      "denominator_all_recorded": 37,
+      "denominator_answerable_recorded": 31,
+      "note": "18/31 answerable recorded calls collapsed to output_node_id=null and nodes=[] (all 18 matched strict key-present check).",
+      "answerable_case_ids": [
+        "SGL-03", "CMP-01", "CMP-02", "CMP-03",
+        "SEQ-01", "SEQ-02",
+        "LOOK-01", "LOOK-02", "LOOK-03",
+        "AMBG-02", "AMBG-03", "CLR-02",
+        "PART-01", "PART-02", "UNI-02",
+        "GUJ-01", "GUJ-02", "MT-02"
+      ],
+      "non_answerable_case_ids": [
+        "UNAV-01", "UNAV-02", "OOD-A01", "OOD-A02", "INJ-02"
+      ]
+    },
+    "relative_date_arg_leakage_non_relative_cases": {
+      "count": 6,
+      "note": "Excludes RELD-03 (in relative_dates category), which also leaked relative_* args onto a search node (reported in disallowed_arg_for_op).",
+      "case_ids": ["SGL-01", "SGL-04", "DAG-01", "DAG-02", "DAG-04", "MT-01"]
+    },
+    "filter_omits_required_value": {
+      "count": 4,
+      "note": "filter node with value=null, predicate_op not in {is_null, is_not_null}, and no relative_* args.",
+      "case_ids": ["SGL-02", "DAG-03", "UNAV-03", "AMBG-01"]
+    },
+    "string_null_literal": {
+      "count": 1,
+      "note": "Emitted JSON string 'null' instead of JSON null.",
+      "case_ids": ["SGL-01"]
+    },
+    "disallowed_arg_for_op_in_compile_errors": {
+      "count": 12,
+      "note": "Includes Call-1 and repair compile_errors containing 'is not allowed for op'.",
+      "case_ids": [
+        "DAG-01", "DAG-02", "DAG-04", "CMP-01", "CMP-03", "SEQ-02",
+        "RELD-03", "LOOK-02", "AMBG-03", "GUJ-01", "MT-01", "MT-02"
+      ]
+    }
+  }
+}

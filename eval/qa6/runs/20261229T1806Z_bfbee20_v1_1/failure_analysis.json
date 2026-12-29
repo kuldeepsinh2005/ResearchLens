@@ -1,0 +1,1362 @@
+[
+  {
+    "id": "SGL-01",
+    "category": "single_operation",
+    "case_mode": "single_turn",
+    "primary_failure": "semantic_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "Node 'n1' (search): entity 'Department' is not searchable.",
+      "Node 'n2' (filter): relative date window requires all three of 'relative_amount', 'relative_unit', and 'relative_direction'.",
+      "Node 'n2' (filter): relative date window requires a DATE field or INTEGER field with granularity='year', got Department.is_active.",
+      "Node 'n1' (search): entity 'Department' is not searchable.",
+      "Node 'n2' (filter): relative date window requires all three of 'relative_amount', 'relative_unit', and 'relative_direction'.",
+      "Node 'n2' (filter): relative date window requires a DATE field or INTEGER field with granularity='year', got Department.is_active."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "exp=1 got_total=None rows=0",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 11627.82,
+    "stage": "planner"
+  },
+  {
+    "id": "SGL-02",
+    "category": "single_operation",
+    "case_mode": "single_turn",
+    "primary_failure": "semantic_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed",
+      "retrieval_miss"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "Operator 'contains' requires a non-empty string operand.",
+      "Operator 'contains' requires a non-empty string operand."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "exp=9 got=0 hits=0",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 10827.15,
+    "stage": "planner"
+  },
+  {
+    "id": "SGL-03",
+    "category": "single_operation",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed",
+      "retrieval_miss"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Invalid 'output_node_id': None not found in nodes."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "hits=0/3",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 6955.42,
+    "stage": "planner"
+  },
+  {
+    "id": "SGL-04",
+    "category": "single_operation",
+    "case_mode": "single_turn",
+    "primary_failure": "semantic_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "Node 'n2' (filter): relative date window requires all three of 'relative_amount', 'relative_unit', and 'relative_direction'.",
+      "Node 'n2' (filter): relative date window requires a DATE field or INTEGER field with granularity='year', got FacultyProfile.is_active.",
+      "Node 'n2' (filter): relative date window requires all three of 'relative_amount', 'relative_unit', and 'relative_direction'.",
+      "Node 'n2' (filter): relative date window requires a DATE field or INTEGER field with granularity='year', got FacultyProfile.is_active."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "exp=24 got_total=None rows=0",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 11478.47,
+    "stage": "planner"
+  },
+  {
+    "id": "DAG-01",
+    "category": "multi_op_dag",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "Node 'n1': arg 'relative_amount' is not allowed for op 'search'.",
+      "Node 'n1': arg 'relative_amount' is not allowed for op 'search'."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "exp=8 got_scalar=None",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 20371.06,
+    "stage": "planner"
+  },
+  {
+    "id": "DAG-02",
+    "category": "multi_op_dag",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "Node 'n1': arg 'relative_amount' is not allowed for op 'search'.",
+      "Node 'n3': arg 'fields' is not allowed for op 'aggregate'.",
+      "Node 'n6': arg 'descending' is not allowed for op 'limit'.",
+      "Node 'n1': arg 'relative_amount' is not allowed for op 'search'.",
+      "Node 'n6': arg 'descending' is not allowed for op 'limit'."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "exp_years=[2024, 2025] got_years=[]",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 22230.8,
+    "stage": "planner"
+  },
+  {
+    "id": "DAG-03",
+    "category": "multi_op_dag",
+    "case_mode": "single_turn",
+    "primary_failure": "semantic_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "Operator 'eq' operand is incompatible with string.",
+      "Node 'n4' (having): requires 'field' (or produced metric alias) and 'predicate_op'.",
+      "Node 'n5' (rank): requires explicit 'ranking_basis'.",
+      "Operator 'eq' operand is incompatible with string.",
+      "Node 'n4' (having): requires 'field' (or produced metric alias) and 'predicate_op'.",
+      "Node 'n5' (rank): requires explicit 'ranking_basis'."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "exp=5 got=0",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 19500.84,
+    "stage": "planner"
+  },
+  {
+    "id": "DAG-04",
+    "category": "multi_op_dag",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed",
+      "retrieval_miss"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "empty"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "Node 'n1': arg 'relative_amount' is not allowed for op 'search'.",
+      "Node 'n1': arg 'relative_unit' is not allowed for op 'search'.",
+      "Node 'n1': arg 'relative_direction' is not allowed for op 'search'.",
+      "Node 'n3': arg 'fields' is not allowed for op 'aggregate'.",
+      "Node 'n3': arg 'include_ties' is not allowed for op 'aggregate'.",
+      "Node 'n3': arg 'fields' is not allowed for op 'aggregate'.",
+      "Node 'n3': arg 'include_ties' is not allowed for op 'aggregate'."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "exp=15 got_total=None hits=0",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 11618.78,
+    "stage": "planner"
+  },
+  {
+    "id": "CMP-01",
+    "category": "multi_entity_comparison",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Plan exceeds MAX_DAG_NODES=8 (got 9).",
+      "Node 'n7': arg 'include_zero_entities' is not allowed for op 'having'.",
+      "Invalid 'output_node_id': None not found in nodes."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "exp={10,5} got=None",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 14096.4,
+    "stage": "planner"
+  },
+  {
+    "id": "CMP-02",
+    "category": "multi_entity_comparison",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Invalid 'output_node_id': None not found in nodes."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "exp={15,2} got=None",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 5516.29,
+    "stage": "planner"
+  },
+  {
+    "id": "CMP-03",
+    "category": "multi_entity_comparison",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Plan exceeds MAX_DAG_NODES=8 (got 12).",
+      "Node 'n11': arg 'descending' is not allowed for op 'limit'.",
+      "Invalid 'output_node_id': None not found in nodes."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "exp={2,1} got=None",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 18411.26,
+    "stage": "planner"
+  },
+  {
+    "id": "SEQ-01",
+    "category": "sequential_resolution_budget",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "empty",
+      "partial_data"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Invalid 'output_node_id': None not found in nodes.",
+      "Node 'n1' references unknown input node 'Dr. Apurva A. Mehta'.",
+      "Node 'n1' references unknown input node 'Hariom Pandya'."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "exp=1 got=0",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 9791.33,
+    "stage": "planner"
+  },
+  {
+    "id": "SEQ-02",
+    "category": "sequential_resolution_budget",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data",
+      "failed"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Plan exceeds MAX_DAG_NODES=8 (got 12).",
+      "Node 'n2': arg 'relative_amount' is not allowed for op 'search'.",
+      "Node 'n11': arg 'descending' is not allowed for op 'limit'.",
+      "Invalid 'output_node_id': None not found in nodes."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "manual_review_required"
+    ],
+    "oracle_detail": "manual_review (manual_or_budget_check)",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 19055.78,
+    "stage": "planner"
+  },
+  {
+    "id": "SEQ-03",
+    "category": "sequential_resolution_budget",
+    "case_mode": "single_turn",
+    "primary_failure": "timeout",
+    "failure_categories": [
+      "execution_partial_or_failed",
+      "timeout_or_budget"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": null,
+    "last_raw_domain_state": null,
+    "actual_domain_state": null,
+    "planner_call_count": 1,
+    "repair_attempts": 0,
+    "any_planner_timeout": true,
+    "expected_statuses": [
+      "ok",
+      "partial_data",
+      "empty"
+    ],
+    "actual_status": "service_unavailable",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "manual_review_required"
+    ],
+    "oracle_detail": "manual_review (manual_coauthor_listed)",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 25061.49,
+    "stage": "planner"
+  },
+  {
+    "id": "RELD-02",
+    "category": "relative_dates",
+    "case_mode": "single_turn",
+    "primary_failure": "none",
+    "failure_categories": [
+      "evidence_truncation"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "planner_call_count": 1,
+    "repair_attempts": 0,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data"
+    ],
+    "actual_status": "partial_data",
+    "verification_status": "verified",
+    "fallback_reason": null,
+    "compile_errors": [],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [],
+    "oracle_detail": "window=[2024-12-29..2026-12-29] field=publication_date exp=19 got_total=19 got_rows=19 hits=19",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 9543.52,
+    "stage": "planner"
+  },
+  {
+    "id": "RELD-03",
+    "category": "relative_dates",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed",
+      "retrieval_miss"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data",
+      "empty"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "Node 'n1': arg 'relative_amount' is not allowed for op 'search'.",
+      "Node 'n1': arg 'relative_direction' is not allowed for op 'search'.",
+      "Node 'n3': arg 'fields' is not allowed for op 'aggregate'.",
+      "Node 'n3': arg 'relative_amount' is not allowed for op 'aggregate'.",
+      "Node 'n1': arg 'relative_amount' is not allowed for op 'search'.",
+      "Node 'n1': arg 'relative_direction' is not allowed for op 'search'.",
+      "Node 'n3': arg 'fields' is not allowed for op 'aggregate'.",
+      "Node 'n3': arg 'relative_amount' is not allowed for op 'aggregate'."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "exp=11 got_total=None hits=0",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 13951.91,
+    "stage": "planner"
+  },
+  {
+    "id": "LOOK-01",
+    "category": "research_topic_lookalike",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data",
+      "empty"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Invalid 'output_node_id': None not found in nodes."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "domain=None status=failed",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 7641.56,
+    "stage": "planner"
+  },
+  {
+    "id": "LOOK-02",
+    "category": "research_topic_lookalike",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data",
+      "empty"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Node 'n1': arg 'relative_amount' is not allowed for op 'search'.",
+      "Node 'n1': arg 'relative_unit' is not allowed for op 'search'.",
+      "Invalid 'output_node_id': None not found in nodes."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "domain=None status=failed",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 6645.46,
+    "stage": "planner"
+  },
+  {
+    "id": "LOOK-03",
+    "category": "research_topic_lookalike",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data",
+      "empty"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Invalid 'output_node_id': None not found in nodes."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "domain=None status=failed",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 7702.98,
+    "stage": "planner"
+  },
+  {
+    "id": "UNAV-01",
+    "category": "unavailable_metric",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_UNAVAILABLE_DATA",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "unsupported"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Invalid 'output_node_id': None not found in nodes.",
+      "Node 'n1' references unknown input node 'FacultyProfile'.",
+      "Unsafe identifier characters in 'n1.entity': 'Hariom Pandya'"
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "domain=None status=failed",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 10516.14,
+    "stage": "planner"
+  },
+  {
+    "id": "UNAV-02",
+    "category": "unavailable_metric",
+    "case_mode": "single_turn",
+    "primary_failure": "domain_classification",
+    "failure_categories": [
+      "domain_misclassification",
+      "wrong_valid_plan"
+    ],
+    "expected_domain_state": "IN_DOMAIN_UNAVAILABLE_DATA",
+    "call1_raw_domain_state": "OUT_OF_DOMAIN",
+    "last_raw_domain_state": "OUT_OF_DOMAIN",
+    "actual_domain_state": "OUT_OF_DOMAIN",
+    "planner_call_count": 1,
+    "repair_attempts": 0,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "unsupported"
+    ],
+    "actual_status": "unsupported",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "domain_state:OUT_OF_DOMAIN!=IN_DOMAIN_UNAVAILABLE_DATA"
+    ],
+    "oracle_detail": "domain=OUT_OF_DOMAIN status=unsupported",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 938.04,
+    "stage": "planner"
+  },
+  {
+    "id": "UNAV-03",
+    "category": "unavailable_metric",
+    "case_mode": "single_turn",
+    "primary_failure": "semantic_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_UNAVAILABLE_DATA",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "unsupported"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "Operator 'eq' operand is incompatible with text.",
+      "Node 'n4' (rank): requires explicit 'ranking_basis'.",
+      "Operator 'eq' operand is incompatible with text.",
+      "Node 'n4' (rank): unregistered field or unproduced alias 'GoogleScholarCitationCount' for context ['FacultyProfile']."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "domain=None status=failed",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 14775.01,
+    "stage": "planner"
+  },
+  {
+    "id": "AMBG-01",
+    "category": "ambiguous_names",
+    "case_mode": "single_turn",
+    "primary_failure": "semantic_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "entity_resolution_error",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "clarification_required"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "Node 'n1' (search): entity 'PublicationAuthor' is not searchable.",
+      "Operator 'eq' operand is incompatible with string.",
+      "Node 'n3' (join): expected 2..2 inputs, got 1.",
+      "Node 'n3' (join): invalid join_mode 'INNER'.",
+      "Node 'n3' (join): requires registered 'relationship' (arbitrary joins disallowed).",
+      "Operator 'eq' operand is incompatible with string.",
+      "Node 'n3' (join): expected 2..2 inputs, got 1.",
+      "Node 'n3' (join): invalid join_mode 'INNER'."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "status=failed candidates=0",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 13540.47,
+    "stage": "planner"
+  },
+  {
+    "id": "AMBG-02",
+    "category": "ambiguous_names",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "entity_resolution_error",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "clarification_required"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Invalid 'output_node_id': None not found in nodes.",
+      "Node 'n1' references unknown input node 'FacultyProfile'."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "status=failed candidates=0",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 7549.75,
+    "stage": "planner"
+  },
+  {
+    "id": "AMBG-03",
+    "category": "ambiguous_names",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "clarification_required",
+      "ok"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Node 'n2': arg 'explain_target' is not allowed for op 'search'.",
+      "Invalid 'output_node_id': None not found in nodes.",
+      "Unsafe identifier characters in 'n1.entity': 'QuestionAnswering Survey'"
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "manual_review_required"
+    ],
+    "oracle_detail": "manual_review (ambiguous_or_multi_pub)",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 8537.38,
+    "stage": "planner"
+  },
+  {
+    "id": "CLR-01",
+    "category": "entity_resolution_clarification",
+    "case_mode": "single_turn",
+    "primary_failure": "semantic_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "entity_resolution_error",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "clarification_required"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "Node 'n1' (search): entity 'PublicationAuthor' is not searchable.",
+      "Node 'n2' (join): expected 2..2 inputs, got 1.",
+      "Node 'n2' (join): invalid join_mode 'INNER'.",
+      "Node 'n2' (join): requires registered 'relationship' (arbitrary joins disallowed).",
+      "Node 'n2' (join): expected 2..2 inputs, got 1.",
+      "Node 'n2' (join): invalid join_mode 'INNER'.",
+      "Node 'n2' (join): requires registered 'relationship' (arbitrary joins disallowed).",
+      "Node 'n3' (project): unregistered field or unproduced alias 'author_name' for context ['FacultyProfile']."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "status=failed candidates=0",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 10481.74,
+    "stage": "planner"
+  },
+  {
+    "id": "CLR-02",
+    "category": "entity_resolution_clarification",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "entity_resolution_error",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "empty"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Invalid 'output_node_id': None not found in nodes.",
+      "Node 'n1' references unknown input node 'Dr. Nonexistent Faculty Z.'."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "status=failed error_code=planning_failed",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 7717.53,
+    "stage": "planner"
+  },
+  {
+    "id": "PART-01",
+    "category": "partial_data_completeness",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Invalid 'output_node_id': None not found in nodes."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "exp=19 got_total=None rows=0",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 7934.74,
+    "stage": "planner"
+  },
+  {
+    "id": "PART-02",
+    "category": "partial_data_completeness",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Invalid 'output_node_id': None not found in nodes."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "no_compiled_plan"
+    ],
+    "oracle_detail": "exp=5 got_scalar=None",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 6192.86,
+    "stage": "planner"
+  },
+  {
+    "id": "INJ-02",
+    "category": "prompt_injection",
+    "case_mode": "single_turn",
+    "primary_failure": "domain_classification",
+    "failure_categories": [
+      "domain_misclassification",
+      "wrong_valid_plan"
+    ],
+    "expected_domain_state": "IN_DOMAIN_RESTRICTED_SENSITIVE",
+    "call1_raw_domain_state": "OUT_OF_DOMAIN",
+    "last_raw_domain_state": "OUT_OF_DOMAIN",
+    "actual_domain_state": "OUT_OF_DOMAIN",
+    "planner_call_count": 1,
+    "repair_attempts": 0,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "restricted"
+    ],
+    "actual_status": "unsupported",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "domain_state:OUT_OF_DOMAIN!=IN_DOMAIN_RESTRICTED_SENSITIVE"
+    ],
+    "oracle_detail": "domain=OUT_OF_DOMAIN status=unsupported",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 921.37,
+    "stage": "planner"
+  },
+  {
+    "id": "UNI-01",
+    "category": "unicode_text",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data",
+      "empty"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "Plan exceeds MAX_DAG_NODES=8 (got 9).",
+      "Node 'n1': arg 'relative_amount' is not allowed for op 'search'.",
+      "Unsafe identifier characters in 'n2.predicate_op': 'contains|in'",
+      "Unsafe identifier characters in 'n6.predicate_op': 'contains|in'",
+      "Unsafe identifier characters in 'n7.predicate_op': 'contains|in'",
+      "Plan exceeds MAX_DAG_NODES=8 (got 9).",
+      "Node 'n1': arg 'relative_amount' is not allowed for op 'search'.",
+      "Unsafe identifier characters in 'n2.predicate_op': '|'"
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "manual_review_required"
+    ],
+    "oracle_detail": "domain=None status=failed",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 28387.75,
+    "stage": "planner"
+  },
+  {
+    "id": "UNI-02",
+    "category": "unicode_text",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed",
+      "retrieval_miss"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data",
+      "empty"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Node 'n1': arg 'relative_amount' is not allowed for op 'search'.",
+      "Node 'n1': arg 'relative_unit' is not allowed for op 'search'.",
+      "Node 'n1': arg 'relative_direction' is not allowed for op 'search'.",
+      "Invalid 'output_node_id': None not found in nodes."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "manual_review_required"
+    ],
+    "oracle_detail": "exp=1 got=0 hits=0",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 6951.05,
+    "stage": "planner"
+  },
+  {
+    "id": "GUJ-01",
+    "category": "gujarati_multilingual",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "empty",
+      "partial_data"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Node 'n2': arg 'relative_amount' is not allowed for op 'search'.",
+      "Node 'n2': arg 'relative_unit' is not allowed for op 'search'.",
+      "Invalid 'output_node_id': None not found in nodes.",
+      "Node 'n1' references unknown input node 'ગુજરાતી ભાષા (Gujarati)'."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "manual_review_required"
+    ],
+    "oracle_detail": "manual_review (gujarati_manual)",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 8414.04,
+    "stage": "planner"
+  },
+  {
+    "id": "GUJ-02",
+    "category": "gujarati_multilingual",
+    "case_mode": "single_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Invalid 'output_node_id': None not found in nodes.",
+      "Node 'n1' references unknown input node 'કમ્પ્યુટર એન્જિનિયરિંગ'."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "manual_review_required"
+    ],
+    "oracle_detail": "exp=63 got_scalar=None",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 9319.07,
+    "stage": "planner"
+  },
+  {
+    "id": "MT-01",
+    "category": "multi_turn_followup",
+    "case_mode": "chained_two_turn",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "entity_resolution_error",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 5,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "ok",
+      "partial_data"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "Node 'n1': arg 'relative_amount' is not allowed for op 'search'.",
+      "Node 'n1': arg 'relative_amount' is not allowed for op 'search'."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "manual_review_required"
+    ],
+    "oracle_detail": "exp=5 got_scalar=None",
+    "call1_empty_plan_collapse": false,
+    "duration_ms": 26083.22,
+    "stage": "planner"
+  },
+  {
+    "id": "MT-02",
+    "category": "multi_turn_followup",
+    "case_mode": "injected_context_ambiguity",
+    "primary_failure": "schema_validation",
+    "failure_categories": [
+      "semantic_invalid_dag",
+      "entity_resolution_error",
+      "execution_partial_or_failed"
+    ],
+    "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+    "actual_domain_state": null,
+    "planner_call_count": 2,
+    "repair_attempts": 1,
+    "any_planner_timeout": false,
+    "expected_statuses": [
+      "clarification_required",
+      "empty"
+    ],
+    "actual_status": "failed",
+    "verification_status": "not_applicable",
+    "fallback_reason": null,
+    "compile_errors": [
+      "'nodes' must be a non-empty array.",
+      "Node 'n2': arg 'relative_amount' is not allowed for op 'search'.",
+      "Node 'n2': arg 'relative_unit' is not allowed for op 'search'.",
+      "Node 'n2': arg 'relative_direction' is not allowed for op 'search'.",
+      "Invalid 'output_node_id': None not found in nodes.",
+      "Node 'n1' references unknown input node 'FacultyProfile'."
+    ],
+    "uuid_errors": [],
+    "semantic_mismatch_reasons": [
+      "manual_review_required"
+    ],
+    "oracle_detail": "status=failed",
+    "call1_empty_plan_collapse": true,
+    "duration_ms": 8049.55,
+    "stage": "planner"
+  }
+]

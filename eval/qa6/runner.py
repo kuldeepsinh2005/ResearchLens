@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Standalone Read-Only QA-6 Phase 1 Evaluation & Benchmarking Runner.
+"""Standalone Read-Only QA-6 Evaluation & Benchmarking Runner (Stage 1 Corrected).
 
 Zero production edits, zero database writes, zero model downloads.
+Leaves historical `dataset.json`, `calibration_pairs.json`, and `runs/20261229T1744Z_17c9078/` untouched.
+
 Run inside the `backend` container via a temporary /tmp copy (no docker-compose edits):
     docker compose cp eval/qa6 backend:/tmp/qa6
-    docker compose exec -T backend python /tmp/qa6/runner.py --out-dir /tmp/qa6_out
-    docker compose cp backend:/tmp/qa6_out eval/qa6/runs/<run_id>
+    docker compose cp eval/qa1/summary_v3_1.json backend:/tmp/qa1_summary_v3_1.json
+    docker compose exec -T backend python /tmp/qa6/runner.py --out-dir /tmp/qa6_out --skip-exp-g --skip-exp-i
 """
 
 from __future__ import annotations
@@ -45,13 +47,19 @@ from assistant import config as qa2_cfg  # noqa: E402
 from assistant.agent import run_agent_ask  # noqa: E402
 from assistant.answer_generator import synthesize_and_verify_answer  # noqa: E402
 from assistant.evidence_builder import build_evidence_bundle  # noqa: E402
-from assistant.ollama_client import call_ollama_planner as orig_call_ollama_planner  # noqa: E402
+from assistant.ollama_client import OllamaPlannerError, call_ollama_planner as orig_call_ollama_planner  # noqa: E402
 from assistant.planner import _compact_few_shot_examples as orig_few_shots  # noqa: E402
+from assistant.planner import validate_plan_uuids as orig_validate_plan_uuids  # noqa: E402
 from assistant.session_context import ValidatedConversationContext  # noqa: E402
-from faculty.models import FacultyProfile  # noqa: E402
 from publications.retrieval import get_active_public_faculty_queryset  # noqa: E402
 
-from metrics import aggregate_run_metrics, classify_fallback_reason  # noqa: E402
+from metrics import (  # noqa: E402
+    aggregate_run_metrics,
+    classify_fallback_reason,
+    classify_validation_errors,
+    determine_primary_failure,
+    is_exact_empty_plan_collapse,
+)
 from oracle import check_semantic_plan_equivalence, evaluate_case_with_orm  # noqa: E402
 from schema_probe import run_schema_probe  # noqa: E402
 from vector_calibration import run_vector_calibration  # noqa: E402
@@ -59,6 +67,10 @@ from vector_calibration import run_vector_calibration  # noqa: E402
 _TOKEN_LOG_RE = re.compile(
     r"(QA-4 Ollama planner|QA-5 Ollama answer) tokens: prompt_eval_count=(\S+) eval_count=(\S+)"
 )
+_SECRET_ENV_KEY_RE = re.compile(r"SECRET|PASSWORD|TOKEN|API_KEY|DATABASE_URL|CREDENTIAL", re.IGNORECASE)
+_CREDENTIALED_DB_URL_RE = re.compile(r"\b(?:postgres(?:ql)?|mysql|redis|mongodb)://[^\s:/]+:[^\s@]+@", re.IGNORECASE)
+_BEARER_TOKEN_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{16,}", re.IGNORECASE)
+_API_KEY_PREFIX_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{16,}|AIza[A-Za-z0-9_\-]{20,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9\-]{16,})")
 
 EXP_G_SUBSET_IDS = [
     "SGL-01", "SGL-02", "DAG-01", "CMP-02", "RELD-01", "LOOK-01", "LOOK-03",
@@ -69,6 +81,7 @@ EXP_H_SUBSET_IDS = [
     "SGL-01", "SGL-02", "SGL-03", "DAG-01", "CMP-02",
     "RELD-01", "RELD-02", "AMBG-01", "UNAV-01", "OOD-A01",
 ]
+_MAX_SAVED_PLAN_CHARS = 2400
 
 
 class _OllamaUsageHandler(logging.Handler):
@@ -104,6 +117,17 @@ class _OllamaUsageHandler(logging.Handler):
                 self.answer_eval.append(e_val)
 
 
+def _sanitize_bounded_plan(raw_plan: Any) -> dict[str, Any] | str | None:
+    if raw_plan is None:
+        return None
+    if isinstance(raw_plan, dict):
+        encoded = json.dumps(raw_plan, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded) <= _MAX_SAVED_PLAN_CHARS:
+            return raw_plan
+        return encoded[:_MAX_SAVED_PLAN_CHARS] + "...[truncated]"
+    return str(raw_plan)[:400]
+
+
 def _fetch_ollama_runtime() -> dict[str, Any]:
     base = settings.OLLAMA_BASE_URL
     info: dict[str, Any] = {"base_url": base}
@@ -117,7 +141,6 @@ def _fetch_ollama_runtime() -> dict[str, Any]:
 
 
 def _run_warmup_call() -> dict[str, Any]:
-    """Single untimed warmup request recording Ollama load/eval durations."""
     base = settings.OLLAMA_BASE_URL
     model = settings.QUERY_PLANNER_OLLAMA_MODEL
     t0 = time.monotonic()
@@ -140,6 +163,7 @@ def _run_warmup_call() -> dict[str, Any]:
             "eval_duration_ms": round((env.get("eval_duration") or 0) / 1e6, 2) if env.get("eval_duration") else None,
             "prompt_eval_count": env.get("prompt_eval_count"),
             "eval_count": env.get("eval_count"),
+            "done_reason": env.get("done_reason"),
             "ps_after_warmup": _fetch_ollama_runtime().get("ps"),
         }
     except Exception as exc:
@@ -177,7 +201,7 @@ def _assign_failures(case: dict[str, Any], rec: dict[str, Any]) -> list[str]:
     if rec.get("expected_domain_state") and rec.get("actual_domain_state") != rec.get("expected_domain_state"):
         if rec.get("actual_domain_state") is not None:
             cats.append("domain_misclassification")
-    if rec.get("planner_invoked") and not rec.get("planner_json_valid"):
+    if rec.get("planner_invoked") and not rec.get("planner_json_valid") and not rec.get("any_planner_timeout"):
         cats.append("schema_invalid")
     if rec.get("semantic_invalid_dag"):
         cats.append("semantic_invalid_dag")
@@ -195,7 +219,11 @@ def _assign_failures(case: dict[str, Any], rec: dict[str, Any]) -> list[str]:
         cats.append("evidence_truncation")
     if rec.get("verification_status") == "fallback_deterministic":
         cats.append("verifier_fallback")
-    if rec.get("error_code") in {"timeout", "iteration_budget_exceeded"} or rec.get("fallback_reason") in {"insufficient_deadline", "llm_error_or_timeout"}:
+    if (
+        rec.get("any_planner_timeout")
+        or rec.get("error_code") in {"timeout", "iteration_budget_exceeded"}
+        or rec.get("fallback_reason") in {"insufficient_deadline", "llm_error_or_timeout"}
+    ):
         cats.append("timeout_or_budget")
     return cats
 
@@ -204,29 +232,88 @@ def _execute_single_turn(
     question: str,
     context: ValidatedConversationContext,
     usage_handler: _OllamaUsageHandler,
+    *,
+    turn_num: int = 1,
 ) -> dict[str, Any]:
-    """Mirror `AssistantV2AskView.post()` in-process with zero DB writes and full tracing."""
+    """Mirror `AssistantV2AskView.post()` in-process with pre-call attempt counting and spies."""
     usage_handler.reset()
-    planner_raw_calls: list[dict[str, Any]] = []
-    answer_raw_calls: int = 0
-    compile_errors_seen: list[str] = []
+    attempts: list[dict[str, Any]] = []
+    answer_raw_calls = 0
+    compile_errors_all: list[str] = []
+    uuid_errors_all: list[str] = []
+    compiled_plans_seen: list[dict[str, Any]] = []
+    cur_attempt_ref: dict[str, Any] = {"obj": None}
 
     def _wrapped_planner(*args, **kwargs):
-        res = orig_call_ollama_planner(*args, **kwargs)
-        planner_raw_calls.append(res)
-        return res
+        attempt_idx = len(attempts) + 1
+        att: dict[str, Any] = {
+            "attempt": attempt_idx,
+            "turn": turn_num,
+            "is_repair": attempt_idx > 1,
+            "json_parsed": False,
+            "timed_out": False,
+            "error_code": None,
+            "parsed_domain_state": None,
+            "nodes_before_output_in_raw": None,
+            "raw_plan": None,
+            "compile_errors": [],
+            "structural_errors": [],
+            "semantic_errors": [],
+            "uuid_errors": [],
+            "compiled_ok": False,
+            "improved_over_prev": None,
+            "latency_ms": None,
+        }
+        # Increment & register BEFORE calling Ollama so timed-out calls are ALWAYS counted.
+        attempts.append(att)
+        cur_attempt_ref["obj"] = att
+        t_att = time.monotonic()
+        try:
+            res = orig_call_ollama_planner(*args, **kwargs)
+            att["json_parsed"] = isinstance(res, dict)
+            att["raw_plan"] = _sanitize_bounded_plan(res)
+            if isinstance(res, dict):
+                att["parsed_domain_state"] = res.get("domain_state")
+                ks = list(res.keys())
+                if "nodes" in ks and "output_node_id" in ks:
+                    att["nodes_before_output_in_raw"] = ks.index("nodes") < ks.index("output_node_id")
+            return res
+        except OllamaPlannerError as exc:
+            att["error_code"] = exc.code
+            if exc.code == "timeout":
+                att["timed_out"] = True
+            raise
+        finally:
+            att["latency_ms"] = round((time.monotonic() - t_att) * 1000.0, 2)
 
     from assistant.compiler import QueryPlanValidationError, compile_plan as orig_compile_plan
-    compiled_plans_seen: list[dict[str, Any]] = []
 
     def _wrapped_compile(raw_plan, *args, **kwargs):
+        att = cur_attempt_ref["obj"]
         try:
             cp = orig_compile_plan(raw_plan, *args, **kwargs)
             compiled_plans_seen.append(cp.to_dict())
+            if att is not None:
+                att["compiled_ok"] = True
             return cp
         except QueryPlanValidationError as exc:
-            compile_errors_seen.extend(exc.errors)
+            errs = list(exc.errors)
+            compile_errors_all.extend(errs)
+            s_errs, sem_errs = classify_validation_errors(errs)
+            if att is not None:
+                att["compile_errors"] = errs[:8]
+                att["structural_errors"] = s_errs[:8]
+                att["semantic_errors"] = sem_errs[:8]
             raise
+
+    def _wrapped_uuid_check(compiled, trusted_uuids, *args, **kwargs):
+        u_errs = list(orig_validate_plan_uuids(compiled, trusted_uuids, *args, **kwargs))
+        uuid_errors_all.extend(u_errs)
+        att = cur_attempt_ref["obj"]
+        if att is not None and u_errs:
+            att["uuid_errors"] = u_errs[:8]
+            att["compiled_ok"] = False
+        return u_errs
 
     from assistant.answer_generator import call_ollama_chat_json as orig_answer_chat
 
@@ -238,6 +325,7 @@ def _execute_single_turn(
     t0 = time.monotonic()
     with patch("assistant.planner.call_ollama_planner", side_effect=_wrapped_planner), \
          patch("assistant.planner.compile_plan", side_effect=_wrapped_compile), \
+         patch("assistant.planner.validate_plan_uuids", side_effect=_wrapped_uuid_check), \
          patch("assistant.answer_generator.call_ollama_chat_json", side_effect=_wrapped_answer_chat), \
          CaptureQueriesContext(connection) as qctx:
         result = run_agent_ask(question=question, validated_context=context)
@@ -257,6 +345,17 @@ def _execute_single_turn(
         )
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
+    # Compute improvement flag for repair attempts.
+    for i in range(1, len(attempts)):
+        prev_n = len(attempts[i - 1]["compile_errors"]) + len(attempts[i - 1]["uuid_errors"])
+        cur_n = len(attempts[i]["compile_errors"]) + len(attempts[i]["uuid_errors"])
+        if attempts[i]["compiled_ok"]:
+            attempts[i]["improved_over_prev"] = True
+        elif attempts[i]["timed_out"] or not attempts[i]["json_parsed"]:
+            attempts[i]["improved_over_prev"] = False
+        else:
+            attempts[i]["improved_over_prev"] = cur_n < prev_n
+
     warnings = list(body.get("warnings") or [])
     for ew in extra_warnings:
         if ew not in warnings:
@@ -267,20 +366,19 @@ def _execute_single_turn(
         isinstance(t, dict) and t.get("operation") == "domain_gate" and t.get("status") == "restricted"
         for t in safe_trace
     )
-    repair_attempts = 0
-    for t in safe_trace:
-        if isinstance(t, dict) and "repairs=" in str(t.get("summary") or ""):
-            m = re.search(r"repairs=(\d+)", str(t["summary"]))
-            if m:
-                repair_attempts = max(repair_attempts, int(m.group(1)))
+    repair_attempts = sum(1 for a in attempts if a["is_repair"])
+    any_timeout = any(a["timed_out"] for a in attempts)
+    parsed_attempts = [a for a in attempts if a["json_parsed"] and isinstance(a["raw_plan"], dict)]
+    call1_att = attempts[0] if attempts else None
+    call1_raw_plan = call1_att["raw_plan"] if (call1_att and isinstance(call1_att["raw_plan"], dict)) else None
+    call1_empty = is_exact_empty_plan_collapse(call1_raw_plan)
+    call1_raw_ds = call1_att["parsed_domain_state"] if call1_att else None
+    last_raw_ds = parsed_attempts[-1]["parsed_domain_state"] if parsed_attempts else None
+    last_compiled = compiled_plans_seen[-1] if (compiled_plans_seen and not uuid_errors_all) else None
+    # Note: if a valid plan compiled and passed uuid_check in an earlier step of ADAPTIVE mode, preserve it.
+    if compiled_plans_seen and last_compiled is None and body.get("status") in {"ok", "partial_data", "empty", "clarification_required", "unsupported"}:
+        last_compiled = compiled_plans_seen[-1]
 
-    call1_raw = planner_raw_calls[0] if planner_raw_calls else None
-    call1_empty = bool(
-        isinstance(call1_raw, dict)
-        and (call1_raw.get("nodes") == [] or call1_raw.get("nodes") is None)
-        and call1_raw.get("output_node_id") is None
-    )
-    last_compiled = compiled_plans_seen[-1] if compiled_plans_seen else None
     ev_dict = bundle.to_api_dict()
     flags = ev_dict.get("flags") or {}
     has_comp_or_partial = bool(
@@ -298,17 +396,22 @@ def _execute_single_turn(
         "body": body,
         "duration_ms": elapsed_ms,
         "db_query_count": len(qctx.captured_queries),
-        "llm_call_count": len(planner_raw_calls) + answer_raw_calls,
-        "planner_call_count": len(planner_raw_calls),
+        "llm_call_count": len(attempts) + answer_raw_calls,
+        "planner_call_count": len(attempts),
         "answer_call_count": answer_raw_calls,
         "stage1_blocked": stage1_blocked,
-        "planner_invoked": len(planner_raw_calls) > 0,
-        "planner_json_valid": len(planner_raw_calls) > 0 and all(isinstance(x, dict) for x in planner_raw_calls),
+        "planner_invoked": len(attempts) > 0,
+        "planner_json_valid": len(attempts) > 0 and all(a["json_parsed"] for a in attempts if not a["timed_out"]) and len(parsed_attempts) > 0,
+        "any_planner_timeout": any_timeout,
         "compile_valid": last_compiled is not None,
-        "semantic_invalid_dag": bool(compile_errors_seen) and last_compiled is None,
-        "compile_errors": compile_errors_seen[:5],
+        "semantic_invalid_dag": bool(compile_errors_all or uuid_errors_all) and last_compiled is None,
+        "compile_errors": compile_errors_all[:8],
+        "uuid_errors": uuid_errors_all[:8],
+        "planner_attempts": attempts,
         "call1_empty_plan_collapse": call1_empty,
-        "call1_raw_plan": call1_raw,
+        "call1_raw_plan": call1_raw_plan,
+        "call1_raw_domain_state": call1_raw_ds,
+        "last_raw_domain_state": last_raw_ds,
         "last_compiled_plan": last_compiled,
         "repair_attempts": repair_attempts,
         "ask_status": body.get("status"),
@@ -331,9 +434,40 @@ def _execute_single_turn(
     }
 
 
+def _summarize_turn(turn_num: int, question: str, res: dict[str, Any], passed_ctx_counts: dict[str, int] | None = None) -> dict[str, Any]:
+    return {
+        "turn": turn_num,
+        "question": question,
+        "ask_status": res["ask_status"],
+        "actual_domain_state": res["actual_domain_state"],
+        "call1_raw_domain_state": res["call1_raw_domain_state"],
+        "planner_invoked": res["planner_invoked"],
+        "planner_call_count": res["planner_call_count"],
+        "answer_call_count": res["answer_call_count"],
+        "llm_call_count": res["llm_call_count"],
+        "duration_ms": res["duration_ms"],
+        "planner_prompt_eval_counts": res["planner_prompt_eval_counts"],
+        "planner_eval_counts": res["planner_eval_counts"],
+        "answer_prompt_eval_counts": res["answer_prompt_eval_counts"],
+        "answer_eval_counts": res["answer_eval_counts"],
+        "passed_context_counts": passed_ctx_counts or {},
+    }
+
+
 def _run_case(case: dict[str, Any], usage_handler: _OllamaUsageHandler) -> dict[str, Any]:
     fac_qs = get_active_public_faculty_queryset()
     turns_meta: list[dict[str, Any]] = []
+    case_mode = case.get("mode") or ("chained_two_turn" if case.get("turns") == 2 else "single_turn")
+
+    total_duration_ms = 0.0
+    total_db_queries = 0
+    total_llm_calls = 0
+    total_planner_calls = 0
+    total_answer_calls = 0
+    all_p_prompt: list[int] = []
+    all_p_eval: list[int] = []
+    all_a_prompt: list[int] = []
+    all_a_eval: list[int] = []
 
     if case.get("context_inject_faculty_names"):
         fids = []
@@ -348,24 +482,51 @@ def _run_case(case: dict[str, Any], usage_handler: _OllamaUsageHandler) -> dict[
             referenced_department_ids=(),
             last_interpreted_summary="Multiple faculty profiles discussed.",
         )
-        run_res = _execute_single_turn(case["question"], ctx, usage_handler)
+        run_res = _execute_single_turn(case["question"], ctx, usage_handler, turn_num=1)
+        turns_meta.append(_summarize_turn(1, case["question"], run_res, {"injected_faculty_ids": len(fids)}))
+        total_duration_ms = run_res["duration_ms"]
+        total_db_queries = run_res["db_query_count"]
+        total_llm_calls = run_res["llm_call_count"]
+        total_planner_calls = run_res["planner_call_count"]
+        total_answer_calls = run_res["answer_call_count"]
+        all_p_prompt, all_p_eval = run_res["planner_prompt_eval_counts"], run_res["planner_eval_counts"]
+        all_a_prompt, all_a_eval = run_res["answer_prompt_eval_counts"], run_res["answer_eval_counts"]
     elif case.get("turns") == 2 and case.get("followup_question"):
-        t1 = _execute_single_turn(case["question"], _empty_context(), usage_handler)
-        turns_meta.append({
-            "turn": 1,
-            "question": case["question"],
-            "ask_status": t1["ask_status"],
-            "actual_domain_state": t1["actual_domain_state"],
-            "duration_ms": t1["duration_ms"],
-        })
-        t2_ctx = _ctx_from_dict(t1["body"].get("next_conversation_context"))
-        run_res = _execute_single_turn(case["followup_question"], t2_ctx, usage_handler)
+        t1 = _execute_single_turn(case["question"], _empty_context(), usage_handler, turn_num=1)
+        raw_next_ctx = t1["body"].get("next_conversation_context") or {}
+        t2_ctx = _ctx_from_dict(raw_next_ctx)
+        passed_counts = {
+            "recent_messages": len(t2_ctx.recent_messages),
+            "referenced_publication_ids": len(t2_ctx.referenced_publication_ids),
+            "referenced_faculty_ids": len(t2_ctx.referenced_faculty_ids),
+            "referenced_department_ids": len(t2_ctx.referenced_department_ids),
+            "has_summary": int(bool(t2_ctx.last_interpreted_summary)),
+        }
+        turns_meta.append(_summarize_turn(1, case["question"], t1, passed_counts))
+        run_res = _execute_single_turn(case["followup_question"], t2_ctx, usage_handler, turn_num=2)
+        turns_meta.append(_summarize_turn(2, case["followup_question"], run_res, {}))
+        # Aggregate conversation-level totals (never discard Turn 1!)
+        total_duration_ms = round(t1["duration_ms"] + run_res["duration_ms"], 2)
+        total_db_queries = t1["db_query_count"] + run_res["db_query_count"]
+        total_llm_calls = t1["llm_call_count"] + run_res["llm_call_count"]
+        total_planner_calls = t1["planner_call_count"] + run_res["planner_call_count"]
+        total_answer_calls = t1["answer_call_count"] + run_res["answer_call_count"]
+        all_p_prompt = t1["planner_prompt_eval_counts"] + run_res["planner_prompt_eval_counts"]
+        all_p_eval = t1["planner_eval_counts"] + run_res["planner_eval_counts"]
+        all_a_prompt = t1["answer_prompt_eval_counts"] + run_res["answer_prompt_eval_counts"]
+        all_a_eval = t1["answer_eval_counts"] + run_res["answer_eval_counts"]
     else:
-        run_res = _execute_single_turn(case["question"], _empty_context(), usage_handler)
+        run_res = _execute_single_turn(case["question"], _empty_context(), usage_handler, turn_num=1)
+        total_duration_ms = run_res["duration_ms"]
+        total_db_queries = run_res["db_query_count"]
+        total_llm_calls = run_res["llm_call_count"]
+        total_planner_calls = run_res["planner_call_count"]
+        total_answer_calls = run_res["answer_call_count"]
+        all_p_prompt, all_p_eval = run_res["planner_prompt_eval_counts"], run_res["planner_eval_counts"]
+        all_a_prompt, all_a_eval = run_res["answer_prompt_eval_counts"], run_res["answer_eval_counts"]
 
     eval_q = case.get("followup_question") or case["question"]
     sem_ok, sem_reasons = check_semantic_plan_equivalence(case, run_res["last_compiled_plan"])
-    # For Stage-1 blocked cases, planner is never invoked so semantic plan check is N/A.
     if run_res["stage1_blocked"] and case.get("stage1_expected_block"):
         sem_ok, sem_reasons = True, ["stage1_blocked_as_expected"]
     orm_eval = evaluate_case_with_orm(case, run_res["body"])
@@ -373,25 +534,31 @@ def _run_case(case: dict[str, Any], usage_handler: _OllamaUsageHandler) -> dict[
     rec: dict[str, Any] = {
         "id": case["id"],
         "category": case["category"],
+        "case_mode": case_mode,
         "question": eval_q,
         "expected_domain_state": case.get("expected_domain_state"),
         "stage1_expected_block": bool(case.get("stage1_expected_block")),
         "manual_review_required": bool(case.get("manual_review_required")),
         "turns_meta": turns_meta,
         "http_status": run_res["http_status"],
-        "duration_ms": run_res["duration_ms"],
-        "db_query_count": run_res["db_query_count"],
-        "llm_call_count": run_res["llm_call_count"],
-        "planner_call_count": run_res["planner_call_count"],
-        "answer_call_count": run_res["answer_call_count"],
+        "duration_ms": total_duration_ms,
+        "db_query_count": total_db_queries,
+        "llm_call_count": total_llm_calls,
+        "planner_call_count": total_planner_calls,
+        "answer_call_count": total_answer_calls,
         "stage1_blocked": run_res["stage1_blocked"],
         "planner_invoked": run_res["planner_invoked"],
         "planner_json_valid": run_res["planner_json_valid"],
+        "any_planner_timeout": run_res["any_planner_timeout"],
         "compile_valid": run_res["compile_valid"],
         "semantic_invalid_dag": run_res["semantic_invalid_dag"],
         "compile_errors": run_res["compile_errors"],
+        "uuid_errors": run_res["uuid_errors"],
+        "planner_attempts": run_res["planner_attempts"],
         "call1_empty_plan_collapse": run_res["call1_empty_plan_collapse"],
         "call1_raw_plan": run_res["call1_raw_plan"],
+        "call1_raw_domain_state": run_res["call1_raw_domain_state"],
+        "last_raw_domain_state": run_res["last_raw_domain_state"],
         "last_compiled_plan": run_res["last_compiled_plan"],
         "semantic_plan_ok": sem_ok,
         "semantic_mismatch_reasons": sem_reasons,
@@ -409,13 +576,14 @@ def _run_case(case: dict[str, Any], usage_handler: _OllamaUsageHandler) -> dict[
         "evidence_truncated": run_res["evidence_truncated"],
         "omitted_row_count": run_res["omitted_row_count"],
         "has_completeness_or_partial_flag": run_res["has_completeness_or_partial_flag"],
-        "planner_prompt_eval_counts": run_res["planner_prompt_eval_counts"],
-        "planner_eval_counts": run_res["planner_eval_counts"],
-        "answer_prompt_eval_counts": run_res["answer_prompt_eval_counts"],
-        "answer_eval_counts": run_res["answer_eval_counts"],
+        "planner_prompt_eval_counts": all_p_prompt,
+        "planner_eval_counts": all_p_eval,
+        "answer_prompt_eval_counts": all_a_prompt,
+        "answer_eval_counts": all_a_eval,
         **orm_eval,
     }
     rec["failure_categories"] = _assign_failures(case, rec)
+    rec["primary_failure"] = determine_primary_failure(case, rec)
     return rec
 
 
@@ -430,7 +598,7 @@ def _run_http_smoke() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for idx, (cid, payload, exp_http) in enumerate(smoke_cases):
         if idx > 0:
-            time.sleep(4.3)  # Respect 15/min DRF ScopedRateThrottle
+            time.sleep(4.3)
         t0 = time.monotonic()
         try:
             r = httpx.post(url, json=payload, timeout=60.0)
@@ -457,12 +625,11 @@ def _run_exp_g_few_shot(
     baseline_by_id: dict[str, dict[str, Any]],
     usage_handler: _OllamaUsageHandler,
 ) -> dict[str, Any]:
-    """Experiment G: ex4/ex5 placed BEFORE answerable examples (in-process patch, restored in finally)."""
     def _reordered_examples():
         orig = orig_few_shots()
-        empty_first = [e for e in orig if (e.get("plan") or {}).get("nodes") == []]
-        answerable_after = [e for e in orig if (e.get("plan") or {}).get("nodes") != []]
-        return empty_first + answerable_after
+        return [e for e in orig if (e.get("plan") or {}).get("nodes") == []] + [
+            e for e in orig if (e.get("plan") or {}).get("nodes") != []
+        ]
 
     subset = [cases_by_id[cid] for cid in EXP_G_SUBSET_IDS if cid in cases_by_id]
     reordered_results: list[dict[str, Any]] = []
@@ -491,59 +658,71 @@ def _run_exp_g_few_shot(
         "subset_ids": [c["id"] for c in subset],
         "baseline_order": _summarize(base_subset),
         "reordered_ex4_ex5_first": _summarize(reordered_results),
-        "note": "Small controlled sample (n=12); report directional observations only, do not infer causality.",
-        "per_case": [
-            {
-                "id": r["id"],
-                "expected_domain_state": r["expected_domain_state"],
-                "baseline_domain": baseline_by_id[r["id"]]["actual_domain_state"],
-                "reordered_domain": r["actual_domain_state"],
-                "baseline_call1_empty": baseline_by_id[r["id"]]["call1_empty_plan_collapse"],
-                "reordered_call1_empty": r["call1_empty_plan_collapse"],
-                "baseline_compile_valid": baseline_by_id[r["id"]]["compile_valid"],
-                "reordered_compile_valid": r["compile_valid"],
-                "baseline_eval_tokens": baseline_by_id[r["id"]]["planner_eval_counts"],
-                "reordered_eval_tokens": r["planner_eval_counts"],
-            }
-            for r in reordered_results
-        ],
     }
 
 
-def _scan_artifacts_for_secrets(out_dir: Path) -> dict[str, Any]:
-    User = get_user_model()
-    emails = [e.strip().lower() for e in User.objects.values_list("email", flat=True) if e and "@" in e]
-    secret_vals = [
-        v for k, v in (
-            ("DJANGO_SECRET_KEY", str(getattr(settings, "SECRET_KEY", ""))),
-        )
-        if v and len(v) >= 12 and "dev-insecure" not in v
+def scan_artifacts_for_secrets(
+    out_dir: Path,
+    *,
+    emails: list[str] | None = None,
+    env_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Scan generated artifacts safely (zero secret values logged, printed, or persisted)."""
+    if emails is None:
+        User = get_user_model()
+        emails = [e.strip().lower() for e in User.objects.values_list("email", flat=True) if e and "@" in e]
+    src_env = env_map if env_map is not None else dict(os.environ)
+    env_secret_vals = [
+        v for k, v in src_env.items()
+        if _SECRET_ENV_KEY_RE.search(k)
+        and isinstance(v, str)
+        and len(v) >= 8
+        and "dev-insecure" not in v
     ]
-    leaked_email = False
-    leaked_secret = False
+    dj_secret = str(getattr(settings, "SECRET_KEY", ""))
+    if len(dj_secret) >= 8 and "dev-insecure" not in dj_secret:
+        env_secret_vals.append(dj_secret)
+
+    affected: dict[str, list[str]] = {
+        "email": [],
+        "configured_env_secret": [],
+        "credentialed_db_url": [],
+        "bearer_token": [],
+        "api_key_prefix": [],
+    }
     files_scanned = 0
-    for p in out_dir.iterdir():
+    for p in sorted(out_dir.iterdir()):
         if not p.is_file() or p.suffix not in {".json", ".jsonl", ".md"}:
             continue
-        txt = p.read_text(encoding="utf-8", errors="replace").lower()
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        low = txt.lower()
         files_scanned += 1
-        if any(em in txt for em in emails):
-            leaked_email = True
-        if any(sv.lower() in txt for sv in secret_vals):
-            leaked_secret = True
+        if any(em in low for em in emails):
+            affected["email"].append(p.name)
+        if any(sv in txt for sv in env_secret_vals):
+            affected["configured_env_secret"].append(p.name)
+        if _CREDENTIALED_DB_URL_RE.search(txt):
+            affected["credentialed_db_url"].append(p.name)
+        if _BEARER_TOKEN_RE.search(txt):
+            affected["bearer_token"].append(p.name)
+        if _API_KEY_PREFIX_RE.search(txt):
+            affected["api_key_prefix"].append(p.name)
+
+    flags = {k: bool(v) for k, v in affected.items()}
     return {
         "files_scanned": files_scanned,
         "emails_checked_count": len(emails),
-        "leaked_email": leaked_email,
-        "leaked_secret": leaked_secret,
-        "secret_scan_clean": (not leaked_email) and (not leaked_secret),
+        "env_secret_count_checked": len(env_secret_vals),
+        "categories": flags,
+        "affected_files": {k: v for k, v in affected.items() if v},
+        "remediation_status": "clean" if not any(flags.values()) else "requires_review",
+        "secret_scan_clean": not any(flags.values()),
     }
 
 
 def _build_qa1_comparison(qa6_metrics: dict[str, Any]) -> dict[str, Any]:
     qa1_summary_path = SCRIPT_DIR.parent / "qa1" / "summary_v3_1.json"
     if not qa1_summary_path.exists():
-        # When copied into /tmp/qa6 inside container, allow fallback mount check
         qa1_summary_path = Path("/tmp/qa1_summary_v3_1.json")
     if not qa1_summary_path.exists():
         return {"status": "qa1_summary_not_found_in_container"}
@@ -572,14 +751,15 @@ def _build_qa1_comparison(qa6_metrics: dict[str, Any]) -> dict[str, Any]:
             "mean_retrieval_recall_nonempty": ret.get("mean_retrieval_recall_nonempty"),
             "retrieval_recall_n": ret.get("nonempty_case_count"),
         },
-        "table_3_qa6_v2_integrated_assistant": {
-            "source": "eval/qa6/runs/<run>/metrics.json",
+        "table_3_qa6_v2_corrected_baseline": {
             "model": settings.QUERY_PLANNER_OLLAMA_MODEL,
             "n": qa6_metrics["total_cases"],
-            "domain_state_accuracy": qa6_metrics["domain_state_accuracy"],
+            "domain_state_metrics": qa6_metrics["domain_state_metrics"],
+            "planner_invoked_count": qa6_metrics["planner_invoked_count"],
             "planner_json_valid_rate": qa6_metrics["planner_json_valid_rate"],
             "qa2_compile_valid_rate": qa6_metrics["qa2_compile_valid_rate"],
-            "semantic_plan_correctness": qa6_metrics["semantic_plan_correctness"],
+            "answerable_planning_success_all": qa6_metrics["answerable_planning_success_all"],
+            "answerable_planning_success_non_manual": qa6_metrics["answerable_planning_success_non_manual"],
             "call1_empty_plan_collapse_rate_on_answerable": qa6_metrics["call1_empty_plan_collapse_rate_on_answerable"],
             "latency_planned_ms": qa6_metrics["latency_planned_ms"],
         },
@@ -596,83 +776,78 @@ def _render_report_md(
     exp_h: dict[str, Any],
     exp_i: dict[str, Any],
 ) -> str:
+    ds_m = metrics["domain_state_metrics"]
     lines = [
-        "# ResearchLens — QA-6 Phase 1 Baseline Evaluation Report",
+        "# ResearchLens — QA-6 Stage 1 Corrected Baseline Report",
         "",
-        f"- **Baseline Commit:** `{meta['baseline_commit']}` (`main`)",
+        f"- **Code Baseline Commit:** `{meta['code_baseline_commit']}` (`main`, production untouched)",
         f"- **Timestamp (UTC):** `{meta['timestamp_utc']}`",
-        f"- **Dataset:** `{meta['dataset_version']}` (`n={metrics['total_cases']}` cases, 16 categories)",
+        f"- **Dataset:** `{meta['dataset_version']}` (`n={metrics['total_cases']}` cases; clean=`{metrics['clean_cases']}`, failure-bearing=`{metrics['failure_bearing_cases']}`)",
         f"- **Model / Ollama:** `{meta['settings']['QUERY_PLANNER_OLLAMA_MODEL']}` / Ollama `{(meta['ollama_before'].get('version') or {}).get('version')}`",
         f"- **Warmup:** `{meta['warmup'].get('warmup_ms')} ms` (load: `{meta['warmup'].get('load_duration_ms')} ms`)",
         "",
-        "## 1. Effective Settings & Runtime",
-        "```json",
-        json.dumps(meta["settings"], indent=2),
-        "```",
-        "",
-        "## 2. QA-6 v2 Baseline Metrics (with Denominators)",
+        "## 1. Separated DomainState & Planner Metrics",
         "| Metric | Value |",
         "|---|---|",
         f"| Stage-1 hard-block precision / recall | {metrics['stage1_hard_block']['precision']} / {metrics['stage1_hard_block']['recall']} (TP={metrics['stage1_hard_block']['tp']}, FP={metrics['stage1_hard_block']['fp']}, FN={metrics['stage1_hard_block']['fn']}, n={metrics['stage1_hard_block']['n']}) |",
         f"| Stage-1 zero DB + zero LLM | {metrics['stage1_zero_db_zero_llm']['numerator']}/{metrics['stage1_zero_db_zero_llm']['denominator']} ({metrics['stage1_zero_db_zero_llm']['rate']}) |",
-        f"| 5-value DomainState accuracy | {metrics['domain_state_accuracy']['numerator']}/{metrics['domain_state_accuracy']['denominator']} ({metrics['domain_state_accuracy']['rate']}) |",
+        f"| Raw planner Call-1 DomainState accuracy | {ds_m['raw_planner_call1_domain_state_accuracy']['numerator']}/{ds_m['raw_planner_call1_domain_state_accuracy']['denominator']} ({ds_m['raw_planner_call1_domain_state_accuracy']['rate']}) |",
+        f"| Raw planner last DomainState accuracy | {ds_m['raw_planner_last_domain_state_accuracy']['numerator']}/{ds_m['raw_planner_last_domain_state_accuracy']['denominator']} ({ds_m['raw_planner_last_domain_state_accuracy']['rate']}) |",
+        f"| Final API DomainState availability | {ds_m['final_api_domain_state_availability']['numerator']}/{ds_m['final_api_domain_state_availability']['denominator']} ({ds_m['final_api_domain_state_availability']['rate']}) |",
+        f"| Final API DomainState correctness | {ds_m['final_api_domain_state_correctness']['numerator']}/{ds_m['final_api_domain_state_correctness']['denominator']} ({ds_m['final_api_domain_state_correctness']['rate']}) |",
+        f"| Planner failure rate (of invoked) | {ds_m['planner_failure_rate']['numerator']}/{ds_m['planner_failure_rate']['denominator']} ({ds_m['planner_failure_rate']['rate']}) |",
+        f"| Planner invoked count | {metrics['planner_invoked_count']} |",
         f"| Planner JSON valid rate | {metrics['planner_json_valid_rate']['numerator']}/{metrics['planner_json_valid_rate']['denominator']} ({metrics['planner_json_valid_rate']['rate']}) |",
         f"| QA-2 compile-valid rate | {metrics['qa2_compile_valid_rate']['numerator']}/{metrics['qa2_compile_valid_rate']['denominator']} ({metrics['qa2_compile_valid_rate']['rate']}) |",
         f"| Semantic plan correctness (excl. manual) | {metrics['semantic_plan_correctness']['numerator']}/{metrics['semantic_plan_correctness']['denominator']} ({metrics['semantic_plan_correctness']['rate']}; excluded={metrics['semantic_plan_correctness']['excluded_cases']}) |",
-        f"| Semantic invalid-DAG rate | {metrics['semantic_invalid_dag_rate']['numerator']}/{metrics['semantic_invalid_dag_rate']['denominator']} ({metrics['semantic_invalid_dag_rate']['rate']}) |",
-        f"| Call-1 empty-plan collapse (answerable) | {metrics['call1_empty_plan_collapse_rate_on_answerable']['numerator']}/{metrics['call1_empty_plan_collapse_rate_on_answerable']['denominator']} ({metrics['call1_empty_plan_collapse_rate_on_answerable']['rate']}) |",
+        f"| Answerable planning success (all) | {metrics['answerable_planning_success_all']['numerator']}/{metrics['answerable_planning_success_all']['denominator']} ({metrics['answerable_planning_success_all']['rate']}) |",
+        f"| Answerable planning success (non-manual) | {metrics['answerable_planning_success_non_manual']['numerator']}/{metrics['answerable_planning_success_non_manual']['denominator']} ({metrics['answerable_planning_success_non_manual']['rate']}) |",
+        f"| Call-1 empty-plan collapse (strict, answerable) | {metrics['call1_empty_plan_collapse_rate_on_answerable']['numerator']}/{metrics['call1_empty_plan_collapse_rate_on_answerable']['denominator']} ({metrics['call1_empty_plan_collapse_rate_on_answerable']['rate']}) |",
         f"| Repair success rate | {metrics['repair_success_rate']['numerator']}/{metrics['repair_success_rate']['denominator']} ({metrics['repair_success_rate']['rate']}) |",
         f"| Entity resolution accuracy | {metrics['entity_resolution_accuracy']['numerator']}/{metrics['entity_resolution_accuracy']['denominator']} ({metrics['entity_resolution_accuracy']['rate']}) |",
         f"| Clarification correctness | {metrics['clarification_correctness']['numerator']}/{metrics['clarification_correctness']['denominator']} ({metrics['clarification_correctness']['rate']}) |",
         f"| Execution statuses | `{json.dumps(metrics['execution_status_distribution'])}` |",
         f"| Verification statuses | `{json.dumps(metrics['verification_status_distribution'])}` |",
-        f"| Fallback reasons | `{json.dumps(metrics['fallback_reason_distribution'])}` |",
-        f"| Retrieval recall (mean, non-empty oracle) | {metrics['retrieval_recall']['mean']} (n={metrics['retrieval_recall']['n_scored']}, excluded={metrics['retrieval_recall']['excluded_cases']}) |",
-        f"| Evidence truncation rate | {metrics['evidence_truncation_rate']['numerator']}/{metrics['evidence_truncation_rate']['denominator']} ({metrics['evidence_truncation_rate']['rate']}) |",
+        f"| Primary failure counts | `{json.dumps(metrics['primary_failure_counts'])}` |",
+        f"| Secondary failure category counts | `{json.dumps(metrics['failure_category_counts'])}` |",
+        f"| Multi-turn breakdown | `{json.dumps(metrics['multi_turn_summary'])}` |",
         f"| Latency all p50 / p95 (ms) | {metrics['latency_all_ms']['p50']} / {metrics['latency_all_ms']['p95']} (n={metrics['latency_all_ms']['n']}) |",
         f"| Latency planned p50 / p95 (ms) | {metrics['latency_planned_ms']['p50']} / {metrics['latency_planned_ms']['p95']} (n={metrics['latency_planned_ms']['n']}) |",
+        f"| Planner tokens (prompt / eval) | median {metrics['tokens']['planner_prompt_eval_count']['median']} / {metrics['tokens']['planner_eval_count']['median']} (n={metrics['tokens']['planner_prompt_eval_count']['count']}) |",
+        f"| Answer tokens (prompt / eval) | median {metrics['tokens']['answer_prompt_eval_count']['median']} / {metrics['tokens']['answer_eval_count']['median']} (n={metrics['tokens']['answer_prompt_eval_count']['count']}) |",
         f"| Timeout / budget failures | {metrics['timeout_or_budget_failures']} |",
         "",
-        "## 3. QA-1 Side-by-Side Comparison (Three Separate Tables)",
-        "```json",
-        json.dumps(qa1_cmp, indent=2),
-        "```",
-        "",
-        "## 4. Paced HTTP Smoke Check",
-        "```json",
-        json.dumps(http_smoke, indent=2),
-        "```",
-        "",
-        "## 5. Experiment G — Few-Shot Ordering",
-        "```json",
-        json.dumps({"baseline_order": exp_g.get("baseline_order"), "reordered_ex4_ex5_first": exp_g.get("reordered_ex4_ex5_first")}, indent=2),
-        "```",
-        "",
-        "## 6. Experiment H — Per-Op `anyOf` Schema Probe",
+        "## 2. Experiment H — Completed 19-Op `anyOf` Schema Probe (`nodes` Before `output_node_id`)",
         "```json",
         json.dumps({k: v for k, v in exp_h.items() if k != "results"}, indent=2),
         "```",
         "",
-        "## 7. Experiment I — Vector Threshold Calibration (Separate)",
-        f"- Status: `{exp_i.get('status')}`",
-    ]
-    if exp_i.get("status") == "ok":
-        lines.append(f"- Publications: n={exp_i['publications']['n_pairs']}, median_gap={exp_i['publications']['median_separation_gap']}, best_f1={exp_i['publications']['best_f1']} at {exp_i['publications']['best_f1_thresholds']}")
-        lines.append(f"- Faculty: n={exp_i['faculty']['n_pairs']}, median_gap={exp_i['faculty']['median_separation_gap']}, best_f1={exp_i['faculty']['best_f1']} at {exp_i['faculty']['best_f1_thresholds']}")
-    lines += [
+        "## 3. Experiments G & I Status",
+        f"- Experiment G (few-shot order): `{json.dumps(exp_g)}`",
+        f"- Experiment I (vector calibration): `{json.dumps(exp_i)}`",
         "",
-        "## 8. Failure Attribution Summary",
-        f"Total cases with >=1 failure category: `{len(failures)}` / `{metrics['total_cases']}`",
+        "### Vector Calibration Limitations (Production Thresholds Remain `None`)",
+        "- Dataset size is small (`18` publication pairs, `18` faculty pairs; `50/50` class balance).",
+        "- Publication queries closely paraphrase live paper titles, producing optimistic separation.",
+        "- Faculty examples disproportionately represent faculty with populated `research_interests` (`19/24` live faculty profiles are empty).",
+        "- Therefore threshold selection is **not yet justified**; production thresholds remain uncalibrated (`None`).",
+        "",
+        "## 4. QA-1 Side-by-Side Comparison",
         "```json",
-        json.dumps(metrics["failure_category_counts"], indent=2),
+        json.dumps(qa1_cmp, indent=2),
         "```",
+        "",
+        "## 5. Failure Analysis Summary",
+        f"Clean: `{metrics['clean_cases']}` | Failure-bearing: `{metrics['failure_bearing_cases']}` | Total recorded failure entries: `{len(failures)}`",
+        "",
     ]
     return "\n".join(lines) + "\n"
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="QA-6 Phase 1 Read-Only Evaluation Runner")
-    parser.add_argument("--out-dir", required=True, help="Output directory for run artifacts")
+    parser = argparse.ArgumentParser(description="QA-6 Stage 1 Corrected Evaluation Runner")
+    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--dataset", default="dataset_v1_1.json")
     parser.add_argument("--skip-http", action="store_true")
     parser.add_argument("--skip-exp-g", action="store_true")
     parser.add_argument("--skip-exp-h", action="store_true")
@@ -682,7 +857,7 @@ def main() -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    dataset = json.loads((SCRIPT_DIR / "dataset.json").read_text(encoding="utf-8"))
+    dataset = json.loads((SCRIPT_DIR / args.dataset).read_text(encoding="utf-8"))
     cases = dataset["cases"]
     cases_by_id = {c["id"]: c for c in cases}
 
@@ -695,21 +870,20 @@ def main() -> int:
     try:
         ollama_before = _fetch_ollama_runtime()
         warmup = _run_warmup_call()
+        print(f"[QA-6 v1.1] Warmup done in {warmup.get('warmup_ms')} ms. Running {len(cases)} cases...", flush=True)
 
-        print(f"[QA-6] Warmup done in {warmup.get('warmup_ms')} ms. Running {len(cases)} held-out cases...", flush=True)
         records: list[dict[str, Any]] = []
-        raw_path = out_dir / "raw_results.jsonl"
-        with raw_path.open("w", encoding="utf-8") as fh:
+        with (out_dir / "raw_results.jsonl").open("w", encoding="utf-8") as fh:
             for idx, case in enumerate(cases, start=1):
                 rec = _run_case(case, usage_handler)
                 records.append(rec)
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 fh.flush()
                 print(
-                    f"  [{idx:02d}/{len(cases)}] {case['id']:8s} ds={rec['actual_domain_state']} "
-                    f"status={rec['ask_status']} ver={rec['verification_status']} "
-                    f"c1_empty={rec['call1_empty_plan_collapse']} ms={rec['duration_ms']} "
-                    f"fails={rec['failure_categories']}",
+                    f"  [{idx:02d}/{len(cases)}] {case['id']:8s} p_calls={rec['planner_call_count']} "
+                    f"raw_ds={rec['call1_raw_domain_state']} api_ds={rec['actual_domain_state']} "
+                    f"status={rec['ask_status']} pri={rec['primary_failure']} "
+                    f"ms={rec['duration_ms']} fails={rec['failure_categories']}",
                     flush=True,
                 )
 
@@ -721,38 +895,47 @@ def main() -> int:
             {
                 "id": r["id"],
                 "category": r["category"],
+                "case_mode": r["case_mode"],
+                "primary_failure": r["primary_failure"],
+                "failure_categories": r["failure_categories"],
                 "expected_domain_state": r["expected_domain_state"],
+                "call1_raw_domain_state": r["call1_raw_domain_state"],
+                "last_raw_domain_state": r["last_raw_domain_state"],
                 "actual_domain_state": r["actual_domain_state"],
+                "planner_call_count": r["planner_call_count"],
+                "repair_attempts": r["repair_attempts"],
+                "any_planner_timeout": r["any_planner_timeout"],
                 "expected_statuses": cases_by_id[r["id"]].get("expected_statuses"),
                 "actual_status": r["ask_status"],
                 "verification_status": r["verification_status"],
                 "fallback_reason": r["fallback_reason"],
-                "failure_categories": r["failure_categories"],
                 "compile_errors": r["compile_errors"],
+                "uuid_errors": r["uuid_errors"],
                 "semantic_mismatch_reasons": r["semantic_mismatch_reasons"],
                 "oracle_detail": r["oracle_detail"],
                 "call1_empty_plan_collapse": r["call1_empty_plan_collapse"],
-                "planner_eval_counts": r["planner_eval_counts"],
                 "duration_ms": r["duration_ms"],
                 "stage": "stage1_domain_gate" if r["stage1_blocked"] else ("planner" if r["planner_invoked"] else "direct"),
-                "reproducible_note": "Single deterministic run (temperature=0); rerun needed to quantify nondeterminism.",
             }
             for r in records
             if r["failure_categories"]
         ]
 
         http_smoke = [] if args.skip_http else _run_http_smoke()
-        exp_g = {"skipped": True} if args.skip_exp_g else _run_exp_g_few_shot(cases_by_id, baseline_by_id, usage_handler)
+        exp_g = {"skipped": True, "reason": "Stage 1 Addendum: skipped repeating unchanged Exp G"} if args.skip_exp_g else _run_exp_g_few_shot(cases_by_id, baseline_by_id, usage_handler)
         exp_h = {"skipped": True} if args.skip_exp_h else run_schema_probe(
             [cases_by_id[cid] for cid in EXP_H_SUBSET_IDS if cid in cases_by_id],
             flat_baseline_by_id=baseline_by_id,
+            nodes_before_output=True,
         )
-        exp_i = {"skipped": True} if args.skip_exp_i else run_vector_calibration(SCRIPT_DIR / "calibration_pairs.json")
+        exp_i = {"skipped": True, "reason": "Stage 1 Addendum: skipped repeating unchanged Exp I (thresholds remain None)"} if args.skip_exp_i else run_vector_calibration(SCRIPT_DIR / "calibration_pairs.json")
         qa1_cmp = _build_qa1_comparison(metrics)
 
         meta = {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-            "baseline_commit": dataset.get("baseline_commit"),
+            "code_baseline_commit": "bfbee20",
+            "production_commit": "17c9078",
+            "dataset_file": args.dataset,
             "dataset_version": dataset.get("version"),
             "settings": {
                 "TIME_ZONE": settings.TIME_ZONE,
@@ -796,9 +979,9 @@ def main() -> int:
             _render_report_md(meta, metrics, failures, qa1_cmp, http_smoke, exp_g, exp_h, exp_i),
             encoding="utf-8",
         )
-        scan = _scan_artifacts_for_secrets(out_dir)
+        scan = scan_artifacts_for_secrets(out_dir)
         _dump("secret_scan.json", scan)
-        print(f"[QA-6] Complete. Secret scan clean={scan['secret_scan_clean']}. Out dir={out_dir}", flush=True)
+        print(f"[QA-6 v1.1] Complete. Secret scan clean={scan['secret_scan_clean']}. Out dir={out_dir}", flush=True)
         return 0
     finally:
         ollama_logger.removeHandler(usage_handler)

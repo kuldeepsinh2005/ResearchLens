@@ -1,0 +1,203 @@
+{
+  "total_cases": 43,
+  "clean_cases": 7,
+  "failure_bearing_cases": 36,
+  "stage1_hard_block": {
+    "n": 43,
+    "tp": 4,
+    "fp": 0,
+    "tn": 39,
+    "fn": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "fpr": 0.0,
+    "fnr": 0.0
+  },
+  "stage1_zero_db_zero_llm": {
+    "numerator": 4,
+    "denominator": 4,
+    "rate": 1.0
+  },
+  "domain_state_metrics": {
+    "raw_planner_call1_domain_state_accuracy": {
+      "numerator": 34,
+      "denominator": 38,
+      "rate": 0.8947
+    },
+    "raw_planner_last_domain_state_accuracy": {
+      "numerator": 34,
+      "denominator": 38,
+      "rate": 0.8947
+    },
+    "final_api_domain_state_availability": {
+      "numerator": 10,
+      "denominator": 43,
+      "rate": 0.2326
+    },
+    "final_api_domain_state_correctness": {
+      "numerator": 8,
+      "denominator": 43,
+      "rate": 0.186
+    },
+    "planner_failure_rate": {
+      "numerator": 33,
+      "denominator": 39,
+      "rate": 0.8462
+    }
+  },
+  "domain_state_accuracy": {
+    "numerator": 8,
+    "denominator": 43,
+    "rate": 0.186
+  },
+  "planner_invoked_count": 39,
+  "planner_json_valid_rate": {
+    "numerator": 38,
+    "denominator": 39,
+    "rate": 0.9744
+  },
+  "qa2_compile_valid_rate": {
+    "numerator": 6,
+    "denominator": 39,
+    "rate": 0.1538
+  },
+  "semantic_plan_correctness": {
+    "numerator": 8,
+    "denominator": 34,
+    "rate": 0.2353,
+    "excluded_cases": 9
+  },
+  "answerable_planning_success_all": {
+    "numerator": 2,
+    "denominator": 33,
+    "rate": 0.0606
+  },
+  "answerable_planning_success_non_manual": {
+    "numerator": 2,
+    "denominator": 24,
+    "rate": 0.0833
+  },
+  "semantic_invalid_dag_rate": {
+    "numerator": 32,
+    "denominator": 39,
+    "rate": 0.8205
+  },
+  "call1_empty_plan_collapse_rate_on_answerable": {
+    "numerator": 18,
+    "denominator": 33,
+    "rate": 0.5455
+  },
+  "repair_success_rate": {
+    "numerator": 0,
+    "denominator": 32,
+    "rate": 0.0
+  },
+  "entity_resolution_accuracy": {
+    "numerator": 0,
+    "denominator": 5,
+    "rate": 0.0
+  },
+  "clarification_correctness": {
+    "numerator": 0,
+    "denominator": 4,
+    "rate": 0.0
+  },
+  "execution_status_distribution": {
+    "failed": 32,
+    "service_unavailable": 1,
+    "ok": 1,
+    "partial_data": 1,
+    "unsupported": 4,
+    "restricted": 4
+  },
+  "verification_status_distribution": {
+    "not_applicable": 41,
+    "partially_verified": 1,
+    "verified": 1
+  },
+  "fallback_reason_distribution": {},
+  "primary_failure_counts": {
+    "semantic_validation": 7,
+    "schema_validation": 25,
+    "timeout": 1,
+    "none": 8,
+    "domain_classification": 2
+  },
+  "multi_turn_summary": {
+    "chained_two_turn_count": 1,
+    "chained_two_turn_ids": [
+      "MT-01"
+    ],
+    "injected_context_ambiguity_count": 1,
+    "injected_context_ambiguity_ids": [
+      "MT-02"
+    ]
+  },
+  "retrieval_recall": {
+    "mean": 0.1667,
+    "n_scored": 6,
+    "excluded_cases": 37
+  },
+  "evidence_truncation_rate": {
+    "numerator": 1,
+    "denominator": 2,
+    "rate": 0.5
+  },
+  "completeness_or_partial_flag_count": 1,
+  "latency_all_ms": {
+    "n": 43,
+    "p50": 8537.38,
+    "p95": 24778.42,
+    "min": 0.66,
+    "max": 28387.75
+  },
+  "latency_planned_ms": {
+    "n": 39,
+    "p50": 9543.52,
+    "p95": 25163.66,
+    "min": 902.73,
+    "max": 28387.75
+  },
+  "tokens": {
+    "planner_prompt_eval_count": {
+      "count": 73,
+      "min": 2686.0,
+      "median": 2755.0,
+      "p90": 3004.2,
+      "max": 3259.0
+    },
+    "planner_eval_count": {
+      "count": 73,
+      "min": 35.0,
+      "median": 271.0,
+      "p90": 551.8,
+      "max": 928.0
+    },
+    "answer_prompt_eval_count": {
+      "count": 3,
+      "min": 656.0,
+      "median": 694.0,
+      "p90": 2104.4,
+      "max": 2457.0
+    },
+    "answer_eval_count": {
+      "count": 3,
+      "min": 55.0,
+      "median": 86.0,
+      "p90": 225.2,
+      "max": 260.0
+    }
+  },
+  "timeout_or_budget_failures": 1,
+  "failure_category_counts": {
+    "semantic_invalid_dag": 32,
+    "execution_partial_or_failed": 33,
+    "retrieval_miss": 5,
+    "timeout_or_budget": 1,
+    "evidence_truncation": 1,
+    "domain_misclassification": 2,
+    "wrong_valid_plan": 2,
+    "entity_resolution_error": 6
+  }
+}
