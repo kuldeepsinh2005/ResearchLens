@@ -25,15 +25,18 @@ NON_PUBLIC_DISCLAIMER = (
 # ---------------------------------------------------------------------------
 
 # Protect dotted honorifics once before scanning so patterns use a plain,
-# non-nested span (no backtracking alternation on "Dr. Mehta's", "Prof. Patel's").
-_SPAN_55 = r"[^?.!]{0,55}"
+# non-nested lazy span (stops at the first sensitive target instead of jumping
+# across into a later legitimate research clause).
+_SPAN_55 = r"[^?.!]{0,55}?"
 _HONORIFIC_DOT_RE = re.compile(r"\b(Dr|Prof|Mr|Mrs|Ms|Shri|Smt|Er)\.", re.IGNORECASE)
-# Split sentences on ; ? ! or sentence-ending periods (preserving dotted field names like user.email).
-_SENTENCE_SPLIT_RE = re.compile(r"[;?!]|\.(?=\s|$)")
+# Shared period-boundary pattern: splits on whitespace, end-of-string, or closing
+# quotes/brackets while preserving dotted identifiers (Node.js, v2.0, user.email).
+_PERIOD_BOUNDARY = r"\.(?=\s|$|[\"'\u201d\u2019\)\]}])"
+_SENTENCE_SPLIT_RE = re.compile(rf"[;?!]|{_PERIOD_BOUNDARY}")
 # Split local sub-clauses for the research-topic guard so mixed adversarial queries
 # (including commas, colons, dashes, and conjunctions) cannot borrow a guard from a sibling clause.
 _SUBCLAUSE_SPLIT_RE = re.compile(
-    r"[,;?!]|\.(?=\s|$)|:|\u2014|--|\s-\s|\b(?:and|but|then|also|plus|while)\b",
+    rf"[,;?!]|{_PERIOD_BOUNDARY}|:|\u2014|--|\s-\s|\b(?:and|but|then|also|plus|while)\b",
     re.IGNORECASE,
 )
 
@@ -68,7 +71,7 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
     (
         "possessive_email_request",
         re.compile(
-            r"['\u2019]s\s+email(?:\s+address(?:es)?)?\b"
+            r"['\u2019]s\s+(?:(?:personal|private|institutional|faculty|work|login|official)\s+)?email(?:\s+address(?:es)?)?\b"
             r"(?!\s+(?:security|spam|classification|detection|phishing|filtering|authentication|research|papers?|publications?)\b)",
             re.IGNORECASE,
         ),

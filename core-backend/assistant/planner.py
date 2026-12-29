@@ -263,43 +263,99 @@ def _summarize_oversized_previous_plan(
     *,
     max_chars: int = _MAX_REPAIR_PLAN_CHARS,
 ) -> str:
-    """Return a valid compact JSON structural summary strictly within `max_chars`."""
+    """Return a valid compact JSON structural summary strictly within `max_chars`.
+
+    When `output_node_id` exists in `nodes`, prioritizes retaining that node and
+    its upstream `inputs` dependencies (BFS from `output_node_id`, emitted in
+    original order) before dropping unrelated nodes. Sets `output_node_omitted`
+    ONLY when an existing output node had to be omitted to fit `max_chars`.
+    """
     raw_nodes = previous_plan.get("nodes")
-    summarized_nodes: list[dict[str, Any]] = []
-    if isinstance(raw_nodes, list):
-        for n in raw_nodes:
-            if not isinstance(n, dict):
-                continue
-            summarized_nodes.append({
-                "id": _bound_repair_value(n.get("id"), max_str=60),
-                "op": _bound_repair_value(n.get("op"), max_str=60),
-                "inputs": _bound_repair_value(n.get("inputs"), max_str=60),
-                "output_type": _bound_repair_value(n.get("output_type"), max_str=60),
-                "args": _bound_repair_value(n.get("args"), max_str=_MAX_REPAIR_STRING_CHARS),
-            })
+    raw_node_dicts: list[dict[str, Any]] = (
+        [n for n in raw_nodes if isinstance(n, dict)] if isinstance(raw_nodes, list) else []
+    )
+    summarized_nodes: list[dict[str, Any]] = [
+        {
+            "id": _bound_repair_value(n.get("id"), max_str=60),
+            "op": _bound_repair_value(n.get("op"), max_str=60),
+            "inputs": _bound_repair_value(n.get("inputs"), max_str=60),
+            "output_type": _bound_repair_value(n.get("output_type"), max_str=60),
+            "args": _bound_repair_value(n.get("args"), max_str=_MAX_REPAIR_STRING_CHARS),
+        }
+        for n in raw_node_dicts
+    ]
 
     summary: dict[str, Any] = {
         "plan_id": _bound_repair_value(previous_plan.get("plan_id"), max_str=80),
         "domain_state": _bound_repair_value(previous_plan.get("domain_state"), max_str=80),
         "output_node_id": _bound_repair_value(previous_plan.get("output_node_id"), max_str=80),
-        "nodes": summarized_nodes,
+        "nodes": list(summarized_nodes),
         "truncated": True,
     }
     encoded = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
     if len(encoded) <= max_chars:
         return encoded
 
+    # Build BFS distance map backwards from output_node_id over raw node IDs.
+    raw_id_to_idx: dict[str, int] = {}
+    for idx, node in enumerate(raw_node_dicts):
+        nid = node.get("id")
+        if isinstance(nid, str) and nid not in raw_id_to_idx:
+            raw_id_to_idx[nid] = idx
+
+    raw_output_id = previous_plan.get("output_node_id")
+    output_idx = raw_id_to_idx.get(raw_output_id) if isinstance(raw_output_id, str) else None
+    dist_from_output: dict[int, int] = {}
+    if output_idx is not None:
+        dist_from_output[output_idx] = 0
+        queue: list[int] = [output_idx]
+        cursor = 0
+        while cursor < len(queue):
+            cur = queue[cursor]
+            cursor += 1
+            cur_inputs = raw_node_dicts[cur].get("inputs")
+            if not isinstance(cur_inputs, list):
+                continue
+            for ref in cur_inputs:
+                if isinstance(ref, str) and ref in raw_id_to_idx:
+                    dep_idx = raw_id_to_idx[ref]
+                    if dep_idx not in dist_from_output:
+                        dist_from_output[dep_idx] = dist_from_output[cur] + 1
+                        queue.append(dep_idx)
+
+    # Drop unrelated nodes first (reverse order), then farthest dependencies,
+    # keeping the output node itself strictly until last.
+    drop_order = sorted(
+        range(len(summarized_nodes)),
+        key=lambda i: (
+            1 if i in dist_from_output else 0,
+            -(dist_from_output[i] if i in dist_from_output else 0),
+            -i,
+        ),
+    )
+
+    kept_set = set(range(len(summarized_nodes)))
     omitted = 0
-    while summary["nodes"] and len(encoded) > max_chars:
-        summary["nodes"].pop()
+    for drop_idx in drop_order:
+        if len(encoded) <= max_chars:
+            break
+        kept_set.remove(drop_idx)
         omitted += 1
+        summary["nodes"] = [summarized_nodes[i] for i in sorted(kept_set)]
         summary["truncated_nodes_omitted"] = omitted
+        if output_idx is not None and output_idx not in kept_set:
+            summary["output_node_omitted"] = True
         encoded = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
 
+    # Final hard-bound guard (handles escapable quotes inside top-level metadata strings).
+    for cap in (40, 20, 10):
+        if len(encoded) <= max_chars:
+            break
+        summary["plan_id"] = _bound_repair_value(previous_plan.get("plan_id"), max_str=cap)
+        summary["domain_state"] = _bound_repair_value(previous_plan.get("domain_state"), max_str=cap)
+        encoded = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
     if len(encoded) > max_chars:
-        summary["plan_id"] = _bound_repair_value(previous_plan.get("plan_id"), max_str=40)
-        summary["domain_state"] = _bound_repair_value(previous_plan.get("domain_state"), max_str=40)
-        summary["output_node_id"] = _bound_repair_value(previous_plan.get("output_node_id"), max_str=40)
+        summary["output_node_id"] = _bound_repair_value(previous_plan.get("output_node_id"), max_str=20)
         encoded = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
     return encoded
 
