@@ -1520,6 +1520,81 @@ class TestQA5CorrectnessIIIRegressions(SimpleTestCase):
             )
             self.assertEqual(res.verification_status, "verified", msg=f"{good_lb}: {res.issues}")
 
+    def test_objective_a_possessive_and_comma_splice_independent_clauses(self):
+        ask_amb, b_amb = self._ambig_bundle()
+        for bad_text in (
+            "The association is not approved and its association is approved [A1].",
+            "The association is not approved, its association is approved [A1].",
+            "The association is not approved, and its association is approved [A1].",
+            "The association is not approved and its status is approved [A1].",
+            "The associations are not approved and their publications are approved [A1].",
+            "The links are not verified and their relationship is confirmed [A1].",
+            "The links are not verified and their DDU faculty link is approved [A1].",
+            "The match is not verified and its co-author is approved [A1].",
+        ):
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": bad_text, "citations": ["A1"]}]},
+                bundle=b_amb,
+                ask_body=ask_amb,
+            )
+            self.assertEqual(res.verification_status, "fallback_deterministic", msg=bad_text)
+            self.assertTrue(
+                any(i["code"] == "approval_semantics_contradiction" for i in res.issues),
+                msg=f"{bad_text}: {res.issues}",
+            )
+
+        for good_text in (
+            "The association is not approved and is still pending [A1].",
+            "The association is not approved and its status is pending [A1].",
+            "The association is not approved and its association is not approved [A1].",
+            "The publication is not approved but has a pending association [A1].",
+            "The faculty member is not listed as an approved author [A1].",
+            "The publication has no approved association [A1].",
+            "The match is not an approved or verified association [A1].",
+        ):
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": good_text, "citations": ["A1"]}]},
+                bundle=b_amb,
+                ask_body=ask_amb,
+            )
+            self.assertEqual(res.verification_status, "verified", msg=f"{good_text}: {res.issues}")
+
+        ask_lb = _base_ask(
+            result_type="AggregateResult",
+            data={"scalar_value": 500, "total_count": 1},
+            provenance={"operation_id": "n1", "operation_type": "aggregate", "result_type": "AggregateResult", "status": "PARTIAL_DATA", "notes": ["total_count_is_lower_bound"]},
+        )
+        b_lb = build_evidence_bundle(ask_lb)
+        for good_lb in (
+            "The result is not an exact count and may be incomplete.",
+            "The result is not an exact total and complete list.",
+        ):
+            res = verify_generated_answer(
+                raw_output={"segments": [{"text": good_lb, "citations": []}]},
+                bundle=b_lb,
+                ask_body=ask_lb,
+            )
+            self.assertEqual(res.verification_status, "verified", msg=f"{good_lb}: {res.issues}")
+
+        # Sibling-caller checks (Item F _clause_containing_span with updated _CLAUSE_SPLIT_RE)
+        ask_comp = _base_ask(
+            result_type="ComparisonResult",
+            data={"comparison": {"mode": "percentage_change", "left": 10, "right": 20, "value": -50.0, "raw_value": -50.0}, "total_count": 1},
+        )
+        b_comp = build_evidence_bundle(ask_comp)
+        ok_comp = verify_generated_answer(
+            raw_output={"segments": [{"text": "Left is lower than right, and its value decreased by 50%.", "citations": []}]},
+            bundle=b_comp,
+            ask_body=ask_comp,
+        )
+        self.assertEqual(ok_comp.verification_status, "verified", msg=ok_comp.issues)
+        bad_comp = verify_generated_answer(
+            raw_output={"segments": [{"text": "Left is lower than right, and its value increased by 50%.", "citations": []}]},
+            bundle=b_comp,
+            ask_body=ask_comp,
+        )
+        self.assertEqual(bad_comp.verification_status, "fallback_deterministic", msg=bad_comp.issues)
+
     def test_objective_b_suggestion_citations_in_array_and_inline(self):
         ask = _base_ask(
             result_type="EntitySet",

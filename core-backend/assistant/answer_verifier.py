@@ -51,7 +51,7 @@ _UNSUPPORTED_METRIC_RE = re.compile(
 _APPROVED_CLAIM_RE = re.compile(
     r"\b(?:"
     r"(?:approved|verified|confirmed)\s+(?:co[-\s]?author|author|association|relationship|ddu\s+faculty|link)"
-    r"|(?:association|relationship|link|publication|faculty(?:\s+member)?|author)\s+(?:is|are|was|were)\s+(?:approved|verified|confirmed)"
+    r"|(?:associations?|relationships?|links?|publications?|faculty(?:\s+members?)?|authors?|co[-\s]?authors?|status)\s+(?:is|are|was|were)\s+(?:approved|verified|confirmed)"
     r")\b",
     re.IGNORECASE,
 )
@@ -108,13 +108,21 @@ _HONORIFIC_DOT_RE = re.compile(r"\b(Dr|Prof|Mr|Mrs|Ms|Shri|Smt|Er)\.", re.IGNORE
 _PERIOD_BOUNDARY = r"\.(?=\s|$|[\"'\u201d\u2019\)\]}])"
 _SENTENCE_SPLIT_RE = re.compile(rf"[;?!]|{_PERIOD_BOUNDARY}")
 # Conservative claim-local splitter for negation scoping only: splits contrastive/concessive
-# markers and independent-clause `and` (using a lookahead so the subject/verb stays in the right
-# clause), while preserving plain commas, decimals, honorifics, ISO dates, "or", "which", and
-# shared-subject coordinated predicates like "is not approved and is still pending".
+# markers, independent-clause `and`, and comma-spliced independent clauses (using a lookahead
+# so the subject/verb stays in the right clause), while preserving plain commas, decimals,
+# honorifics, ISO dates, "or", "which", and shared-subject coordinated predicates like
+# "is not approved and is still pending".
+_INDEPENDENT_SUBJECT_VERB_RE = (
+    r"(?:"
+    r"(?:it|this|that|these|those|they|there|he|she|we)"
+    r"|(?:the|its|their|his|her|this|that|these|those)\s+[\w-]+(?:\s+[\w-]+){0,2}"
+    r")\s+(?:is|are|was|were|has|have|contains?|shows?|lists?|equals?)\b"
+)
 _CLAUSE_SPLIT_RE = re.compile(
     r",\s*(?:but|yet|however|although|though|even\s+though|whereas|while|nevertheless|nonetheless|and)\b"
     r"|\b(?:but|however|although|even\s+though|whereas|nevertheless|nonetheless)\b"
-    r"|\band\s+(?=(?:it|its|this|that|these|those|they|their|there|he|she|we|the\s+\w+(?:\s+\w+)?)\s+(?:is|are|was|were|has|have|contains?|shows?|lists?|equals?)\b)"
+    rf"|\band\s+(?={_INDEPENDENT_SUBJECT_VERB_RE})"
+    rf"|,\s+(?={_INDEPENDENT_SUBJECT_VERB_RE})"
     r"|\s*(?:\u2014|--)\s*",
     re.IGNORECASE,
 )
