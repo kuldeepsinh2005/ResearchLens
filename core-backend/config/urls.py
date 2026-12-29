@@ -40,4 +40,5 @@ urlpatterns = [
     path("api/v1/discovery/", include("publications.discovery_urls")),
     path("api/v1/assistant/plan/", AssistantPlanView.as_view(), name="assistant-plan"),
     path("api/v1/assistant/ask/", AssistantAskView.as_view(), name="assistant-ask"),
+    path("api/v1/assistant/v2/", include("assistant.urls")),
 ]

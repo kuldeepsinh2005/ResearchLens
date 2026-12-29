@@ -130,6 +130,8 @@ REST_FRAMEWORK = {
     "PAGE_SIZE": 20,
     "DEFAULT_THROTTLE_RATES": {
         "assistant_ask": os.getenv("ASSISTANT_ASK_THROTTLE_RATE", "15/min"),
+        "assistant_v2_plan": os.getenv("ASSISTANT_V2_PLAN_THROTTLE_RATE", "15/min"),
+        "assistant_v2_ask": os.getenv("ASSISTANT_V2_ASK_THROTTLE_RATE", "15/min"),
         "password_reset_request": os.getenv("PASSWORD_RESET_REQUEST_THROTTLE_RATE", "5/hour"),
         "password_reset_confirm": os.getenv("PASSWORD_RESET_CONFIRM_THROTTLE_RATE", "10/hour"),
     },
@@ -174,6 +176,7 @@ OLLAMA_ANSWER_MODEL = os.getenv("OLLAMA_ANSWER_MODEL", "llama3.2:latest").strip(
 OLLAMA_ANSWER_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_ANSWER_TIMEOUT_SECONDS", "60.0"))
 QUERY_PLANNER_OLLAMA_MODEL = os.getenv("QUERY_PLANNER_OLLAMA_MODEL", "llama3.2:latest").strip()
 QUERY_PLANNER_TIMEOUT_SECONDS = float(os.getenv("QUERY_PLANNER_TIMEOUT_SECONDS", "5.0"))
+ASSISTANT_V2_PLANNER_TIMEOUT_SECONDS = float(os.getenv("ASSISTANT_V2_PLANNER_TIMEOUT_SECONDS", "25.0"))
 
 LOGGING = {
     "version": 1,
