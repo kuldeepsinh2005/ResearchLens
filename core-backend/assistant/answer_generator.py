@@ -83,7 +83,10 @@ _SYSTEM_PROMPT = (
     "7. When plan_summary is provided, honor its constraints and expected_answer_shape: "
     "for 'yes_no', open with 'Yes', 'No', or 'Inconclusive' matching evidence; "
     "for 'table', render concise newline-separated rows or a Markdown table with requested columns; "
+    "for 'comparison', explicitly state BOTH operand values and their difference; "
+    "for 'rank', disclose every tied top-ranked entity; "
     "when include_related_faculty=true, name approved faculty from evidence. "
+    "Write all counts and numeric values as Arabic digits (e.g. 6, 20), never spelled-out words. "
     "Never recalculate counts yourself; copy authoritative values from evidence."
 )
 
@@ -127,6 +130,7 @@ def synthesize_and_verify_answer(
     model_override: str | None = None,
     plan_summary: PlanExecutionSummary | None = None,
     context_entities: Sequence[dict[str, str]] | None = None,
+    recent_context: dict[str, str] | None = None,
 ) -> tuple[VerificationResult, list[str]]:
     """Synthesize a grounded answer (when factual data exists) and deterministically verify it.
 
@@ -172,6 +176,8 @@ def synthesize_and_verify_answer(
         "status": status,
         "evidence": bundle.to_llm_dict(),
     }
+    if status == "partial_data" and ask_body.get("error_code"):
+        user_payload["error_code"] = str(ask_body["error_code"])
     if plan_summary is not None:
         compact_summary = plan_summary.to_llm_dict()
         if compact_summary:
@@ -184,6 +190,14 @@ def synthesize_and_verify_answer(
         ]
         if safe_ctx:
             user_payload["context_entities"] = safe_ctx
+    if isinstance(recent_context, dict):
+        rc: dict[str, str] = {}
+        if isinstance(recent_context.get("last_user_question"), str) and recent_context["last_user_question"].strip():
+            rc["last_user_question"] = recent_context["last_user_question"].strip()[:200]
+        if isinstance(recent_context.get("last_verified_summary"), str) and recent_context["last_verified_summary"].strip():
+            rc["last_verified_summary"] = recent_context["last_verified_summary"].strip()[:240]
+        if rc:
+            user_payload["recent_context"] = rc
     if not has_citations:
         user_payload["citation_instruction"] = (
             "evidence.valid_citations is empty. Set citations to [] on every segment "

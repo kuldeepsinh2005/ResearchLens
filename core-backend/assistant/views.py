@@ -291,6 +291,7 @@ class AssistantV2AskView(APIView):
         # and deterministic claim-to-evidence verification — strictly outside DB timeouts.
         include_related_faculty = bool(result.get("_include_related_faculty"))
         context_entities = tuple(result.get("_context_entities") or ())
+        recent_context = result.get("_recent_context")
         bundle = build_evidence_bundle(body, include_related_faculty=include_related_faculty)
         plan_summary = enrich_plan_summary_with_execution(
             result.get("_plan_execution_summary"),
@@ -304,6 +305,7 @@ class AssistantV2AskView(APIView):
             remaining_deadline_s=remaining_deadline_s,
             plan_summary=plan_summary,
             context_entities=context_entities,
+            recent_context=recent_context,
         )
 
         warnings = list(body.get("warnings") or [])

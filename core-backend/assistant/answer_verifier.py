@@ -248,7 +248,7 @@ _COUNT_NOUN_RIGHT_RE = re.compile(
     re.IGNORECASE,
 )
 _RETRIEVED_LEFT_RE = re.compile(
-    r"\b(?:found|retrieved|returned|showing|shows?|listed|displays?|displaying|only)\s*(?:only\s+)?$",
+    r"\b(?:found|retrieved|returned|showing|shows?|listed|displays?|displaying|only|there\s+(?:is|are))\s*(?:only\s+)?$",
     re.IGNORECASE,
 )
 _SUMMARY_TOTAL_LEFT_RE = re.compile(
@@ -484,6 +484,7 @@ def _validate_sentence_numbers(
     bundle: EvidenceBundle,
     summary_nums: set[float],
     is_limitation: bool,
+    label_text: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Validate ISO dates, completeness fractions, and field-typed numbers inside one sentence."""
     # 1. Validate full ISO dates (YYYY-MM-DD) directly so month/day never leak as counts.
@@ -526,7 +527,7 @@ def _validate_sentence_numbers(
     if cited_items:
         buckets = _merge_buckets(cited_items, bundle)
     elif bundle.result_type in {"GroupedResult", "RankedResult"}:
-        grp_matches = _matching_group_items(bundle, scrubbed)
+        grp_matches = _matching_group_items(bundle, label_text if label_text is not None else scrubbed)
         buckets = _merge_buckets(grp_matches, bundle) if grp_matches else {}
     else:
         buckets = {}
@@ -545,8 +546,21 @@ def _validate_sentence_numbers(
         allowed: set[float] = set()
         if cue == "raw_count":
             allowed = buckets.get("raw_count", set())
+            if not allowed and bundle.result_type in {"AggregateResult", "ScalarResult"}:
+                if bundle.association_scope in {"ALL", "RAW_WITH_APPROVED", "EXTERNAL_LISTED_ONLY"}:
+                    allowed = set(summary_nums)
         elif cue == "approved_count":
             allowed = buckets.get("approved_count", set())
+            if not allowed and bundle.result_type in {"AggregateResult", "ScalarResult"}:
+                # Permit 'N approved publications' for authoritative AggregateResult/ScalarResult
+                # matching the exact scalar_display (never permits fabricated counts or raw-only scopes).
+                if bundle.association_scope in {None, "APPROVED_FACULTY"} and bundle.count_unit in {
+                    "UNIQUE_PUBLICATIONS",
+                    "FACULTY_ASSOCIATIONS",
+                    "SHARED_PUBLICATIONS",
+                    None,
+                }:
+                    allowed = set(summary_nums)
         elif cue == "hop_distance":
             allowed = buckets.get("hop_distance", set())
         elif cue == "author_position":
@@ -663,19 +677,35 @@ class _NumericCheckError(Exception):
 
 
 def _matching_group_items(bundle: EvidenceBundle, sentence: str) -> list[dict[str, Any]]:
-    """Find GroupedResult row(s) whose group key value(s) appear in `sentence`."""
+    """Find GroupedResult row(s) whose group key value(s) or enriched display label appear in `sentence`."""
     if bundle.result_type != "GroupedResult" or not bundle.group_by_fields:
         return []
     low = sentence.lower()
     matched: list[dict[str, Any]] = []
     for item in bundle.items:
+        candidates: list[str] = []
         for gf in bundle.group_by_fields:
             bare = gf.split(".", 1)[1] if "." in gf else gf
             val = item.get(gf, item.get(bare))
-            if val is None:
-                continue
-            val_s = str(val).strip()
-            if val_s and re.search(rf"(?<![A-Za-z0-9_]){re.escape(val_s.lower())}(?![A-Za-z0-9_])", low):
+            if val is not None:
+                val_s = str(val).strip()
+                if val_s:
+                    candidates.append(val_s)
+            if bare == "id":
+                for lbl_key in (
+                    "FacultyProfile.full_name",
+                    "full_name",
+                    "Publication.title",
+                    "title",
+                    "Department.name",
+                    "name",
+                    "label",
+                ):
+                    lv = item.get(lbl_key)
+                    if isinstance(lv, str) and lv.strip():
+                        candidates.append(lv.strip())
+        for cand in candidates:
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(cand.lower())}(?![A-Za-z0-9_])", low):
                 matched.append(item)
                 break
     return matched
@@ -940,10 +970,21 @@ def build_deterministic_answer(
         left_s = "N/A" if comp.get("left") is None else str(comp.get("left"))
         right_s = "N/A" if comp.get("right") is None else str(comp.get("right"))
         val_s = "N/A" if comp.get("value") is None else str(comp.get("value"))
+        left_lbl = getattr(plan_summary, "compare_left", None) or "left"
+        right_lbl = getattr(plan_summary, "compare_right", None) or "right"
         if mode == "side_by_side":
-            parts.append(f"Side-by-side comparison: left = {left_s}, right = {right_s}.")
+            diff_txt = ""
+            if (
+                isinstance(comp.get("left"), (int, float))
+                and isinstance(comp.get("right"), (int, float))
+                and not isinstance(comp.get("left"), bool)
+                and not isinstance(comp.get("right"), bool)
+            ):
+                diff = comp["left"] - comp["right"]
+                diff_txt = f" (difference: {diff:+g})" if isinstance(diff, float) and not diff.is_integer() else f" (difference: {int(diff):+d})"
+            parts.append(f"Side-by-side comparison: {left_lbl} = {left_s}, {right_lbl} = {right_s}{diff_txt}.")
         else:
-            parts.append(f"Comparison ({mode}): left = {left_s}, right = {right_s}, result = {val_s}.")
+            parts.append(f"Comparison ({mode}): {left_lbl} = {left_s}, {right_lbl} = {right_s}, result = {val_s}.")
     elif rt in {"AggregateResult", "ScalarResult"}:
         agg_sent = _format_aggregate_sentence(bundle, is_lb)
         if expected_shape == "yes_no":
@@ -1339,6 +1380,7 @@ def _verify_segment_unit(
             bundle=bundle,
             summary_nums=summary_nums,
             is_limitation=is_limitation,
+            label_text=raw_sent,
         )
         if num_err_code is not None:
             issues.append(_issue(num_err_code, "core", num_err_msg or "Unsupported numeric claim.", idx))
@@ -1441,6 +1483,65 @@ def _check_task_fulfillment(
                     "missing_requested_attribution",
                     "core",
                     "Requested faculty attribution was omitted despite approved faculty names existing in evidence.",
+                ))
+
+    # 4. Comparison fulfilment: both numeric operands must appear in the answer.
+    if (
+        (expected_shape == "comparison" or bundle.result_type == "ComparisonResult")
+        and isinstance(bundle.comparison, dict)
+    ):
+        left_v = bundle.comparison.get("left")
+        right_v = bundle.comparison.get("right")
+        if (
+            isinstance(left_v, (int, float))
+            and not isinstance(left_v, bool)
+            and isinstance(right_v, (int, float))
+            and not isinstance(right_v, bool)
+        ):
+            masked = _TAG_RE.sub(" ", _mask_quotes(joined, bundle.quoted_literals))
+            found_vals: list[float] = []
+            for nm in _NUMBER_RE.finditer(masked):
+                try:
+                    found_vals.append(float(nm.group(1).replace(",", "")))
+                except ValueError:
+                    continue
+            has_left = any(_number_matches_allowed(fv, False, {float(left_v)}) for fv in found_vals)
+            has_right = any(_number_matches_allowed(fv, False, {float(right_v)}) for fv in found_vals)
+            if not (has_left and has_right):
+                out.append(_issue(
+                    "missing_comparison_operand",
+                    "core",
+                    "Comparison answer did not include both authoritative operand values.",
+                ))
+
+    # 5. Ranking tie disclosure: when 2+ items tie at rank 1, ensure all tied top names appear.
+    if bundle.result_type == "RankedResult" and len(bundle.items) >= 2:
+        top_tied = [it for it in bundle.items if isinstance(it, dict) and it.get("rank") == 1]
+        if len(top_tied) >= 2:
+            joined_low = joined.lower()
+            missing_tied: list[str] = []
+            for it in top_tied:
+                lbl = (
+                    it.get("FacultyProfile.full_name")
+                    or it.get("full_name")
+                    or it.get("Publication.title")
+                    or it.get("title")
+                    or ""
+                )
+                lbl_s = str(lbl).strip()
+                if not lbl_s:
+                    continue
+                if lbl_s.lower() in joined_low:
+                    continue
+                toks = [t for t in re.sub(r"[^a-zA-Z0-9\s]", " ", lbl_s).split() if len(t) >= 3]
+                if toks and re.search(rf"\b{re.escape(toks[-1])}\b", joined_low, re.IGNORECASE):
+                    continue
+                missing_tied.append(lbl_s)
+            if missing_tied:
+                out.append(_issue(
+                    "missing_tied_rank_entity",
+                    "core",
+                    f"Ranking answer omitted tied rank-1 entity/entities: {', '.join(missing_tied[:4])}.",
                 ))
     return out
 

@@ -635,6 +635,18 @@ def _run_agent_ask_impl(
     empty_followup_used = False
     include_related_faculty = False
 
+    def _recent_context_snippet() -> dict[str, str] | None:
+        out: dict[str, str] = {}
+        for msg in reversed(reverified_ctx.recent_messages):
+            if msg.get("role") == "user" and msg.get("content"):
+                out["last_user_question"] = sanitize_text_snippet(msg["content"], max_chars=200)
+                break
+        if reverified_ctx.last_interpreted_summary:
+            out["last_verified_summary"] = sanitize_text_snippet(
+                reverified_ctx.last_interpreted_summary, max_chars=240
+            )
+        return out or None
+
     def _effective_plan_summary() -> PlanExecutionSummary | None:
         if last_plan_summary is None:
             return None
@@ -656,6 +668,7 @@ def _run_agent_ask_impl(
                 "http_status": 200,
                 "_plan_execution_summary": _effective_plan_summary(),
                 "_context_entities": reverified_ctx.canonical_entities,
+                "_recent_context": _recent_context_snippet(),
                 "body": {
                     "status": "partial_data",
                     "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
@@ -826,6 +839,35 @@ def _run_agent_ask_impl(
                     question=question,
                     started=started,
                 )
+            if outcome.error_code == "missing_entity_reference":
+                return {
+                    "http_status": 200,
+                    "body": {
+                        "status": "clarification_required",
+                        "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
+                        "execution_mode": execution_mode,
+                        "interpreted_as": last_interpreted or "Entity reference was incomplete; clarification required.",
+                        "result_type": None,
+                        "data": None,
+                        "suggestions": suggestions,
+                        "clarification": {
+                            "reason": "missing_entity_reference",
+                            "candidates": [],
+                            "message": "Please specify which faculty member, department, or publication you are referring to, or rephrase if you want all matching records.",
+                        },
+                        "provenance": None,
+                        "safe_trace": safe_trace,
+                        "warnings": warnings,
+                        "error_code": "missing_entity_reference",
+                        "next_conversation_context": build_next_conversation_context(
+                            final_result=None,
+                            interpreted_as=last_interpreted or "Clarification required (missing entity reference).",
+                            prior_context=reverified_ctx,
+                            question=question,
+                        ),
+                        "duration_ms": _elapsed_ms(started),
+                    },
+                }
             return _finish_with_preserved_evidence(
                 error_code=outcome.error_code or "planning_failed",
                 warning_msg="Query planner could not construct a valid Query IR plan.",
@@ -981,6 +1023,7 @@ def _run_agent_ask_impl(
                 "http_status": 200,
                 "_plan_execution_summary": _effective_plan_summary(),
                 "_context_entities": reverified_ctx.canonical_entities,
+                "_recent_context": _recent_context_snippet(),
                 "body": {
                     "status": "empty" if last_factual_obs is not None else "ok",
                     "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
@@ -1153,6 +1196,7 @@ def _run_agent_ask_impl(
                 "_include_related_faculty": include_related_faculty,
                 "_plan_execution_summary": _effective_plan_summary(),
                 "_context_entities": reverified_ctx.canonical_entities,
+                "_recent_context": _recent_context_snippet(),
                 "body": {
                     "status": "partial_data",
                     "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
@@ -1202,6 +1246,7 @@ def _run_agent_ask_impl(
                 "http_status": 200,
                 "_plan_execution_summary": _effective_plan_summary(),
                 "_context_entities": reverified_ctx.canonical_entities,
+                "_recent_context": _recent_context_snippet(),
                 "body": {
                     "status": "empty",
                     "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
@@ -1272,6 +1317,7 @@ def _run_agent_ask_impl(
             "_include_related_faculty": include_related_faculty,
             "_plan_execution_summary": _effective_plan_summary(),
             "_context_entities": reverified_ctx.canonical_entities,
+            "_recent_context": _recent_context_snippet(),
             "body": {
                 "status": "ok",
                 "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
@@ -1302,6 +1348,7 @@ def _run_agent_ask_impl(
             "http_status": 200,
             "_plan_execution_summary": _effective_plan_summary(),
             "_context_entities": reverified_ctx.canonical_entities,
+            "_recent_context": _recent_context_snippet(),
             "body": {
                 "status": "empty" if last_factual_obs.status == ObservationStatus.EMPTY else "partial_data",
                 "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
