@@ -249,8 +249,12 @@ export const publicationsApi = {
     apiRequest(`/publications/admin/${pubId}/authors/${authorId}/status/`, { method: "POST", body: payload, auth: true }),
   updateMetadata: (id, payload) =>
     apiRequest(`/publications/${id}/`, { method: "PATCH", body: payload, auth: true }),
-  enrichMissingMetadata: (id) =>
-    apiRequest(`/publications/${id}/enrich-missing/`, { method: "POST", auth: true }),
+  enrichMissingMetadata: (id, payload = {}) =>
+    apiRequest(`/publications/${id}/enrich-missing/`, {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }),
   approveAssociation: (id) =>
     apiRequest(`/publications/${id}/association/approve/`, { method: "POST", auth: true }),
   rejectAssociation: (id) =>

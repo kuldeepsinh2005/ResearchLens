@@ -43,7 +43,10 @@ from .discovery import (
     preview_faculty_works_discovery,
     retry_scholar_record_providers,
 )
-from .metadata_enrichment import enrich_existing_publication_metadata
+from .metadata_enrichment import (
+    apply_approved_publication_metadata,
+    enrich_existing_publication_metadata,
+)
 from .models import ApprovalStatus, Publication, PublicationDuplicateDecision
 from .providers import search_enrichment_candidates
 from .nlp_client import extract_topics
@@ -290,11 +293,19 @@ class PublicationEnrichMissingMetadataView(APIView):
         self.check_object_permissions(request, publication)
 
         # Do NOT wrap in transaction.atomic() — external provider HTTP calls run outside locks.
-        summary = enrich_existing_publication_metadata(
-            publication_id=publication.pk,
-            actor_user=request.user,
-            require_auth_check=True,
-        )
+        if isinstance(request.data, dict) and "approved_fields" in request.data:
+            summary = apply_approved_publication_metadata(
+                publication_id=publication.pk,
+                actor_user=request.user,
+                approved_fields=request.data.get("approved_fields"),
+                provider=request.data.get("provider"),
+            )
+        else:
+            summary = enrich_existing_publication_metadata(
+                publication_id=publication.pk,
+                actor_user=request.user,
+                require_auth_check=True,
+            )
         refreshed = get_canonical_publications_queryset().get(pk=publication.pk)
         if getattr(request.user, "role", None) == UserRole.FACULTY:
             pub_data = PublicPublicationSerializer(refreshed).data

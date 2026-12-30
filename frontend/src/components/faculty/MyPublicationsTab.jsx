@@ -236,36 +236,57 @@ export default function MyPublicationsTab() {
     }
   };
 
+  const handleApplyEnrichmentResult = async (pub, res) => {
+    setEnrichResultByPubId((prev) => ({ ...prev, [pub.id]: res }));
+    if (Array.isArray(res?.updated_fields) && res.updated_fields.length > 0) {
+      setSuccess(
+        `Updated ${res.updated_fields.length} missing metadata field(s) for "${pub.title}".`
+      );
+      if (editingPubId === pub.id && res.publication) {
+        setEditForm((prev) => {
+          const next = { ...prev };
+          for (const field of res.updated_fields) {
+            const updatedVal = res.publication[field];
+            next[field] =
+              field === "keywords"
+                ? Array.isArray(updatedVal)
+                  ? updatedVal.join(", ")
+                  : ""
+                : updatedVal ?? "";
+          }
+          return next;
+        });
+      }
+      await loadAssociations();
+    }
+  };
+
   const handleFindMissingMetadata = async (pub) => {
     setEnrichingPubId(pub.id);
     setError("");
     setSuccess("");
     try {
       const res = await publicationsApi.enrichMissingMetadata(pub.id);
-      setEnrichResultByPubId((prev) => ({ ...prev, [pub.id]: res }));
-      if (Array.isArray(res?.updated_fields) && res.updated_fields.length > 0) {
-        setSuccess(
-          `Updated ${res.updated_fields.length} missing metadata field(s) for "${pub.title}".`
-        );
-        if (editingPubId === pub.id && res.publication) {
-          setEditForm((prev) => {
-            const next = { ...prev };
-            for (const field of res.updated_fields) {
-              const updatedVal = res.publication[field];
-              next[field] =
-                field === "keywords"
-                  ? Array.isArray(updatedVal)
-                    ? updatedVal.join(", ")
-                    : ""
-                  : updatedVal ?? "";
-            }
-            return next;
-          });
-        }
-        await loadAssociations();
-      }
+      await handleApplyEnrichmentResult(pub, res);
     } catch (err) {
       setError(err.message || "Failed to discover missing metadata.");
+    } finally {
+      setEnrichingPubId(null);
+    }
+  };
+
+  const handleApproveEnrichmentFields = async (pub, approvedFields, provider) => {
+    setEnrichingPubId(pub.id);
+    setError("");
+    setSuccess("");
+    try {
+      const res = await publicationsApi.enrichMissingMetadata(pub.id, {
+        approved_fields: approvedFields,
+        provider,
+      });
+      await handleApplyEnrichmentResult(pub, res);
+    } catch (err) {
+      setError(err.message || "Failed to apply approved metadata.");
     } finally {
       setEnrichingPubId(null);
     }
@@ -608,6 +629,10 @@ export default function MyPublicationsTab() {
                 {enrichResult && (
                   <EnrichmentSummaryPanel
                     result={enrichResult}
+                    approving={isEnriching}
+                    onApproveFields={(approvedFields, provider) =>
+                      handleApproveEnrichmentFields(pub, approvedFields, provider)
+                    }
                     onDismiss={() =>
                       setEnrichResultByPubId((prev) => {
                         const next = { ...prev };

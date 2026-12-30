@@ -245,6 +245,31 @@ export default function AdminPublicationManagementPanel({ isSuperAdmin }) {
     }
   };
 
+  const handleApproveEnrichmentFields = async (approvedFields, provider) => {
+    if (!selectedPub) return;
+    setEnriching(true);
+    setError("");
+    setSuccess("");
+    try {
+      const res = await publicationsApi.enrichMissingMetadata(selectedPub.id, {
+        approved_fields: approvedFields,
+        provider,
+      });
+      setEnrichResult(res);
+      if (Array.isArray(res?.updated_fields) && res.updated_fields.length > 0 && res.publication) {
+        syncSelectedPub(res.publication, { preserveEnrichResult: true });
+        setSuccess(
+          `Applied ${res.updated_fields.length} approved metadata field(s).`
+        );
+        await loadList();
+      }
+    } catch (err) {
+      setError(err.message || "Failed to apply approved metadata.");
+    } finally {
+      setEnriching(false);
+    }
+  };
+
   const handleSearchFaculty = async (qValue) => {
     setFacultyQuery(qValue);
     setLoadingFaculty(true);
@@ -602,6 +627,8 @@ export default function AdminPublicationManagementPanel({ isSuperAdmin }) {
               <div className="md:col-span-2">
                 <EnrichmentSummaryPanel
                   result={enrichResult}
+                  approving={enriching}
+                  onApproveFields={handleApproveEnrichmentFields}
                   onDismiss={() => setEnrichResult(null)}
                 />
               </div>

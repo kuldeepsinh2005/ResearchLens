@@ -15,7 +15,7 @@ import logging
 from typing import Any
 
 from django.db import transaction
-from rest_framework.exceptions import NotFound, PermissionDenied
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
 from accounts.models import UserRole
 
@@ -60,6 +60,59 @@ ENRICHABLE_PUBLICATION_FIELDS = (
 )
 
 _SAFE_AUTO_FILL_TIERS = frozenset({"EXACT_DOI_MATCH", "STRONG_BIBLIOGRAPHIC_MATCH"})
+MAX_REVIEW_CANDIDATES = 5
+
+
+def _build_review_candidates(
+    *,
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    missing_fields: list[str],
+) -> list[dict[str, Any]]:
+    """Serialize public-safe candidate suggestions that have fillable missing fields."""
+    tier_rank = {
+        "EXACT_DOI_MATCH": 0,
+        "STRONG_BIBLIOGRAPHIC_MATCH": 1,
+        "FUZZY_DUPLICATE_CANDIDATE": 2,
+    }
+    review_items: list[dict[str, Any]] = []
+    for cand, pair_eval in pairs:
+        fillable = _extract_fillable_fields(missing_fields, cand)
+        if not fillable:
+            continue
+        evidence = pair_eval.get("evidence") or {}
+        prov = cand.get("metadata_source") or "UNKNOWN"
+        review_items.append(
+            {
+                "provider": prov,
+                "match_tier": pair_eval.get("tier"),
+                "requires_review": bool(pair_eval.get("requires_review", True)),
+                "summary": pair_eval.get("summary") or "",
+                "discrepancies": list(evidence.get("metadata_discrepancies") or []),
+                "venue_match": evidence.get("venue_match"),
+                "year_diff": evidence.get("year_diff"),
+                "candidate": {
+                    "title": cand.get("title"),
+                    "doi": cand.get("doi"),
+                    "publication_year": cand.get("publication_year"),
+                    "venue_name": cand.get("venue_name"),
+                    "publisher": cand.get("publisher"),
+                    "paper_url": cand.get("paper_url"),
+                    "source_url": cand.get("source_url"),
+                    "metadata_source": prov,
+                },
+                "fillable_fields": fillable,
+                "fields_to_fill": sorted(fillable.keys()),
+            }
+        )
+
+    review_items.sort(
+        key=lambda item: (
+            tier_rank.get(item.get("match_tier"), 3),
+            -len(item.get("fillable_fields") or {}),
+            0 if item.get("provider") == MetadataSource.CROSSREF else 1,
+        )
+    )
+    return review_items[:MAX_REVIEW_CANDIDATES]
 
 
 def _build_record_from_publication(publication: Publication) -> dict[str, Any]:
@@ -278,6 +331,7 @@ def enrich_existing_publication_metadata(
         "preserved_fields": preserved_fields,
         "not_found_fields": [],
         "skipped_ambiguous_fields": [],
+        "review_candidates": [],
         "unavailable_providers": [],
         "provider_results": [],
         "warnings": [],
@@ -324,27 +378,57 @@ def enrich_existing_publication_metadata(
 
     if not confident_pairs:
         if low_confidence_pairs:
-            status_val = "AMBIGUOUS"
-            skipped_ambiguous = list(missing_fields)
-            not_found: list[str] = []
-            top_low = low_confidence_pairs[0]["eval"]
-            match_info = {
-                "tier": top_low.get("tier"),
-                "summary": top_low.get("summary") or "Candidate match requires manual review.",
-                "candidates_evaluated": evaluated_count,
-                "candidates_accepted": 0,
-            }
+            low_pair_tuples = [
+                (entry["candidate"], entry["eval"]) for entry in low_confidence_pairs
+            ]
+            review_candidates = _build_review_candidates(
+                pairs=low_pair_tuples,
+                missing_fields=missing_fields,
+            )
+            if review_candidates:
+                status_val = "AMBIGUOUS"
+                skipped_ambiguous = list(
+                    sorted(
+                        {
+                            f
+                            for rc in review_candidates
+                            for f in (rc.get("fields_to_fill") or [])
+                        }
+                    )
+                )
+                not_found = [f for f in missing_fields if f not in skipped_ambiguous]
+                top_low = low_confidence_pairs[0]["eval"]
+                match_info = {
+                    "tier": top_low.get("tier"),
+                    "summary": top_low.get("summary") or "Candidate match requires manual review.",
+                    "candidates_evaluated": evaluated_count,
+                    "candidates_accepted": 0,
+                }
+            else:
+                status_val = "PARTIAL_ERROR" if unavailable_providers else "NO_NEW_FIELDS_FOUND"
+                skipped_ambiguous = []
+                not_found = list(missing_fields)
+                top_low = low_confidence_pairs[0]["eval"]
+                match_info = {
+                    "tier": top_low.get("tier"),
+                    "summary": top_low.get("summary") or "Candidate match has no new missing fields.",
+                    "candidates_evaluated": evaluated_count,
+                    "candidates_accepted": 0,
+                }
         elif all_providers_failed:
+            review_candidates = []
             status_val = "PROVIDER_ERROR"
             skipped_ambiguous = []
             not_found = list(missing_fields)
             match_info = None
         elif unavailable_providers:
+            review_candidates = []
             status_val = "PARTIAL_ERROR"
             skipped_ambiguous = []
             not_found = list(missing_fields)
             match_info = None
         else:
+            review_candidates = []
             status_val = "NO_MATCH"
             skipped_ambiguous = []
             not_found = list(missing_fields)
@@ -360,6 +444,7 @@ def enrich_existing_publication_metadata(
                 "status": status_val,
                 "not_found_fields": not_found,
                 "skipped_ambiguous_fields": skipped_ambiguous,
+                "review_candidates": review_candidates,
                 "match_info": match_info,
             }
         )
@@ -368,15 +453,36 @@ def enrich_existing_publication_metadata(
     # Guard against multiple distinct high-confidence works.
     distinct_work_keys = {_candidate_work_key(cand) for cand, _ in confident_pairs}
     if len(distinct_work_keys) > 1:
+        review_candidates = _build_review_candidates(
+            pairs=confident_pairs,
+            missing_fields=missing_fields,
+        )
+        skipped_ambiguous = (
+            list(
+                sorted(
+                    {
+                        f
+                        for rc in review_candidates
+                        for f in (rc.get("fields_to_fill") or [])
+                    }
+                )
+            )
+            if review_candidates
+            else list(missing_fields)
+        )
         base_summary.update(
             {
                 "status": "AMBIGUOUS",
-                "skipped_ambiguous_fields": list(missing_fields),
+                "skipped_ambiguous_fields": skipped_ambiguous,
+                "not_found_fields": [
+                    f for f in missing_fields if f not in skipped_ambiguous
+                ],
+                "review_candidates": review_candidates,
                 "match_info": {
                     "tier": confident_pairs[0][1].get("tier"),
                     "summary": (
                         f"Found {len(distinct_work_keys)} distinct matching works; "
-                        "skipped automatic update to prevent incorrect metadata."
+                        "review and approve the correct candidate's fields manually."
                     ),
                     "candidates_evaluated": evaluated_count,
                     "candidates_accepted": 0,
@@ -463,3 +569,89 @@ def enrich_existing_publication_metadata(
         }
     )
     return base_summary
+
+
+def apply_approved_publication_metadata(
+    *,
+    publication_id,
+    actor_user,
+    approved_fields: Any,
+    provider: str | None = None,
+) -> dict[str, Any]:
+    """Safely apply user-approved candidate fields strictly into still-missing slots.
+
+    Never overwrites existing non-empty values (including concurrent edits), preserves
+    original `metadata_source` provenance, enforces duplicate DOI checks, and triggers
+    existing post-commit embedding synchronization when embedding-relevant fields change.
+    """
+    if not isinstance(approved_fields, dict) or not approved_fields:
+        raise ValidationError(
+            {"approved_fields": "Provide at least one approved missing metadata field to apply."}
+        )
+
+    disallowed = sorted(set(approved_fields.keys()) - set(ENRICHABLE_PUBLICATION_FIELDS))
+    if disallowed:
+        raise ValidationError(
+            {
+                field: "This field cannot be applied via metadata enrichment approval."
+                for field in disallowed
+            }
+        )
+
+    requested_fields = [f for f in ENRICHABLE_PUBLICATION_FIELDS if f in approved_fields]
+    cleaned = _extract_fillable_fields(requested_fields, approved_fields)
+    if not cleaned:
+        raise ValidationError(
+            {"approved_fields": "No valid metadata values were provided for the selected fields."}
+        )
+
+    clean_provider = (
+        provider.strip().upper()
+        if isinstance(provider, str) and provider.strip().upper() in {MetadataSource.CROSSREF, MetadataSource.OPENALEX}
+        else "USER_APPROVED"
+    )
+
+    with transaction.atomic():
+        locked_pub, _ = _lock_publication_for_actor(publication_id, actor_user)
+        raw_updated = _fill_missing_publication_metadata(
+            publication=locked_pub,
+            candidate=cleaned,
+            actor_user=actor_user,
+        )
+
+    updated_fields = [f for f in ENRICHABLE_PUBLICATION_FIELDS if f in raw_updated]
+    fresh_pub = get_canonical_publications_queryset().get(pk=publication_id)
+    preserved_fields = [
+        f for f in ENRICHABLE_PUBLICATION_FIELDS if f not in updated_fields and _is_field_populated(fresh_pub, f)
+    ]
+    skipped_already_present = [f for f in cleaned.keys() if f not in updated_fields]
+    embedding_sync_triggered = bool(set(updated_fields) & PUBLICATION_EMBEDDING_FIELDS)
+
+    return {
+        "status": "UPDATED" if updated_fields else "NO_NEW_FIELDS_FOUND",
+        "search_mode": "manual_approval",
+        "updated_fields": updated_fields,
+        "field_sources": {f: clean_provider for f in updated_fields},
+        "preserved_fields": preserved_fields,
+        "not_found_fields": [],
+        "skipped_ambiguous_fields": [],
+        "review_candidates": [],
+        "unavailable_providers": [],
+        "provider_results": [],
+        "warnings": [],
+        "match_info": {
+            "tier": "USER_APPROVED",
+            "summary": (
+                f"Applied {len(updated_fields)} user-approved field(s) from {clean_provider}."
+                if updated_fields
+                else (
+                    "Selected field(s) were already present or skipped due to DOI conflict: "
+                    f"{', '.join(skipped_already_present)}."
+                )
+            ),
+            "candidates_evaluated": 1,
+            "candidates_accepted": 1 if updated_fields else 0,
+        },
+        "embedding_sync_triggered": embedding_sync_triggered,
+        "publication_id": str(publication_id),
+    }

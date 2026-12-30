@@ -421,7 +421,7 @@ class OnDemandEnrichmentAndManualSubmitTests(TestCase):
         mock_s.assert_not_called()
         mock_gen2.assert_not_called()
 
-    def test_discrepant_exact_doi_match_is_not_auto_applied(self):
+    def test_discrepant_exact_doi_match_returns_review_candidate_and_supports_selective_approval(self):
         url = f"/api/v1/publications/{self.pub.id}/enrich-missing/"
         self.client.force_authenticate(user=self.u_fac)
         discrepant = {
@@ -430,7 +430,8 @@ class OnDemandEnrichmentAndManualSubmitTests(TestCase):
                 {
                     "title": "Adaptive Retrieval for Academic Archives",
                     "doi": "10.1000/ode.1",
-                    "abstract": "Should not auto-apply when venue conflicts.",
+                    "abstract": "Recovered abstract with venue conflict.",
+                    "publication_date": "2025-07-01",
                     "publication_year": 2025,
                     "venue_name": "Completely Different Venue",
                     "metadata_source": MetadataSource.CROSSREF,
@@ -452,6 +453,73 @@ class OnDemandEnrichmentAndManualSubmitTests(TestCase):
         self.assertEqual(res.data["status"], "AMBIGUOUS")
         self.pub.refresh_from_db()
         self.assertIsNone(self.pub.abstract)
+        self.assertIsNone(self.pub.publication_date)
+
+        # Returns review candidate with fillable fields and discrepancy flag
+        self.assertEqual(len(res.data["review_candidates"]), 1)
+        rc = res.data["review_candidates"][0]
+        self.assertEqual(rc["provider"], MetadataSource.CROSSREF)
+        self.assertEqual(rc["discrepancies"], ["VENUE_CONFLICT"])
+        self.assertEqual(rc["fillable_fields"]["abstract"], "Recovered abstract with venue conflict.")
+        self.assertEqual(rc["fillable_fields"]["publication_date"], "2025-07-01")
+        self.assertNotIn("venue_name", rc["fillable_fields"])
+
+        # Unauthorized faculty cannot approve fields -> 403
+        self.client.force_authenticate(user=self.u_other)
+        self.assertEqual(
+            self.client.post(
+                url,
+                {"approved_fields": {"abstract": "Hijack"}, "provider": "CROSSREF"},
+                format="json",
+            ).status_code,
+            403,
+        )
+
+        # Disallowed/protected field rejected -> 400
+        self.client.force_authenticate(user=self.u_fac)
+        self.assertEqual(
+            self.client.post(
+                url,
+                {"approved_fields": {"metadata_source": "CROSSREF"}, "provider": "CROSSREF"},
+                format="json",
+            ).status_code,
+            400,
+        )
+
+        # User approves ONLY abstract (skips publication_date); existing venue_name never overwritten;
+        # embedding syncs automatically; original GOOGLE_SCHOLAR provenance preserved!
+        with (
+            patch("publications.embedding_sync.generate_embeddings", side_effect=_fake_embed) as mock_gen,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            approve_res = self.client.post(
+                url,
+                {
+                    "approved_fields": {
+                        "abstract": "Recovered abstract with venue conflict.",
+                        "venue_name": "Attempted Overwrite Ignored",
+                    },
+                    "provider": "CROSSREF",
+                },
+                format="json",
+            )
+        self.assertEqual(approve_res.status_code, 200)
+        self.assertEqual(approve_res.data["status"], "UPDATED")
+        self.assertEqual(approve_res.data["updated_fields"], ["abstract"])
+        self.assertEqual(approve_res.data["field_sources"]["abstract"], MetadataSource.CROSSREF)
+        self.assertTrue(approve_res.data["embedding_sync_triggered"])
+        self.assertEqual(mock_gen.call_count, 1)
+
+        self.pub.refresh_from_db()
+        self.assertEqual(self.pub.abstract, "Recovered abstract with venue conflict.")
+        self.assertIsNone(self.pub.publication_date)
+        self.assertEqual(self.pub.venue_name, "Keep This Venue")
+        self.assertEqual(self.pub.metadata_source, MetadataSource.GOOGLE_SCHOLAR)
+        emb = PublicationEmbedding.objects.get(publication=self.pub)
+        self.assertEqual(
+            emb.content_hash,
+            compute_content_hash(build_publication_embedding_text(self.pub)),
+        )
 
     def test_ambiguous_and_partial_failure_handling(self):
         # Create publication without DOI so fuzzy title candidates are evaluated
