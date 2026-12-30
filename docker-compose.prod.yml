@@ -1,0 +1,153 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-researchlens}
+      POSTGRES_USER: ${POSTGRES_USER:-rl_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    volumes:
+      - pgdata_prod:/var/lib/postgresql/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rl_admin} -d ${POSTGRES_DB:-researchlens}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  nlp:
+    build:
+      context: ./nlp-service
+      dockerfile: Dockerfile.prod
+    restart: unless-stopped
+    environment:
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-384}
+      MODEL_CACHE_DIR: ${MODEL_CACHE_DIR:-/models}
+      EMBEDDING_LOAD_ON_STARTUP: ${EMBEDDING_LOAD_ON_STARTUP:-true}
+    expose:
+      - "8001"
+    volumes:
+      - nlp_model_cache_prod:/models
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health/ready/', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  backend:
+    build:
+      context: ./core-backend
+      dockerfile: Dockerfile.prod
+    restart: unless-stopped
+    environment:
+      DJANGO_SETTINGS_MODULE: config.settings_prod
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY must be set}
+      DJANGO_DEBUG: ${DJANGO_DEBUG:-False}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:?DJANGO_ALLOWED_HOSTS must be set}
+      DJANGO_CSRF_TRUSTED_ORIGINS: ${DJANGO_CSRF_TRUSTED_ORIGINS:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      DJANGO_USE_X_FORWARDED_PROTO: ${DJANGO_USE_X_FORWARDED_PROTO:-True}
+      DJANGO_SECURE_SSL_REDIRECT: ${DJANGO_SECURE_SSL_REDIRECT:-False}
+      DJANGO_SESSION_COOKIE_SECURE: ${DJANGO_SESSION_COOKIE_SECURE:-False}
+      DJANGO_CSRF_COOKIE_SECURE: ${DJANGO_CSRF_COOKIE_SECURE:-False}
+      DJANGO_SECURE_HSTS_SECONDS: ${DJANGO_SECURE_HSTS_SECONDS:-0}
+      DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS: ${DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS:-False}
+      DJANGO_SECURE_HSTS_PRELOAD: ${DJANGO_SECURE_HSTS_PRELOAD:-False}
+      POSTGRES_DB: ${POSTGRES_DB:-researchlens}
+      POSTGRES_USER: ${POSTGRES_USER:-rl_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      DB_HOST: db
+      DB_PORT: 5432
+      DATABASE_URL: ${DATABASE_URL:-}
+      JWT_ACCESS_TOKEN_MINUTES: ${JWT_ACCESS_TOKEN_MINUTES:-30}
+      JWT_REFRESH_TOKEN_DAYS: ${JWT_REFRESH_TOKEN_DAYS:-7}
+      EMAIL_BACKEND: ${EMAIL_BACKEND:-django.core.mail.backends.smtp.EmailBackend}
+      EMAIL_HOST: ${EMAIL_HOST:-localhost}
+      EMAIL_PORT: ${EMAIL_PORT:-587}
+      EMAIL_USE_TLS: ${EMAIL_USE_TLS:-True}
+      EMAIL_HOST_USER: ${EMAIL_HOST_USER:-}
+      EMAIL_HOST_PASSWORD: ${EMAIL_HOST_PASSWORD:-}
+      DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL:-ResearchLens <noreply@ddu.ac.in>}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-http://localhost:8080}
+      PASSWORD_RESET_TIMEOUT: ${PASSWORD_RESET_TIMEOUT:-3600}
+      PASSWORD_RESET_REQUEST_THROTTLE_RATE: ${PASSWORD_RESET_REQUEST_THROTTLE_RATE:-5/hour}
+      PASSWORD_RESET_CONFIRM_THROTTLE_RATE: ${PASSWORD_RESET_CONFIRM_THROTTLE_RATE:-10/hour}
+      OPENALEX_MAILTO: ${OPENALEX_MAILTO:-}
+      OPENALEX_API_KEY: ${OPENALEX_API_KEY:-}
+      CROSSREF_MAILTO: ${CROSSREF_MAILTO:-}
+      NLP_SERVICE_URL: ${NLP_SERVICE_URL:-http://nlp:8001}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-384}
+      PUBLICATION_VECTOR_MIN_SIMILARITY: ${PUBLICATION_VECTOR_MIN_SIMILARITY:-0.62}
+      FACULTY_VECTOR_MIN_SIMILARITY: ${FACULTY_VECTOR_MIN_SIMILARITY:-0.60}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_ANSWER_MODEL: ${OLLAMA_ANSWER_MODEL:-qwen3:4b-instruct-2507-q4_K_M}
+      OLLAMA_ANSWER_TIMEOUT_SECONDS: ${OLLAMA_ANSWER_TIMEOUT_SECONDS:-60.0}
+      OLLAMA_DISABLE_THINKING: ${OLLAMA_DISABLE_THINKING:-false}
+      QUERY_PLANNER_OLLAMA_MODEL: ${QUERY_PLANNER_OLLAMA_MODEL:-qwen3:4b-instruct-2507-q4_K_M}
+      QUERY_PLANNER_LLM_FALLBACK_ENABLED: ${QUERY_PLANNER_LLM_FALLBACK_ENABLED:-False}
+      QUERY_PLANNER_TIMEOUT_SECONDS: ${QUERY_PLANNER_TIMEOUT_SECONDS:-5.0}
+      ASSISTANT_V2_PLANNER_MODE: ${ASSISTANT_V2_PLANNER_MODE:-query_spec}
+      ASSISTANT_V2_REACT_THINKING: ${ASSISTANT_V2_REACT_THINKING:-true}
+      ASSISTANT_V2_PLANNER_TIMEOUT_SECONDS: ${ASSISTANT_V2_PLANNER_TIMEOUT_SECONDS:-25.0}
+      ASSISTANT_V2_ANSWER_TIMEOUT_SECONDS: ${ASSISTANT_V2_ANSWER_TIMEOUT_SECONDS:-25.0}
+      ASSISTANT_ASK_THROTTLE_RATE: ${ASSISTANT_ASK_THROTTLE_RATE:-15/min}
+      ASSISTANT_V2_PLAN_THROTTLE_RATE: ${ASSISTANT_V2_PLAN_THROTTLE_RATE:-15/min}
+      ASSISTANT_V2_ASK_THROTTLE_RATE: ${ASSISTANT_V2_ASK_THROTTLE_RATE:-15/min}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    expose:
+      - "8000"
+    volumes:
+      - backend_staticfiles:/app/staticfiles
+    networks:
+      - internal
+    depends_on:
+      db:
+        condition: service_healthy
+      nlp:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import json, sys, urllib.request; data = json.loads(urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/', timeout=3).read()); sys.exit(0 if data.get('status') == 'ok' else 1)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.prod
+      args:
+        VITE_API_URL: ${VITE_API_URL:-/api/v1}
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-8080}:8080"
+    volumes:
+      - backend_staticfiles:/var/www/static:ro
+    networks:
+      - internal
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  pgdata_prod:
+  nlp_model_cache_prod:
+  backend_staticfiles:
