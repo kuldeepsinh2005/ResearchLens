@@ -10,12 +10,13 @@ whenever synthesis fails or time remaining is insufficient.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Sequence
 
 from django.conf import settings
 
 from .answer_verifier import VerificationResult, build_deterministic_answer, verify_generated_answer
 from .evidence_builder import EvidenceBundle
+from .intent_summary import PlanExecutionSummary
 from .ollama_client import (
     DEFAULT_OLLAMA_BASE_URL,
     DEFAULT_PLANNER_MODEL,
@@ -78,7 +79,12 @@ _SYSTEM_PROMPT = (
     "(never direct co-authorship); missing research_interests != no expertise; "
     "null/N/A numeric aggregates = N/A (never zero); preserve ranking ties (e.g. 1, 1, 3).\n"
     "5. Never cite semantic suggestions or invent citation tags.\n"
-    "6. Do not output SQL, Python, internal field names, raw enum strings, or private emails."
+    "6. Do not output SQL, Python, internal field names, raw enum strings, or private emails.\n"
+    "7. When plan_summary is provided, honor its constraints and expected_answer_shape: "
+    "for 'yes_no', open with 'Yes', 'No', or 'Inconclusive' matching evidence; "
+    "for 'table', render concise newline-separated rows or a Markdown table with requested columns; "
+    "when include_related_faculty=true, name approved faculty from evidence. "
+    "Never recalculate counts yourself; copy authoritative values from evidence."
 )
 
 _SYSTEM_PROMPT_NO_CITATIONS = _SYSTEM_PROMPT.replace(
@@ -119,6 +125,8 @@ def synthesize_and_verify_answer(
     bundle: EvidenceBundle,
     remaining_deadline_s: float,
     model_override: str | None = None,
+    plan_summary: PlanExecutionSummary | None = None,
+    context_entities: Sequence[dict[str, str]] | None = None,
 ) -> tuple[VerificationResult, list[str]]:
     """Synthesize a grounded answer (when factual data exists) and deterministically verify it.
 
@@ -134,7 +142,7 @@ def synthesize_and_verify_answer(
     if not should_synthesize:
         return (
             VerificationResult(
-                answer=build_deterministic_answer(ask_body, bundle),
+                answer=build_deterministic_answer(ask_body, bundle, plan_summary=plan_summary),
                 verification_status="not_applicable",
                 issues=[],
             ),
@@ -144,7 +152,7 @@ def synthesize_and_verify_answer(
     if remaining_deadline_s < MIN_OLLAMA_DEADLINE_S:
         return (
             VerificationResult(
-                answer=build_deterministic_answer(ask_body, bundle),
+                answer=build_deterministic_answer(ask_body, bundle, plan_summary=plan_summary),
                 verification_status="fallback_deterministic",
                 issues=[{
                     "code": "insufficient_deadline",
@@ -164,6 +172,18 @@ def synthesize_and_verify_answer(
         "status": status,
         "evidence": bundle.to_llm_dict(),
     }
+    if plan_summary is not None:
+        compact_summary = plan_summary.to_llm_dict()
+        if compact_summary:
+            user_payload["plan_summary"] = compact_summary
+    if context_entities:
+        safe_ctx = [
+            {"entity": str(e.get("entity") or ""), "label": str(e.get("label") or "")}
+            for e in list(context_entities)[:6]
+            if isinstance(e, dict) and e.get("entity") and e.get("label")
+        ]
+        if safe_ctx:
+            user_payload["context_entities"] = safe_ctx
     if not has_citations:
         user_payload["citation_instruction"] = (
             "evidence.valid_citations is empty. Set citations to [] on every segment "
@@ -185,7 +205,7 @@ def synthesize_and_verify_answer(
         logger.info("QA-5 answer synthesis fell back (%s).", exc.code)
         return (
             VerificationResult(
-                answer=build_deterministic_answer(ask_body, bundle),
+                answer=build_deterministic_answer(ask_body, bundle, plan_summary=plan_summary),
                 verification_status="fallback_deterministic",
                 issues=[{
                     "code": exc.code,
@@ -200,6 +220,7 @@ def synthesize_and_verify_answer(
         raw_output=raw_output,
         bundle=bundle,
         ask_body=ask_body,
+        plan_summary=plan_summary,
     )
     extra_warnings: list[str] = []
     if verified.verification_status == "fallback_deterministic":

@@ -105,6 +105,14 @@ _DISCLOSURE_UNCERTAINTY_RE = re.compile(
     re.IGNORECASE,
 )
 _RANK_POS_RE = re.compile(r"\b(?:rank(?:ed)?\s*#?(\d+)|#(\d+)\s+rank|position\s+(\d+)|(\d+)(?:st|nd|rd|th)\s+place)\b", re.IGNORECASE)
+_YES_CUE_RE = re.compile(r"\b(?:yes|there\s+(?:is|are)|found\s+\d+|has\s+(?:published|authored))\b", re.IGNORECASE)
+_NO_CUE_RE = re.compile(r"\b(?:no\b|none\b|zero\b|not\s+found|no\s+matching|has\s+not\s+published|did\s+not\s+publish)", re.IGNORECASE)
+_INCONCLUSIVE_CUE_RE = re.compile(
+    r"\b(?:inconclusive|cannot\s+confirm|can't\s+confirm|unable\s+to\s+determine|partial|incomplete|uncertain|n/a)\b",
+    re.IGNORECASE,
+)
+_OPENS_NO_RE = re.compile(r"^\s*no(?:\s*[,—–:-]|\s+public|\s+matching|\b)", re.IGNORECASE)
+_OPENS_YES_RE = re.compile(r"^\s*yes(?:\s*[,—–:-]|\b)", re.IGNORECASE)
 
 
 @dataclass
@@ -856,12 +864,18 @@ def _format_aggregate_sentence(bundle: EvidenceBundle, is_lb: bool) -> str:
     return f"There {verb} {val_s} {noun} matching your query."
 
 
-def build_deterministic_answer(ask_body: dict[str, Any], bundle: EvidenceBundle) -> str:
+def build_deterministic_answer(
+    ask_body: dict[str, Any],
+    bundle: EvidenceBundle,
+    *,
+    plan_summary: Any | None = None,
+) -> str:
     """Build a strictly grounded, deterministic answer covering every QA-4 status & result type."""
     status = str(ask_body.get("status") or "failed")
     domain_state = ask_body.get("domain_state")
     warnings = [str(w) for w in (ask_body.get("warnings") or []) if w]
     interpreted = str(ask_body.get("interpreted_as") or "").strip()
+    expected_shape = getattr(plan_summary, "expected_answer_shape", None) if plan_summary is not None else None
 
     if status == "restricted":
         if domain_state == "IN_DOMAIN_RESTRICTED_SENSITIVE":
@@ -887,8 +901,16 @@ def build_deterministic_answer(ask_body: dict[str, Any], bundle: EvidenceBundle)
 
     if status == "empty":
         if ask_body.get("error_code") == "not_found":
-            return "No publicly visible record matched the requested identifier or name."
-        base = "No publicly visible records matched the factual query."
+            msg = "No publicly visible record matched the requested identifier or name."
+            return f"Inconclusive — {msg}" if expected_shape == "yes_no" else msg
+        if bundle.flags.get("scan_incomplete"):
+            msg = "The scan was incomplete; absence from these results is not definitive."
+            return f"Inconclusive — {msg}" if expected_shape == "yes_no" else msg
+        base = (
+            "No — no publicly visible records matched the factual query."
+            if expected_shape == "yes_no"
+            else "No publicly visible records matched the factual query."
+        )
         if bundle.suggestions_count > 0:
             base += f" {bundle.suggestions_count} optional semantic suggestion(s) are shown separately below (not factual matches)."
         return base
@@ -899,8 +921,9 @@ def build_deterministic_answer(ask_body: dict[str, Any], bundle: EvidenceBundle)
             if clar.get("message"):
                 return str(clar["message"])
             if ask_body.get("error_code") == "not_found":
-                return "The bounded search scan reached its budget before completing; absence from this partial scan is not definitive."
-            return "Only partial results are available for this request."
+                msg = "The bounded search scan reached its budget before completing; absence from this partial scan is not definitive."
+                return f"Inconclusive — {msg}" if expected_shape == "yes_no" else msg
+            return "Inconclusive — only partial results are available for this request." if expected_shape == "yes_no" else "Only partial results are available for this request."
         if bundle.result_type == "SuggestionSet" and bundle.suggestions_count > 0:
             return f"Showing {bundle.suggestions_count} optional semantic suggestion(s) separately below (not factual matches)."
         return interpreted or "No structured factual evidence was returned."
@@ -922,7 +945,18 @@ def build_deterministic_answer(ask_body: dict[str, Any], bundle: EvidenceBundle)
         else:
             parts.append(f"Comparison ({mode}): left = {left_s}, right = {right_s}, result = {val_s}.")
     elif rt in {"AggregateResult", "ScalarResult"}:
-        parts.append(_format_aggregate_sentence(bundle, is_lb))
+        agg_sent = _format_aggregate_sentence(bundle, is_lb)
+        if expected_shape == "yes_no":
+            if bundle.has_null_numeric_value:
+                agg_sent = f"Inconclusive — {agg_sent}"
+            elif isinstance(bundle.scalar_display, (int, float)) and not isinstance(bundle.scalar_display, bool):
+                if bundle.scalar_display > 0:
+                    agg_sent = f"Yes — {agg_sent}"
+                elif is_lb or flags.get("scan_incomplete"):
+                    agg_sent = f"Inconclusive — {agg_sent}"
+                else:
+                    agg_sent = f"No — {agg_sent}"
+        parts.append(agg_sent)
     elif bundle.is_explain_result:
         parts.append(" ".join(str(it.get("summary") or "") for it in bundle.items[:5]).strip() or "Explanation metadata returned.")
     else:
@@ -937,6 +971,8 @@ def build_deterministic_answer(ask_body: dict[str, Any], bundle: EvidenceBundle)
             header += ":"
         else:
             header = f"Retrieved {shown} factual record(s):"
+        if expected_shape == "yes_no":
+            header = f"Yes — {header}" if shown > 0 else f"Inconclusive — {header}"
         lines = [_build_item_line(it, rt) for it in displayed_items]
         if len(lines) >= 2:
             parts.append(header + "\n" + "\n".join(f"- {ln}" for ln in lines))
@@ -1314,23 +1350,119 @@ def _verify_segment_unit(
     return re.sub(r"\s{2,}", " ", text).strip(), issues, False
 
 
+def _check_task_fulfillment(
+    joined: str,
+    bundle: EvidenceBundle,
+    plan_summary: Any | None,
+) -> list[dict[str, Any]]:
+    """Conservative deterministic checks against trusted `PlanExecutionSummary` (Stage D-1)."""
+    if plan_summary is None:
+        return []
+    out: list[dict[str, Any]] = []
+    expected_shape = getattr(plan_summary, "expected_answer_shape", None)
+    is_lb = bool(bundle.flags.get("total_count_is_lower_bound"))
+    is_incomplete = is_lb or bool(bundle.flags.get("scan_incomplete"))
+
+    # 1. yes_no contract: reject direct polarity contradiction or missing framing.
+    if expected_shape == "yes_no":
+        has_positive = False
+        has_exact_zero = False
+        if bundle.result_type in {"AggregateResult", "ScalarResult"}:
+            if (
+                not bundle.has_null_numeric_value
+                and isinstance(bundle.scalar_display, (int, float))
+                and not isinstance(bundle.scalar_display, bool)
+            ):
+                if bundle.scalar_display > 0:
+                    has_positive = True
+                elif not is_incomplete:
+                    has_exact_zero = True
+        elif bundle.items:
+            has_positive = True
+
+        if has_positive and _OPENS_NO_RE.match(joined):
+            out.append(_issue(
+                "yes_no_polarity_contradiction",
+                "core",
+                "Answer began with 'No' despite positive matching factual evidence.",
+            ))
+        elif has_exact_zero and _OPENS_YES_RE.match(joined):
+            out.append(_issue(
+                "yes_no_polarity_contradiction",
+                "core",
+                "Answer began with 'Yes' despite zero matching factual evidence.",
+            ))
+        elif not (_YES_CUE_RE.search(joined) or _NO_CUE_RE.search(joined) or _INCONCLUSIVE_CUE_RE.search(joined)):
+            out.append(_issue(
+                "missing_yes_no_framing",
+                "core",
+                "Answer to a yes/no request omitted explicit affirmative, negative, or inconclusive framing.",
+            ))
+
+    # 2. table contract: grouped/ranked multi-row answers should use structured rows, not one run-on paragraph.
+    if (
+        expected_shape == "table"
+        and len(bundle.items) >= 3
+        and (bundle.result_type in {"GroupedResult", "RankedResult"} or bool(getattr(plan_summary, "group_by", ())))
+    ):
+        has_table_pipes = "|" in joined and joined.count("|") >= 4
+        has_multi_lines = joined.count("\n") >= 2
+        if not (has_table_pipes or has_multi_lines):
+            out.append(_issue(
+                "missing_table_format",
+                "core",
+                "Answer to a table request collapsed multiple grouped/ranked rows into a single prose block.",
+            ))
+
+    # 3. include_related_faculty attribution contract: when approved_faculty_names exist in evidence,
+    #    ensure at least one requested faculty name appears in the generated answer.
+    if getattr(plan_summary, "include_related_faculty", False):
+        expected_names: list[str] = []
+        for it in bundle.items:
+            if isinstance(it, dict):
+                names = it.get("approved_faculty_names")
+                if isinstance(names, list):
+                    for n in names:
+                        if isinstance(n, str) and n.strip():
+                            expected_names.append(n.strip())
+        if expected_names:
+            joined_low = joined.lower()
+            matched_any = False
+            for name in expected_names:
+                if name.lower() in joined_low:
+                    matched_any = True
+                    break
+                toks = [t for t in re.sub(r"[^a-zA-Z0-9\s]", " ", name).split() if len(t) >= 3]
+                if toks and re.search(rf"\b{re.escape(toks[-1])}\b", joined_low, re.IGNORECASE):
+                    matched_any = True
+                    break
+            if not matched_any:
+                out.append(_issue(
+                    "missing_requested_attribution",
+                    "core",
+                    "Requested faculty attribution was omitted despite approved faculty names existing in evidence.",
+                ))
+    return out
+
+
 def verify_generated_answer(
     *,
     raw_output: dict[str, Any] | None,
     bundle: EvidenceBundle,
     ask_body: dict[str, Any],
+    plan_summary: Any | None = None,
 ) -> VerificationResult:
     """Deterministically verify structured LLM answer segments against typed factual evidence."""
     if not bundle.has_factual_data:
         return VerificationResult(
-            answer=build_deterministic_answer(ask_body, bundle),
+            answer=build_deterministic_answer(ask_body, bundle, plan_summary=plan_summary),
             verification_status="not_applicable",
             issues=[],
         )
 
     if not isinstance(raw_output, dict):
         return VerificationResult(
-            answer=build_deterministic_answer(ask_body, bundle),
+            answer=build_deterministic_answer(ask_body, bundle, plan_summary=plan_summary),
             verification_status="fallback_deterministic",
             issues=[_issue("malformed_answer", "core", "Generated answer payload was missing or invalid.")],
         )
@@ -1338,7 +1470,7 @@ def verify_generated_answer(
     raw_segments = raw_output.get("segments")
     if not isinstance(raw_segments, list) or not raw_segments:
         return VerificationResult(
-            answer=build_deterministic_answer(ask_body, bundle),
+            answer=build_deterministic_answer(ask_body, bundle, plan_summary=plan_summary),
             verification_status="fallback_deterministic",
             issues=[_issue("empty_segments", "core", "Generated answer contained no structured segments.")],
         )
@@ -1428,11 +1560,18 @@ def verify_generated_answer(
             verified_texts.append(lim_clean)
 
     joined = " ".join(verified_texts).strip()
+    if not has_core_failure and len(joined.split()) >= 3 and plan_summary is not None:
+        task_issues = _check_task_fulfillment(joined, bundle, plan_summary)
+        if task_issues:
+            issues.extend(task_issues)
+            if any(i.get("severity") == "core" for i in task_issues):
+                has_core_failure = True
+
     if has_core_failure or len(joined.split()) < 3:
         if not has_core_failure and len(joined.split()) < 3:
             issues.append(_issue("incoherent_after_strip", "core", "Answer was empty or incoherent after removing invalid content."))
         return VerificationResult(
-            answer=build_deterministic_answer(ask_body, bundle),
+            answer=build_deterministic_answer(ask_body, bundle, plan_summary=plan_summary),
             verification_status="fallback_deterministic",
             issues=issues,
         )

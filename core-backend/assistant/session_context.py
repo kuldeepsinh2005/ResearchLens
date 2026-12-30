@@ -19,6 +19,7 @@ from publications.services import get_public_publications_queryset
 
 from assistant.ir import QueryPlan
 from assistant.runtime_types import TrustedResolutionBinding
+from assistant.trace_utils import sanitize_text_snippet
 from assistant.types import OperationType, ResultType
 
 MAX_RECENT_MESSAGES: int = 6
@@ -58,6 +59,8 @@ class ValidatedConversationContext:
     referenced_faculty_ids: tuple[str, ...] = ()
     referenced_department_ids: tuple[str, ...] = ()
     last_interpreted_summary: str | None = None
+    # Server-reverified canonical entity references ONLY (never accepted from clients).
+    canonical_entities: tuple[dict[str, str], ...] = ()
 
     def all_uuids(self) -> frozenset[str]:
         return frozenset(
@@ -183,40 +186,52 @@ def validate_conversation_context(raw: Any) -> ValidatedConversationContext:
 
 
 def reverify_context_uuids(ctx: ValidatedConversationContext) -> ValidatedConversationContext:
-    """Re-verify every carried-over UUID against current public querysets.
+    """Re-verify every carried-over UUID against current public querysets and rebuild canonical labels.
 
     Syntactically valid UUIDs that are nonexistent, inactive, or non-public are
-    silently dropped so private record existence is never leaked.
+    silently dropped so private record existence is never leaked. Canonical labels
+    always come strictly from live public DB rows, never from client input.
     """
     pub_ids: tuple[str, ...] = ()
-    if ctx.referenced_publication_ids:
-        found = {
-            str(x)
-            for x in get_public_publications_queryset()
-            .filter(id__in=list(ctx.referenced_publication_ids))
-            .values_list("id", flat=True)
-        }
-        pub_ids = tuple(x for x in ctx.referenced_publication_ids if x in found)
-
     fac_ids: tuple[str, ...] = ()
-    if ctx.referenced_faculty_ids:
-        found = {
-            str(x)
-            for x in get_active_public_faculty_queryset()
-            .filter(id__in=list(ctx.referenced_faculty_ids))
-            .values_list("id", flat=True)
-        }
-        fac_ids = tuple(x for x in ctx.referenced_faculty_ids if x in found)
-
     dept_ids: tuple[str, ...] = ()
-    if ctx.referenced_department_ids:
-        found = {
-            str(x)
-            for x in Department.objects.filter(
-                is_active=True, id__in=list(ctx.referenced_department_ids)
-            ).values_list("id", flat=True)
+    canonical: list[dict[str, str]] = []
+
+    if ctx.referenced_publication_ids:
+        pub_map = {
+            str(pid): sanitize_text_snippet(str(title or "").strip(), max_chars=160)
+            for pid, title in get_public_publications_queryset()
+            .filter(id__in=list(ctx.referenced_publication_ids))
+            .values_list("id", "title")
         }
-        dept_ids = tuple(x for x in ctx.referenced_department_ids if x in found)
+        pub_ids = tuple(x for x in ctx.referenced_publication_ids if x in pub_map)
+        for pid in pub_ids:
+            if pub_map[pid]:
+                canonical.append({"id": pid, "entity": "Publication", "label": pub_map[pid]})
+
+    if ctx.referenced_faculty_ids:
+        fac_map = {
+            str(fid): sanitize_text_snippet(str(name or "").strip(), max_chars=120)
+            for fid, name in get_active_public_faculty_queryset()
+            .filter(id__in=list(ctx.referenced_faculty_ids))
+            .values_list("id", "full_name")
+        }
+        fac_ids = tuple(x for x in ctx.referenced_faculty_ids if x in fac_map)
+        for fid in fac_ids:
+            if fac_map[fid]:
+                canonical.append({"id": fid, "entity": "FacultyProfile", "label": fac_map[fid]})
+
+    if ctx.referenced_department_ids:
+        dept_map = {
+            str(did): sanitize_text_snippet(f"{code} — {name}".strip(), max_chars=120)
+            for did, code, name in Department.objects.filter(
+                is_active=True, id__in=list(ctx.referenced_department_ids)
+            ).values_list("id", "code", "name")
+        }
+        dept_ids = tuple(x for x in ctx.referenced_department_ids if x in dept_map)
+        for did in dept_ids:
+            if dept_map[did]:
+                canonical.append({"id": did, "entity": "Department", "label": dept_map[did]})
 
     return ValidatedConversationContext(
         recent_messages=ctx.recent_messages,
@@ -224,6 +239,7 @@ def reverify_context_uuids(ctx: ValidatedConversationContext) -> ValidatedConver
         referenced_faculty_ids=fac_ids,
         referenced_department_ids=dept_ids,
         last_interpreted_summary=ctx.last_interpreted_summary,
+        canonical_entities=tuple(canonical),
     )
 
 
@@ -288,12 +304,67 @@ def validate_plan_uuids(
     return errors
 
 
+def _format_assistant_context_entry(interpreted_as: str | None, verified_summary: str | None) -> str:
+    interp = sanitize_text_snippet(interpreted_as or "", max_chars=MAX_MESSAGE_CHARS)
+    ver = sanitize_text_snippet(verified_summary or "", max_chars=MAX_SUMMARY_CHARS)
+    if interp and ver:
+        return f"Interpreted: {interp} | Result: {ver}"[:MAX_MESSAGE_CHARS]
+    return (ver or interp)[:MAX_MESSAGE_CHARS]
+
+
+def enrich_next_conversation_context(
+    next_ctx: dict[str, Any] | None,
+    *,
+    verified_summary: str | None,
+) -> dict[str, Any] | None:
+    """Attach a bounded verified factual answer summary into `next_conversation_context` (D-2).
+
+    Preserves the exact 5 allowlisted keys so the frontend contract stays unchanged.
+    """
+    if not isinstance(next_ctx, dict) or not verified_summary or not verified_summary.strip():
+        return next_ctx
+    clean_ver = sanitize_text_snippet(verified_summary.strip(), max_chars=MAX_SUMMARY_CHARS)
+    if not clean_ver:
+        return next_ctx
+
+    updated = dict(next_ctx)
+    raw_msgs = list(updated.get("recent_messages") or [])
+    prior_interp = ""
+    if raw_msgs and isinstance(raw_msgs[-1], dict) and raw_msgs[-1].get("role") == "assistant":
+        prior_interp = str(raw_msgs[-1].get("content") or "")
+        if prior_interp.startswith("Interpreted: ") and " | Result: " in prior_interp:
+            prior_interp = prior_interp.split(" | Result: ", 1)[0].removeprefix("Interpreted: ").strip()
+        raw_msgs[-1] = {
+            "role": "assistant",
+            "content": _format_assistant_context_entry(prior_interp, clean_ver),
+        }
+    else:
+        prior_interp = str(updated.get("last_interpreted_summary") or "")
+        raw_msgs.append({
+            "role": "assistant",
+            "content": _format_assistant_context_entry(prior_interp, clean_ver),
+        })
+        raw_msgs = raw_msgs[-MAX_RECENT_MESSAGES:]
+
+    updated["recent_messages"] = raw_msgs
+    if prior_interp:
+        short_interp = sanitize_text_snippet(prior_interp, max_chars=140)
+        combined = f"{short_interp} | {clean_ver}"
+        updated["last_interpreted_summary"] = sanitize_text_snippet(
+            combined, max_chars=MAX_SUMMARY_CHARS
+        )
+    else:
+        updated["last_interpreted_summary"] = clean_ver
+    return updated
+
+
 def build_next_conversation_context(
     *,
     final_result: Any | None,
     interpreted_as: str | None,
     prior_context: ValidatedConversationContext | None = None,
     question: str | None = None,
+    verified_summary: str | None = None,
 ) -> dict[str, Any]:
     """Construct next_conversation_context strictly from verified factual provenance source_ids.
 
@@ -326,11 +397,20 @@ def build_next_conversation_context(
     recent: list[dict[str, str]] = list(prior_context.recent_messages) if prior_context else []
     if question and question.strip():
         recent.append({"role": "user", "content": question.strip()[:MAX_MESSAGE_CHARS]})
-    if interpreted_as and interpreted_as.strip():
+    if verified_summary and verified_summary.strip():
+        recent.append({
+            "role": "assistant",
+            "content": _format_assistant_context_entry(interpreted_as, verified_summary),
+        })
+    elif interpreted_as and interpreted_as.strip():
         recent.append({"role": "assistant", "content": interpreted_as.strip()[:MAX_MESSAGE_CHARS]})
     recent = recent[-MAX_RECENT_MESSAGES:]
 
-    summary = (interpreted_as or "").strip()[:MAX_SUMMARY_CHARS] or None
+    summary_raw = verified_summary or interpreted_as or ""
+    if verified_summary and interpreted_as:
+        short_interp = sanitize_text_snippet(interpreted_as, max_chars=140)
+        summary_raw = f"{short_interp} | {sanitize_text_snippet(verified_summary, max_chars=MAX_SUMMARY_CHARS)}"
+    summary = summary_raw.strip()[:MAX_SUMMARY_CHARS] or None
     return {
         "recent_messages": recent,
         "referenced_publication_ids": pub_ids,
@@ -358,24 +438,41 @@ def plan_fingerprint(
 
 
 def build_untrusted_context_payload(ctx: ValidatedConversationContext) -> dict[str, Any]:
-    """Serialize reverified context as compact untrusted data for the LLM user message."""
+    """Serialize reverified context and server-derived canonical entity labels for the LLM user message."""
     ambiguous_pronoun_hints: list[str] = []
+    fac_entities = [e for e in ctx.canonical_entities if e.get("entity") == "FacultyProfile"]
+    pub_entities = [e for e in ctx.canonical_entities if e.get("entity") == "Publication"]
+    dept_entities = [e for e in ctx.canonical_entities if e.get("entity") == "Department"]
+
     if len(ctx.referenced_faculty_ids) > 1:
         ambiguous_pronoun_hints.append(
             "Multiple faculty IDs exist in context; if the user uses a singular reference "
             "('he', 'she', 'that faculty'), do NOT guess one arbitrarily."
+        )
+    elif len(fac_entities) == 1:
+        ambiguous_pronoun_hints.append(
+            f"Single faculty in context: {fac_entities[0]['label']!r}; singular pronouns ('he'/'she'/'his'/'her') refer to this entity unless a new name is given."
         )
     if len(ctx.referenced_publication_ids) > 1:
         ambiguous_pronoun_hints.append(
             "Multiple publication IDs exist in context; if the user uses a singular reference "
             "('it', 'that paper'), do NOT guess one arbitrarily."
         )
+    elif len(pub_entities) == 1:
+        ambiguous_pronoun_hints.append(
+            f"Single publication in context: {pub_entities[0]['label']!r}; singular references ('it'/'that paper') refer to this entity unless a new title is given."
+        )
     if len(ctx.referenced_department_ids) > 1:
         ambiguous_pronoun_hints.append(
             "Multiple department IDs exist in context; if the user uses a singular reference "
             "('that department'), do NOT guess one arbitrarily."
         )
-    return {
+    elif len(dept_entities) == 1:
+        ambiguous_pronoun_hints.append(
+            f"Single department in context: {dept_entities[0]['label']!r}."
+        )
+
+    payload: dict[str, Any] = {
         "recent_messages": list(ctx.recent_messages),
         "referenced_publication_ids": list(ctx.referenced_publication_ids),
         "referenced_faculty_ids": list(ctx.referenced_faculty_ids),
@@ -383,6 +480,9 @@ def build_untrusted_context_payload(ctx: ValidatedConversationContext) -> dict[s
         "last_interpreted_summary": ctx.last_interpreted_summary,
         "reference_notes": ambiguous_pronoun_hints,
     }
+    if ctx.canonical_entities:
+        payload["referenced_entities"] = [dict(e) for e in ctx.canonical_entities]
+    return payload
 
 
 def parse_standalone_uuid(text: str | None) -> str | None:
@@ -408,6 +508,7 @@ __all__ = [
     "ValidatedConversationContext",
     "build_next_conversation_context",
     "build_untrusted_context_payload",
+    "enrich_next_conversation_context",
     "parse_standalone_uuid",
     "plan_fingerprint",
     "reverify_context_uuids",

@@ -240,6 +240,7 @@ class PlannerOutcome:
     error_code: str | None = None
     warnings: tuple[str, ...] = ()
     include_related_faculty: bool = False
+    plan_summary: Any | None = None
 
 
 _MAX_REPAIR_PLAN_CHARS = 2000
@@ -506,6 +507,8 @@ def plan_with_llm(
             errors.extend(uuid_errors)
 
         if not errors and compiled is not None:
+            from .intent_summary import build_plan_summary_from_plan
+
             decision = decision_for_llm_domain_state(compiled.domain_state)
             interpreted = describe_plan(compiled)
             return PlannerOutcome(
@@ -518,6 +521,11 @@ def plan_with_llm(
                 repair_attempts=repair_attempts,
                 llm_calls_used=llm_calls_used,
                 error_code=None if decision.is_answerable else decision.reason_code,
+                plan_summary=build_plan_summary_from_plan(
+                    compiled,
+                    raw_spec=None,
+                    trusted_bindings=trusted_bindings,
+                ),
             )
 
         last_errors = redact_validation_errors(errors)

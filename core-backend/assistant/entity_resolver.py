@@ -15,6 +15,8 @@ import re
 from typing import Any
 import uuid
 
+from django.contrib.postgres.search import SearchQuery, SearchVector
+from django.db import DatabaseError, connection, transaction
 from django.db.models import Q
 from rest_framework.exceptions import ValidationError as DrfValidationError
 
@@ -40,6 +42,7 @@ HIGH_CONFIDENCE_MIN_SCORE: float = 0.88
 HIGH_CONFIDENCE_MIN_MARGIN: float = 0.08
 SUGGESTED_MIN_SCORE: float = 0.65
 MAX_CANDIDATES: int = 10
+PUBLICATION_CANDIDATE_BUDGET: int = 200
 
 _POSSESSIVE_SUFFIX_RE = re.compile(r"['’]s\b", re.IGNORECASE)
 _CONVERSATIONAL_SUFFIX_RE = re.compile(
@@ -424,7 +427,7 @@ def _resolve_publication(raw_query: str) -> ResolutionResultData:
                 row.title,
                 1.0,
                 "exact_uuid",
-                {"publication_year": row.publication_year, "doi": row.doi},
+                {"publication_year": row.publication_year, "doi": row.doi, "venue_name": row.venue_name},
             )
             return _finalize_scored_candidates("Publication", raw_query, [cand], [], [])
         return ResolutionResultData("Publication", raw_query, ResolutionOutcome.NOT_FOUND, None, (), ("UUID not found among public publications.",))
@@ -433,36 +436,161 @@ def _resolve_publication(raw_query: str) -> ResolutionResultData:
     norm_doi = normalize_doi(cleaned)
     norm_q_title = normalize_title(cleaned)
 
-    # Fast exact DOI check first
+    def _pub_extra(p: Any) -> dict[str, Any]:
+        return {"publication_year": p.publication_year, "doi": p.doi, "venue_name": p.venue_name}
+
+    # 1. Fast exact normalized DOI lookup
     if norm_doi and ("10." in norm_doi):
         doi_rows = list(qs.filter(normalized_doi=norm_doi)[:MAX_CANDIDATES])
         if doi_rows:
             cands = [
-                ResolutionCandidate(
-                    "Publication",
-                    str(p.id),
-                    p.title,
-                    1.0,
-                    "exact_normalized_doi",
-                    {"publication_year": p.publication_year, "doi": p.doi},
-                )
+                ResolutionCandidate("Publication", str(p.id), p.title, 1.0, "exact_normalized_doi", _pub_extra(p))
                 for p in doi_rows
             ]
             return _finalize_scored_candidates("Publication", raw_query, cands, [], [])
 
+    # 2. Fast indexed exact / normalized full-title lookup before candidate retrieval
+    if cleaned or norm_q_title:
+        eq_q = Q(title__iexact=cleaned)
+        if norm_q_title:
+            eq_q |= Q(normalized_title=norm_q_title)
+        eq_rows = list(
+            qs.filter(eq_q).only("id", "title", "normalized_title", "publication_year", "doi", "venue_name")[: MAX_CANDIDATES + 1]
+        )
+        if eq_rows:
+            exact_hits: list[ResolutionCandidate] = []
+            norm_hits: list[ResolutionCandidate] = []
+            for p in eq_rows[:MAX_CANDIDATES]:
+                if p.title.strip().lower() == cleaned.lower():
+                    exact_hits.append(ResolutionCandidate("Publication", str(p.id), p.title, 1.0, "exact_title", _pub_extra(p)))
+                elif norm_q_title and p.normalized_title == norm_q_title:
+                    norm_hits.append(ResolutionCandidate("Publication", str(p.id), p.title, 1.0, "normalized_title", _pub_extra(p)))
+            if exact_hits or norm_hits:
+                if len(eq_rows) > MAX_CANDIDATES:
+                    return ResolutionResultData(
+                        entity_name="Publication",
+                        query=raw_query,
+                        outcome=ResolutionOutcome.AMBIGUOUS,
+                        resolved_id=None,
+                        candidates=tuple((exact_hits + norm_hits)[:MAX_CANDIDATES]),
+                        match_evidence=("Multiple exact or normalized publication title matches found.",),
+                    )
+                return _finalize_scored_candidates("Publication", raw_query, exact_hits, norm_hits, [])
+
+    if not norm_q_title:
+        return ResolutionResultData(
+            entity_name="Publication",
+            query=raw_query,
+            outcome=ResolutionOutcome.NOT_FOUND,
+            resolved_id=None,
+            candidates=(),
+            match_evidence=("No searchable publication title text provided.",),
+        )
+
+    # 3. Bounded SQL candidate retrieval (PostgreSQL GIN FTS -> icontains -> token -> typo anchor).
+    #    Avoids loading the entire corpus into Python while keeping public visibility enforced.
+    budget = PUBLICATION_CANDIDATE_BUDGET
+    only_fields = ("id", "title", "normalized_title", "publication_year", "doi", "venue_name")
+    q_tokens = [tok for tok in norm_q_title.split() if len(tok) >= 2]
+    sig_tokens = [tok for tok in norm_q_title.split() if len(tok) >= 3]
+    rows: list[Any] = []
+    retrieval_stage = "none"
+
+    # 3a. PostgreSQL FTS over existing GIN index `idx_pub_norm_title_fts` (config='simple')
+    if connection.vendor == "postgresql" and norm_q_title:
+        try:
+            sv = SearchVector("normalized_title", config="simple")
+            sq = SearchQuery(norm_q_title, config="simple", search_type="plain")
+            with transaction.atomic():
+                rows = list(qs.annotate(_title_sv=sv).filter(_title_sv=sq).only(*only_fields)[: budget + 1])
+            if rows:
+                retrieval_stage = "fts"
+        except DatabaseError:
+            rows = []
+
+    # 3b. Bounded substring fallback on normalized_title
+    if not rows and norm_q_title:
+        try:
+            with transaction.atomic():
+                rows = list(qs.filter(normalized_title__icontains=norm_q_title).only(*only_fields)[: budget + 1])
+            if rows:
+                retrieval_stage = "phrase_icontains"
+        except DatabaseError:
+            rows = []
+
+    # 3c. Bounded token fallback (all significant tokens first, then any significant token)
+    if not rows and sig_tokens:
+        try:
+            and_q = Q()
+            for tok in sig_tokens[:8]:
+                and_q &= Q(normalized_title__icontains=tok)
+            with transaction.atomic():
+                rows = list(qs.filter(and_q).only(*only_fields)[: budget + 1])
+            if rows:
+                retrieval_stage = "token_and"
+            else:
+                or_q = Q()
+                for tok in sig_tokens[:8]:
+                    or_q |= Q(normalized_title__icontains=tok)
+                with transaction.atomic():
+                    rows = list(qs.filter(or_q).only(*only_fields)[: budget + 1])
+                if rows:
+                    retrieval_stage = "token_or"
+        except DatabaseError:
+            rows = []
+
+    # 3d. Bounded 3-char prefix/suffix anchor fallback strictly for typos when lexical stages returned 0 rows
+    if not rows and sig_tokens:
+        try:
+            anchor_q = Q()
+            for tok in sig_tokens[:6]:
+                anchor_q |= (
+                    Q(normalized_title__istartswith=tok[:3])
+                    | Q(normalized_title__icontains=f" {tok[:3]}")
+                    | Q(normalized_title__iendswith=tok[-3:])
+                    | Q(normalized_title__icontains=f"{tok[-3:]} ")
+                )
+            with transaction.atomic():
+                rows = list(qs.filter(anchor_q).only(*only_fields)[: budget + 1])
+            if rows:
+                retrieval_stage = "typo_anchor"
+        except DatabaseError:
+            rows = []
+
+    truncated = len(rows) > budget
+    if truncated:
+        rows = rows[:budget]
+
     exact: list[ResolutionCandidate] = []
     normalized: list[ResolutionCandidate] = []
+    phrase_hits: list[ResolutionCandidate] = []
     scored: list[ResolutionCandidate] = []
+    phrase_re = re.compile(rf"(?<![a-z0-9]){re.escape(norm_q_title)}(?![a-z0-9])") if len(q_tokens) >= 2 else None
 
-    for pub in qs.only("id", "title", "normalized_title", "publication_year", "doi"):
-        extra = {"publication_year": pub.publication_year, "doi": pub.doi}
+    for pub in rows:
+        extra = _pub_extra(pub)
         if pub.title.strip().lower() == cleaned.lower():
             exact.append(ResolutionCandidate("Publication", str(pub.id), pub.title, 1.0, "exact_title", extra))
             continue
-        if norm_q_title and pub.normalized_title == norm_q_title:
+        if pub.normalized_title == norm_q_title:
             normalized.append(ResolutionCandidate("Publication", str(pub.id), pub.title, 1.0, "normalized_title", extra))
             continue
+
+        is_phrase_hit = bool(phrase_re and phrase_re.search(pub.normalized_title or ""))
         sim = _similarity(norm_q_title, pub.normalized_title)
+        if is_phrase_hit:
+            phrase_hits.append(
+                ResolutionCandidate(
+                    "Publication",
+                    str(pub.id),
+                    pub.title,
+                    min(max(sim, 0.78), HIGH_CONFIDENCE_MIN_SCORE - 0.01),
+                    "partial_title_match",
+                    extra,
+                )
+            )
+            continue
+
         if sim >= SUGGESTED_MIN_SCORE:
             scored.append(
                 ResolutionCandidate(
@@ -474,8 +602,92 @@ def _resolve_publication(raw_query: str) -> ResolutionResultData:
                     extra,
                 )
             )
+        elif retrieval_stage in {"fts", "token_and"} and len(q_tokens) >= 2:
+            # All query tokens matched in SQL (reordered fragment) -> keep as SUGGESTED only.
+            token_overlap = len(set(q_tokens) & set((pub.normalized_title or "").split())) / max(len(set(q_tokens)), 1)
+            if token_overlap >= 0.75:
+                scored.append(
+                    ResolutionCandidate(
+                        "Publication",
+                        str(pub.id),
+                        pub.title,
+                        min(max(sim, 0.70), HIGH_CONFIDENCE_MIN_SCORE - 0.01),
+                        "partial_token_match",
+                        extra,
+                    )
+                )
 
-    return _finalize_scored_candidates("Publication", raw_query, exact, normalized, scored)
+    # Clear unique partial-title phrase (>= 3 tokens, single candidate in non-truncated retrieval)
+    # resolves to HIGH_CONFIDENCE; shorter generic fragments (1-2 tokens) or multiple hits stay
+    # SUGGESTED / AMBIGUOUS and are NEVER silently auto-selected.
+    if (
+        not truncated
+        and not exact
+        and not normalized
+        and len(phrase_hits) == 1
+        and len(scored) == 0
+        and len(q_tokens) >= 3
+    ):
+        only = phrase_hits[0]
+        promoted = ResolutionCandidate(
+            only.entity_name,
+            only.record_id,
+            only.display_label,
+            0.89,
+            "unique_partial_title_phrase",
+            only.extra,
+        )
+        return ResolutionResultData(
+            entity_name="Publication",
+            query=raw_query,
+            outcome=ResolutionOutcome.HIGH_CONFIDENCE,
+            resolved_id=promoted.record_id,
+            candidates=(promoted,),
+            match_evidence=(
+                f"unique_partial_title_phrase via bounded {retrieval_stage} retrieval ({len(q_tokens)} tokens matched exactly 1 public publication).",
+            ),
+        )
+
+    combined_scored = phrase_hits + scored
+    if truncated and not exact and not normalized:
+        ordered = tuple(sorted(combined_scored, key=lambda x: (-round(x.score, 6), x.display_label, x.record_id))[:MAX_CANDIDATES])
+        evidence_msg = (
+            f"Candidate population exceeded resolution budget ({budget}); result is truncated and not auto-resolved."
+            if ordered
+            else f"Bounded resolution budget ({budget}) exceeded with no qualifying candidates scored; NOT_FOUND is not definitive."
+        )
+        return ResolutionResultData(
+            entity_name="Publication",
+            query=raw_query,
+            outcome=ResolutionOutcome.AMBIGUOUS if len(ordered) > 1 else (ResolutionOutcome.SUGGESTED if ordered else ResolutionOutcome.NOT_FOUND),
+            resolved_id=None,
+            candidates=ordered,
+            match_evidence=(evidence_msg,),
+        )
+
+    # Two or more contiguous phrase hits must remain strictly AMBIGUOUS (never auto-selected).
+    if not exact and not normalized and len(phrase_hits) > 1:
+        ordered = tuple(sorted(phrase_hits + scored, key=lambda x: (-round(x.score, 6), x.display_label, x.record_id))[:MAX_CANDIDATES])
+        return ResolutionResultData(
+            entity_name="Publication",
+            query=raw_query,
+            outcome=ResolutionOutcome.AMBIGUOUS,
+            resolved_id=None,
+            candidates=ordered,
+            match_evidence=(f"Partial title fragment matched multiple public publications ({len(phrase_hits)}); explicit selection required.",),
+        )
+
+    res = _finalize_scored_candidates("Publication", raw_query, exact, normalized, combined_scored)
+    if truncated and res.outcome in {ResolutionOutcome.EXACT, ResolutionOutcome.NORMALIZED}:
+        return ResolutionResultData(
+            entity_name="Publication",
+            query=raw_query,
+            outcome=ResolutionOutcome.AMBIGUOUS,
+            resolved_id=None,
+            candidates=res.candidates,
+            match_evidence=(f"Candidate population exceeded resolution budget ({budget}); uniqueness cannot be guaranteed.",),
+        )
+    return res
 
 
 def _resolve_publication_author(raw_query: str) -> ResolutionResultData:

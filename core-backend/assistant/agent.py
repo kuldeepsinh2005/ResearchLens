@@ -13,7 +13,7 @@ candidates, never widens AND to OR, and never runs Ollama inside DB transactions
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import re
 import time
 from typing import Any
@@ -43,6 +43,7 @@ from assistant.types import (
 )
 
 from .domain_gate import DomainGateDecision, check_stage1_hard_block
+from .intent_summary import PlanExecutionSummary, build_plan_summary_from_plan
 from .ollama_client import MIN_OLLAMA_DEADLINE_S, OllamaPlannerError
 from .planner import plan_with_llm
 from .session_context import (
@@ -281,8 +282,15 @@ def _direct_uuid_lookup(
         warnings: list[str] = []
         _collect_provenance_flags(obs, warnings)
         interpreted = f"Direct public lookup for {ent} by identifier."
+        direct_summary = PlanExecutionSummary(
+            domain_state=DomainState.IN_DOMAIN_ANSWERABLE.value,
+            intent="lookup",
+            target_entity=ent,
+        )
         return {
             "http_status": 200,
+            "_plan_execution_summary": direct_summary,
+            "_context_entities": prior_context.canonical_entities,
             "body": {
                 "status": "ok",
                 "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
@@ -621,10 +629,18 @@ def _run_agent_ask_impl(
     suggestions: list[dict[str, Any]] = []
     last_factual_obs: ExecutionObservation | None = None
     last_interpreted = ""
+    last_plan_summary: PlanExecutionSummary | None = None
     previous_step_summary: str | None = None
     adaptive_instruction: str | None = None
     empty_followup_used = False
     include_related_faculty = False
+
+    def _effective_plan_summary() -> PlanExecutionSummary | None:
+        if last_plan_summary is None:
+            return None
+        if include_related_faculty and not last_plan_summary.include_related_faculty:
+            return replace(last_plan_summary, include_related_faculty=True)
+        return last_plan_summary
 
     def _finish_with_preserved_evidence(
         *,
@@ -638,6 +654,8 @@ def _run_agent_ask_impl(
             final = last_factual_obs.final_result
             return {
                 "http_status": 200,
+                "_plan_execution_summary": _effective_plan_summary(),
+                "_context_entities": reverified_ctx.canonical_entities,
                 "body": {
                     "status": "partial_data",
                     "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
@@ -859,6 +877,11 @@ def _run_agent_ask_impl(
                 )
         else:
             last_interpreted = outcome.interpreted_as
+            last_plan_summary = getattr(outcome, "plan_summary", None) or build_plan_summary_from_plan(
+                plan,
+                raw_spec=None,
+                trusted_bindings=tuple(active_bindings),
+            )
 
         fp = plan_fingerprint(plan, active_bindings)
         if fp in seen_fingerprints:
@@ -956,6 +979,8 @@ def _run_agent_ask_impl(
                 }
             return {
                 "http_status": 200,
+                "_plan_execution_summary": _effective_plan_summary(),
+                "_context_entities": reverified_ctx.canonical_entities,
                 "body": {
                     "status": "empty" if last_factual_obs is not None else "ok",
                     "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
@@ -1126,6 +1151,8 @@ def _run_agent_ask_impl(
             return {
                 "http_status": 200,
                 "_include_related_faculty": include_related_faculty,
+                "_plan_execution_summary": _effective_plan_summary(),
+                "_context_entities": reverified_ctx.canonical_entities,
                 "body": {
                     "status": "partial_data",
                     "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
@@ -1173,6 +1200,8 @@ def _run_agent_ask_impl(
                 continue
             return {
                 "http_status": 200,
+                "_plan_execution_summary": _effective_plan_summary(),
+                "_context_entities": reverified_ctx.canonical_entities,
                 "body": {
                     "status": "empty",
                     "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
@@ -1241,6 +1270,8 @@ def _run_agent_ask_impl(
         return {
             "http_status": 200,
             "_include_related_faculty": include_related_faculty,
+            "_plan_execution_summary": _effective_plan_summary(),
+            "_context_entities": reverified_ctx.canonical_entities,
             "body": {
                 "status": "ok",
                 "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
@@ -1269,6 +1300,8 @@ def _run_agent_ask_impl(
         final = last_factual_obs.final_result
         return {
             "http_status": 200,
+            "_plan_execution_summary": _effective_plan_summary(),
+            "_context_entities": reverified_ctx.canonical_entities,
             "body": {
                 "status": "empty" if last_factual_obs.status == ObservationStatus.EMPTY else "partial_data",
                 "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,

@@ -24,10 +24,15 @@ from .agent import run_agent_ask
 from .answer_generator import synthesize_and_verify_answer
 from .domain_gate import check_stage1_hard_block
 from .evidence_builder import build_evidence_bundle
+from .intent_summary import build_verified_context_summary, enrich_plan_summary_with_execution
 from .ollama_client import OllamaPlannerError
 from .planner import plan_with_llm
 from .serializers import RequestValidationError, validate_assistant_v2_request
-from .session_context import parse_standalone_uuid, reverify_context_uuids
+from .session_context import (
+    enrich_next_conversation_context,
+    parse_standalone_uuid,
+    reverify_context_uuids,
+)
 from .trace_utils import append_trace_entry, build_trace_entry, describe_plan
 
 
@@ -285,12 +290,20 @@ class AssistantV2AskView(APIView):
         # QA-5: Evidence construction, bounded synthesis (when factual data exists),
         # and deterministic claim-to-evidence verification — strictly outside DB timeouts.
         include_related_faculty = bool(result.get("_include_related_faculty"))
+        context_entities = tuple(result.get("_context_entities") or ())
         bundle = build_evidence_bundle(body, include_related_faculty=include_related_faculty)
+        plan_summary = enrich_plan_summary_with_execution(
+            result.get("_plan_execution_summary"),
+            ask_body=body,
+            bundle=bundle,
+        )
         verified, extra_warnings = synthesize_and_verify_answer(
             question=question,
             ask_body=body,
             bundle=bundle,
             remaining_deadline_s=remaining_deadline_s,
+            plan_summary=plan_summary,
+            context_entities=context_entities,
         )
 
         warnings = list(body.get("warnings") or [])
@@ -303,6 +316,15 @@ class AssistantV2AskView(APIView):
         body["evidence"] = bundle.to_api_dict()
         body["verification_status"] = verified.verification_status
         body["verification_issues"] = verified.issues
+        verified_ctx_summary = build_verified_context_summary(
+            ask_body=body,
+            bundle=bundle,
+            plan_summary=plan_summary,
+        )
+        body["next_conversation_context"] = enrich_next_conversation_context(
+            body.get("next_conversation_context"),
+            verified_summary=verified_ctx_summary,
+        )
         body["duration_ms"] = _elapsed_ms(started)
         return Response(body, status=result["http_status"])
 
