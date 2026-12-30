@@ -391,6 +391,17 @@ def _query_spec_few_shot_examples() -> list[dict[str, Any]]:
             ),
         },
         {
+            "q": "Find faculty who published in both 2025 and 2024.",
+            "spec": _empty_spec(
+                intent="list",
+                target_entity="FacultyProfile",
+                filters=[
+                    {"kind": "literal", "field": "publication_year", "op": "eq", "value": 2025},
+                    {"kind": "literal", "field": "publication_year", "op": "eq", "value": 2024},
+                ],
+            ),
+        },
+        {
             "q": "What is the h-index or journal impact factor of a faculty member?",
             "spec": _empty_spec(domain_state=DomainState.IN_DOMAIN_UNAVAILABLE_DATA.value),
         },
@@ -434,11 +445,16 @@ def build_query_spec_registry_summary() -> str:
     return "\n".join(lines)
 
 
+def _compact_spec_for_prompt(spec: dict[str, Any]) -> dict[str, Any]:
+    """Strip keys whose value is None or [] for compact prompt serialization (keeping domain_state)."""
+    return {k: v for k, v in spec.items() if k == "domain_state" or (v is not None and v != [])}
+
+
 def build_query_spec_prompt() -> str:
     """Build compact system instructions for the flat `QuerySpec` LLM planner."""
     registry = build_query_spec_registry_summary()
     examples_json = json.dumps(
-        [{"q": ex["q"], "spec": ex["spec"]} for ex in _query_spec_few_shot_examples()],
+        [{"q": ex["q"], "spec": _compact_spec_for_prompt(ex["spec"])} for ex in _query_spec_few_shot_examples()],
         ensure_ascii=False,
         separators=(",", ":"),
     )
@@ -468,6 +484,7 @@ def build_query_spec_prompt() -> str:
         "Never use moderation fields (approval_status, is_removed) or denied fields.\n"
         "4. 'current calendar year' -> relative_date(publication_year, eq, 1, 'years', 'current_calendar_year'). "
         "Explicit year Y (e.g. 'in 2026') -> kind='literal', field='publication_year', op='eq', value=Y (NEVER relative_date with amount=Y). "
+        "For 'published in both Y1 and Y2' -> target_entity='FacultyProfile', two literal filters on publication_year eq Y1 and eq Y2, compare=null (NEVER relative_date). "
         "'past 2 years' -> relative_date(publication_date, gte, 2, 'years', 'past').\n"
         "5. 'who published the most in year Y' -> intent='rank', target_entity='Publication', filter publication_year eq Y, "
         "relationship='approved_faculty', group_by=['id'], requested_k=1, descending=true, include_ties=true. "
@@ -482,6 +499,7 @@ def build_query_spec_prompt() -> str:
         "9. Never invent UUIDs or SQL. On repair_request, preserve original intent and fix all listed errors.\n"
         "10. Set include_related_faculty=true when listing/ranking Publication records and the user also asks to name the faculty/authors behind each paper.\n\n"
         f"{registry}\n\n"
+        "Omitted optional fields default to null / [].\n"
         f"EXAMPLES:{examples_json}"
     )
 
@@ -1036,6 +1054,97 @@ def compile_query_spec_to_plan(
             cur_pub = na
         _validate_dag_budget(nodes)
         return {"plan_id": "qs_shared_pubs", "domain_state": ds_raw, "output_node_id": cur_pub, "nodes": nodes}
+
+    # 3b. Two-year / cohort faculty intersection:
+    # "Find faculty who published in both Y1 and Y2" ->
+    # scan(FacultyProfile) -> [dept filter] -> [fac filters]
+    #   -> join(semi, filter(scan(Publication), year==Y1))
+    #   -> join(semi, filter(scan(Publication), year==Y2))
+    if (
+        intent in {"list", "count"}
+        and target_entity == "FacultyProfile"
+        and not bound_facs
+        and not bound_pubs
+        and (rel_spec is None or rel_spec.name == "approved_faculty")
+        and len(filters) >= 2
+    ):
+        year_eqs: list[int] = []
+        other_filters: list[dict[str, Any]] = []
+        for flt in filters:
+            if not isinstance(flt, dict):
+                other_filters.append(flt)
+                continue
+            fspec_y = _resolve_field_spec(flt.get("field"), "Publication") if isinstance(flt.get("field"), str) else None
+            if (
+                flt.get("kind") == "literal"
+                and flt.get("op") == "eq"
+                and fspec_y is not None
+                and fspec_y.entity == "Publication"
+                and fspec_y.logical_name == "publication_year"
+            ):
+                cy, cy_err = _coerce_scalar(flt.get("value"), fspec_y)
+                if cy_err or not isinstance(cy, int) or isinstance(cy, bool):
+                    raise QueryPlanValidationError([cy_err or f"Invalid publication_year value: {flt.get('value')!r}."])
+                if cy not in year_eqs:
+                    year_eqs.append(cy)
+            else:
+                other_filters.append(flt)
+        if len(year_eqs) == 2:
+            fac_flts, ferrs = _split_filters_by_entity(other_filters, ("FacultyProfile",))
+            if ferrs:
+                raise QueryPlanValidationError(ferrs)
+            n_fac = _next_id()
+            nodes.append(_make_node(n_fac, OperationType.SCAN, [], "EntitySet", entity="FacultyProfile"))
+            fac_cur = n_fac
+            if bound_depts:
+                nf_d = _next_id()
+                nodes.append(_make_node(nf_d, OperationType.FILTER, [fac_cur], "RecordSet", field="department_id", predicate_op="eq", value=bound_depts[0].resolved_id))
+                fac_cur = nf_d
+            fac_cur, f_errs = _append_filter_nodes(nodes, fac_cur, "FacultyProfile", fac_flts["FacultyProfile"], counter)
+            if f_errs:
+                raise QueryPlanValidationError(f_errs)
+            for yr in year_eqs:
+                n_pub = _next_id()
+                nodes.append(_make_node(n_pub, OperationType.SCAN, [], "EntitySet", entity="Publication"))
+                n_yf = _next_id()
+                nodes.append(
+                    _make_node(
+                        n_yf,
+                        OperationType.FILTER,
+                        [n_pub],
+                        "RecordSet",
+                        field="publication_year",
+                        predicate_op="eq",
+                        value=yr,
+                    )
+                )
+                nj = _next_id()
+                nodes.append(
+                    _make_node(
+                        nj,
+                        OperationType.JOIN,
+                        [fac_cur, n_yf],
+                        "RecordSet",
+                        relationship="approved_faculty",
+                        direction="reverse",
+                        join_mode="semi",
+                    )
+                )
+                fac_cur = nj
+            if intent == "count":
+                na = _next_id()
+                nodes.append(
+                    _make_node(
+                        na,
+                        OperationType.AGGREGATE,
+                        [fac_cur],
+                        "AggregateResult",
+                        count_unit=CountUnit.FACULTY_MEMBERS.value,
+                    )
+                )
+                fac_cur = na
+            _validate_dag_budget(nodes)
+            return {"plan_id": "qs_fac_multi_year", "domain_state": ds_raw, "output_node_id": fac_cur, "nodes": nodes}
 
     # 4. Faculty with >=1 approved publication (DAG-03 style semi-join)
     if (

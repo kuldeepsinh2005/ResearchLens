@@ -403,6 +403,7 @@ class EvidenceBundle:
     suggestions_count: int = 0
     excluded_suggestion_ids: frozenset[str] = field(default_factory=frozenset)
     quoted_literals: tuple[str, ...] = ()
+    applied_filter_years: tuple[int, ...] = ()
 
     def to_api_dict(self) -> dict[str, Any]:
         """Serialize compact bounded evidence payload exposed additively on `/v2/ask/`."""
@@ -427,6 +428,7 @@ class EvidenceBundle:
             "evidence_truncated": self.evidence_truncated,
             "omitted_row_count": self.omitted_row_count,
             "suggestions_excluded_count": self.suggestions_count,
+            "applied_filter_years": list(self.applied_filter_years),
         }
 
     def to_llm_dict(self) -> dict[str, Any]:
@@ -754,6 +756,13 @@ def build_evidence_bundle(
 
     # Deduplicate quoted literals longest-first for safe verifier masking.
     unique_literals = tuple(sorted(set(quoted_literals), key=len, reverse=True))
+    raw_filter_years = provenance.get("applied_filter_years")
+    applied_filter_years = tuple(
+        sorted({
+            y for y in (raw_filter_years if isinstance(raw_filter_years, (list, tuple)) else ())
+            if isinstance(y, int) and not isinstance(y, bool) and 1900 <= y <= 2100
+        })
+    )
 
     bundle = EvidenceBundle(
         status=status,
@@ -786,6 +795,7 @@ def build_evidence_bundle(
         suggestions_count=len(raw_suggestions),
         excluded_suggestion_ids=frozenset(excluded_sug_ids),
         quoted_literals=unique_literals,
+        applied_filter_years=applied_filter_years,
     )
 
     # Enforce MAX_EVIDENCE_CHARS = 10000 on the actual compact JSON string sent to Ollama.

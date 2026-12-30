@@ -174,6 +174,7 @@ QUERY_PLANNER_LLM_FALLBACK_ENABLED = (
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434").strip().rstrip("/")
 OLLAMA_ANSWER_MODEL = os.getenv("OLLAMA_ANSWER_MODEL", "qwen3:4b-instruct-2507-q4_K_M").strip()
 OLLAMA_ANSWER_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_ANSWER_TIMEOUT_SECONDS", "60.0"))
+OLLAMA_DISABLE_THINKING = os.getenv("OLLAMA_DISABLE_THINKING", "false").strip().lower() in {"1", "true", "yes"}
 QUERY_PLANNER_OLLAMA_MODEL = os.getenv("QUERY_PLANNER_OLLAMA_MODEL", "qwen3:4b-instruct-2507-q4_K_M").strip()
 ASSISTANT_V2_PLANNER_MODE = os.getenv("ASSISTANT_V2_PLANNER_MODE", "query_spec").strip()
 QUERY_PLANNER_TIMEOUT_SECONDS = float(os.getenv("QUERY_PLANNER_TIMEOUT_SECONDS", "5.0"))

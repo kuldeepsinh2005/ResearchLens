@@ -27,7 +27,7 @@ MAX_OUTPUT_FACULTY: int = 10
 MAX_OUTPUT_TABLE_ROWS: int = 25
 MAX_AGENT_ITERATIONS: int = 3
 DB_STATEMENT_TIMEOUT_MS: int = 3000
-OVERALL_REQUEST_TIMEOUT_S: float = 55.0
+OVERALL_REQUEST_TIMEOUT_S: float = 90.0
 MAX_EVIDENCE_CHARS: int = 10000
 
 # ---------------------------------------------------------------------------

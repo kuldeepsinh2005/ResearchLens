@@ -200,10 +200,16 @@ _COMPLETENESS_RIGHT_RE = re.compile(
 )
 _COMPLETENESS_LEFT_RE = re.compile(r"\b(?:missing|recorded|available)(?:\s+for)?\s*(?:=|:|is)?\s*$", re.IGNORECASE)
 _YEAR_LEFT_RE = re.compile(
-    r"\b(?:in|from|during|since|after|before|until|year|published(?:\s+in|\s+on)?|for)\s*(?:=|:|is)?\s*$",
+    r"\b(?:in|from|during|between|since|after|before|until|years?|published(?:\s+in|\s+on)?|for)\s*(?:both\s+)?(?:=|:|is)?\s*$",
     re.IGNORECASE,
 )
-_YEAR_RIGHT_RE = re.compile(r"^\s*year\b", re.IGNORECASE)
+_YEAR_RIGHT_RE = re.compile(r"^\s*years?\b", re.IGNORECASE)
+_CHAINED_YEAR_LEFT_RE = re.compile(
+    r"\b(?:in|from|during|between|since|for|both|years?)\s+"
+    r"(?:both\s+)?"
+    r"(?:(?:19\d{2}|20\d{2}|2100)\s*(?:,|and|&|or|to|[-–—]|through)\s*)+$",
+    re.IGNORECASE,
+)
 _COUNT_NOUN_RIGHT_RE = re.compile(
     r"^\s*(?:matching|unique|public|listed|returned|retrieved)?\s*"
     r"(?:publications?|papers?|records?|matches?|items?|results?|profiles?|faculty|authors?|co[-\s]?authors?|counts?)\b",
@@ -419,7 +425,7 @@ def _classify_numeric_cue(
         return "completeness"
     is_int_year = 1900 <= val <= 2100 and abs(val - round(val)) == 0
     if is_int_year and not _COUNT_NOUN_RIGHT_RE.search(right):
-        if _YEAR_LEFT_RE.search(left) or _YEAR_RIGHT_RE.search(right) or (
+        if _YEAR_LEFT_RE.search(left) or _YEAR_RIGHT_RE.search(right) or _CHAINED_YEAR_LEFT_RE.search(left_raw) or (
             left_raw.rstrip().endswith("(") and right_raw.lstrip().startswith(")")
         ):
             return "year"
@@ -524,12 +530,14 @@ def _validate_sentence_numbers(
         elif cue == "completeness":
             allowed = comp_nums
         elif cue == "year":
+            filter_years = {float(y) for y in bundle.applied_filter_years}
             if cited_items:
-                allowed = buckets.get("year", set())
+                item_years = buckets.get("year", set())
+                allowed = item_years if item_years else filter_years
             elif bundle.result_type in {"GroupedResult", "RankedResult"}:
-                allowed = buckets.get("year", set()) | buckets.get("group_key", set())
+                allowed = buckets.get("year", set()) | buckets.get("group_key", set()) | filter_years
             else:
-                allowed = set(summary_nums)
+                allowed = set(summary_nums) | filter_years
         elif cue == "rel_entry_count":
             if bundle.result_type == "RelationshipSet":
                 allowed = {float(len(cited_items))} if cited_items else retrieved_nums

@@ -166,7 +166,7 @@ def call_ollama_chat_json(
     if include_num_predict:
         options["num_predict"] = int(num_predict)
 
-    body = {
+    body: dict[str, Any] = {
         "model": model.strip(),
         "stream": False,
         "format": json_schema,
@@ -176,6 +176,8 @@ def call_ollama_chat_json(
             {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, separators=(",", ":"))},
         ],
     }
+    if getattr(settings, "OLLAMA_DISABLE_THINKING", False):
+        body["think"] = False
 
     try:
         with httpx.Client(timeout=effective_timeout, follow_redirects=False) as client:

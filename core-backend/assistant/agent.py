@@ -14,6 +14,7 @@ candidates, never widens AND to OR, and never runs Ollama inside DB transactions
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 import time
 from typing import Any
 
@@ -110,6 +111,52 @@ def _extract_factual_data(final_result: Any | None) -> dict[str, Any] | None:
         "completeness": dict(final_result.completeness),
         "relationship_name": final_result.relationship_name,
     }
+
+
+_FILTER_YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2}|2100)\b")
+
+
+def _extract_applied_filter_years(plan: QueryPlan, obs: ExecutionObservation) -> list[int]:
+    """Extract verified publication_year filter values strictly from executed FILTER nodes."""
+    years: set[int] = set()
+    for node in plan.nodes:
+        if node.op_type != OperationType.FILTER or node.node_id not in obs.node_provenance:
+            continue
+        field_ref = str(node.args.get("field") or "").strip()
+        if not (field_ref == "publication_year" or field_ref.endswith(".publication_year")):
+            continue
+        pred_op = str(node.args.get("predicate_op") or "").strip()
+        if pred_op in {"neq", "not_in"}:
+            continue
+        if node.args.get("relative_amount") is not None:
+            prov = obs.node_provenance[node.node_id]
+            for desc in prov.applied_filters:
+                if "publication_year" in desc:
+                    for m in _FILTER_YEAR_RE.findall(desc):
+                        years.add(int(m))
+            continue
+        val = node.args.get("value")
+        if pred_op in {"eq", "gte", "lte", "gt", "lt"}:
+            if isinstance(val, int) and not isinstance(val, bool) and 1900 <= val <= 2100:
+                years.add(val)
+        elif pred_op in {"in", "between"} and isinstance(val, (list, tuple)):
+            for item in val:
+                if isinstance(item, int) and not isinstance(item, bool) and 1900 <= item <= 2100:
+                    years.add(item)
+    return sorted(years)
+
+
+def _provenance_with_filter_years(
+    prov_dict: dict[str, Any],
+    plan: QueryPlan,
+    obs: ExecutionObservation,
+) -> dict[str, Any]:
+    filter_years = _extract_applied_filter_years(plan, obs)
+    if filter_years:
+        out = dict(prov_dict)
+        out["applied_filter_years"] = filter_years
+        return out
+    return prov_dict
 
 
 def _collect_provenance_flags(obs: ExecutionObservation, warnings: list[str]) -> None:
@@ -1076,7 +1123,7 @@ def _run_agent_ask_impl(
                     "data": _extract_factual_data(final),
                     "suggestions": suggestions,
                     "clarification": None,
-                    "provenance": final.provenance.to_dict(),
+                    "provenance": _provenance_with_filter_years(final.provenance.to_dict(), plan, obs),
                     "safe_trace": safe_trace,
                     "warnings": warnings,
                     "error_code": None,
@@ -1190,7 +1237,7 @@ def _run_agent_ask_impl(
                 "data": _extract_factual_data(final),
                 "suggestions": suggestions,
                 "clarification": None,
-                "provenance": final.provenance.to_dict(),
+                "provenance": _provenance_with_filter_years(final.provenance.to_dict(), plan, obs),
                 "safe_trace": safe_trace,
                 "warnings": warnings,
                 "error_code": None,

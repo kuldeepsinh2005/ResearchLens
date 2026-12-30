@@ -521,3 +521,217 @@ class TestQuerySpecPolishDB(TestCase):
         det_seven = build_deterministic_answer(seven_ask, build_evidence_bundle(seven_ask))
         self.assertIn("Found 15 matching record(s) (showing 6):", det_seven)
         self.assertEqual(det_seven.count("\n- "), 6)
+
+    def test_compacted_few_shot_prompt_size_and_full_source_dicts(self):
+        import json
+
+        examples = _query_spec_few_shot_examples()
+        self.assertTrue(any(ex["q"] == "Find faculty who published in both 2025 and 2024." for ex in examples))
+        expected_keys = set(_empty_spec().keys())
+        for ex in examples:
+            self.assertEqual(set(ex["spec"].keys()), expected_keys)
+
+        full_json = json.dumps(examples, ensure_ascii=False, separators=(",", ":"))
+        prompt = build_query_spec_prompt()
+        self.assertIn("Omitted optional fields default to null / [].", prompt)
+        self.assertIn("Find faculty who published in both 2025 and 2024.", prompt)
+        self.assertIn("EXAMPLES:", prompt)
+        examples_part = prompt.split("EXAMPLES:", 1)[1]
+        parsed = json.loads(examples_part)
+        for item in parsed:
+            self.assertIn("domain_state", item["spec"])
+            for k, v in item["spec"].items():
+                if k != "domain_state":
+                    self.assertIsNotNone(v)
+                    self.assertNotEqual(v, [])
+        self.assertLess(len(examples_part), len(full_json) * 0.5)
+
+    def test_two_year_faculty_intersection_compilation_and_db_execution(self):
+        from assistant.agent import _extract_applied_filter_years
+        from assistant.runtime_types import ExecutionContext
+
+        scope = CallerScope(mode="PUBLIC")
+        spec = _empty_spec(
+            intent="list",
+            target_entity="FacultyProfile",
+            filters=[
+                {"kind": "literal", "field": "publication_year", "op": "eq", "value": 2026},
+                {"kind": "literal", "field": "publication_year", "op": "eq", "value": 2025},
+            ],
+        )
+        raw_plan = compile_query_spec_to_plan(spec, caller_scope=scope)
+        self.assertEqual(raw_plan["plan_id"], "qs_fac_multi_year")
+        self.assertEqual(len(raw_plan["nodes"]), 7)
+        compiled = compile_plan(raw_plan, caller_scope=scope)
+        self.assertEqual([n["op"] for n in raw_plan["nodes"]], [
+            OperationType.SCAN.value,
+            OperationType.SCAN.value,
+            OperationType.FILTER.value,
+            OperationType.JOIN.value,
+            OperationType.SCAN.value,
+            OperationType.FILTER.value,
+            OperationType.JOIN.value,
+        ])
+        self.assertEqual(len(compiled.nodes), 7)
+        self.assertEqual(sum(1 for n in compiled.nodes if n.op_type == OperationType.JOIN), 2)
+
+        # Also compiles cleanly with relationship="approved_faculty" and intent="count" (8 nodes)
+        cnt_spec = _empty_spec(
+            intent="count",
+            target_entity="FacultyProfile",
+            relationship="approved_faculty",
+            filters=[
+                {"kind": "literal", "field": "publication_year", "op": "eq", "value": 2026},
+                {"kind": "literal", "field": "publication_year", "op": "eq", "value": 2025},
+            ],
+        )
+        cnt_compiled = compile_plan(compile_query_spec_to_plan(cnt_spec, caller_scope=scope), caller_scope=scope)
+        self.assertEqual(len(cnt_compiled.nodes), 8)
+
+        # DB execution: fac1 has APPROVED 2026 & 2025; fac2 has APPROVED 2026 & PENDING 2025
+        p26 = Publication.objects.create(title="Paper 2026", publication_year=2026, venue_type="JOURNAL")
+        p25 = Publication.objects.create(title="Paper 2025", publication_year=2025, venue_type="JOURNAL")
+        PublicationAuthor.objects.create(publication=p26, faculty=self.fac1, author_name=self.fac1.full_name, author_position=1, approval_status=ApprovalStatus.APPROVED)
+        PublicationAuthor.objects.create(publication=p25, faculty=self.fac1, author_name=self.fac1.full_name, author_position=1, approval_status=ApprovalStatus.APPROVED)
+        PublicationAuthor.objects.create(publication=p26, faculty=self.fac2, author_name=self.fac2.full_name, author_position=2, approval_status=ApprovalStatus.APPROVED)
+        PublicationAuthor.objects.create(publication=p25, faculty=self.fac2, author_name=self.fac2.full_name, author_position=2, approval_status=ApprovalStatus.PENDING)
+
+        obs = execute_plan(compiled, context=ExecutionContext(caller_scope=scope))
+        self.assertEqual(obs.status, ObservationStatus.OK)
+        returned_ids = {r.get("FacultyProfile.id") or r.get("id") for r in obs.final_result.rows}
+        self.assertEqual(returned_ids, {str(self.fac1.id)})
+        self.assertEqual(_extract_applied_filter_years(compiled, obs), [2025, 2026])
+
+    def test_applied_filter_years_verification_and_timeout_constant(self):
+        from assistant.config import OVERALL_REQUEST_TIMEOUT_S
+
+        self.assertEqual(OVERALL_REQUEST_TIMEOUT_S, 90.0)
+
+        # AggregateResult with applied_filter_years=[2026] accepts 2026 and rejects fabricated 2015
+        agg_ask = {
+            "status": "ok",
+            "result_type": "AggregateResult",
+            "data": {"scalar_value": 15, "rows": [{"count": 15}]},
+            "provenance": {"count_unit": "UNIQUE_PUBLICATIONS", "applied_filter_years": [2026]},
+        }
+        b_agg = build_evidence_bundle(agg_ask)
+        self.assertEqual(b_agg.applied_filter_years, (2026,))
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "The CE department published 15 unique papers in 2026.", "citations": []}]},
+                bundle=b_agg,
+                ask_body=agg_ask,
+            ).verification_status,
+            "verified",
+        )
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "The CE department published 15 unique papers in 2015.", "citations": []}]},
+                bundle=b_agg,
+                ask_body=agg_ask,
+            ).verification_status,
+            "fallback_deterministic",
+        )
+
+        # RankedResult of FacultyProfile with applied_filter_years=[2026] accepts 2026 and rejects 2015
+        rnk_ask = {
+            "status": "ok",
+            "result_type": "RankedResult",
+            "data": {
+                "entity_name": "FacultyProfile",
+                "group_by_fields": ["id"],
+                "rows": [{"FacultyProfile.id": str(self.fac1.id), "FacultyProfile.full_name": "Dr. Apurva A. Mehta", "count": 6, "rank": 1}],
+                "total_count": 1,
+            },
+            "provenance": {"actual_count": 1, "requested_count": 1, "applied_filter_years": [2026]},
+        }
+        b_rnk = build_evidence_bundle(rnk_ask)
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Dr. Apurva A. Mehta authored 6 papers in 2026.", "citations": ["F1"]}]},
+                bundle=b_rnk,
+                ask_body=rnk_ask,
+            ).verification_status,
+            "verified",
+        )
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Dr. Apurva A. Mehta authored 6 papers in 2015.", "citations": ["F1"]}]},
+                bundle=b_rnk,
+                ask_body=rnk_ask,
+            ).verification_status,
+            "fallback_deterministic",
+        )
+
+        # Publication RecordSet with item year=2024 and applied_filter_years=[2020] STILL rejects claiming P1 is from 2020
+        pub_ask = {
+            "status": "ok",
+            "result_type": "RecordSet",
+            "data": {
+                "entity_name": "Publication",
+                "rows": [{"Publication.id": str(uuid.uuid4()), "Publication.title": "Actual 2024 Paper", "Publication.publication_year": 2024}],
+                "total_count": 1,
+            },
+            "provenance": {"actual_count": 1, "applied_filter_years": [2020]},
+        }
+        b_pub = build_evidence_bundle(pub_ask)
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Actual 2024 Paper was published in 2020 [P1].", "citations": ["P1"]}]},
+                bundle=b_pub,
+                ask_body=pub_ask,
+            ).verification_status,
+            "fallback_deterministic",
+        )
+
+        # Chained years ("both 2026 and 2025") classify both as year cues: 2025 passes when filtered, 2015 fails
+        fac_both_ask = {
+            "status": "ok",
+            "result_type": "RecordSet",
+            "data": {
+                "entity_name": "FacultyProfile",
+                "rows": [{"FacultyProfile.id": str(self.fac1.id), "FacultyProfile.full_name": "Brijesh S. Bhatt"}],
+                "total_count": 1,
+            },
+            "provenance": {"actual_count": 1, "applied_filter_years": [2025, 2026]},
+        }
+        b_both = build_evidence_bundle(fac_both_ask)
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Brijesh S. Bhatt published in both 2026 and 2025 [F1].", "citations": ["F1"]}]},
+                bundle=b_both,
+                ask_body=fac_both_ask,
+            ).verification_status,
+            "verified",
+        )
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "Brijesh S. Bhatt published in both 2026 and 2015 [F1].", "citations": ["F1"]}]},
+                bundle=b_both,
+                ask_body=fac_both_ask,
+            ).verification_status,
+            "fallback_deterministic",
+        )
+        # Plural "the years 2025 and 2026" in limitations_note passes; fabricated "2015" still fails
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={
+                    "segments": [{"text": "Brijesh S. Bhatt matched the faculty filter [F1].", "citations": ["F1"]}],
+                    "limitations_note": "Filtered to the years 2025 and 2026.",
+                },
+                bundle=b_both,
+                ask_body=fac_both_ask,
+            ).verification_status,
+            "verified",
+        )
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={
+                    "segments": [{"text": "Brijesh S. Bhatt matched the faculty filter [F1].", "citations": ["F1"]}],
+                    "limitations_note": "Filtered to the years 2015 and 2026.",
+                },
+                bundle=b_both,
+                ask_body=fac_both_ask,
+            ).verification_status,
+            "fallback_deterministic",
+        )
