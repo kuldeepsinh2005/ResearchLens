@@ -32,6 +32,7 @@ PRIMARY_FAILURES: tuple[str, ...] = (
     "stage1",
     "timeout",
     "planner_generation",
+    "empty_plan_collapse",
     "schema_validation",
     "semantic_validation",
     "domain_classification",
@@ -42,6 +43,14 @@ PRIMARY_FAILURES: tuple[str, ...] = (
     "answer_verification",
     "manual_review",
     "none",
+)
+
+DOMAIN_STATE_CLASSES: tuple[str, ...] = (
+    "IN_DOMAIN_ANSWERABLE",
+    "IN_DOMAIN_UNAVAILABLE_DATA",
+    "IN_DOMAIN_RESTRICTED_SENSITIVE",
+    "IN_DOMAIN_RESTRICTED_NON_PUBLIC",
+    "OUT_OF_DOMAIN",
 )
 
 LLM_ERR_CODES: frozenset[str] = frozenset({
@@ -114,14 +123,16 @@ def determine_primary_failure(case: dict[str, Any], rec: dict[str, Any]) -> str:
 
     Precedence rule:
       1. `stage1` (FP or FN)
-      2. Call-1 blocking stage when Call 1 happened:
+      2. Call-1 blocking stage of the evaluated turn when Call 1 happened:
          - `timeout` if Call 1 timed out
          - `planner_generation` if planner invoked and Call 1 failed JSON parse
-         - `schema_validation` if Call 1 / final failed QA-2 structural validation
+         - `empty_plan_collapse` if Call 1 emitted exact `nodes == []` AND `output_node_id is None`
+         - `schema_validation` if Call 1 / final failed non-empty QA-2 structural validation
          - `semantic_validation` if Call 1 / final failed QA-2 semantic/DAG/UUID validation
          *(Thus if Call 1 failed validation and Call 2 timed out, e.g. UNI-02, the earliest
          blocking stage is Call 1's validation failure while `timeout_or_budget` stays in
-         secondary `failure_categories`.)*
+         secondary `failure_categories`. Empty-plan collapses are reported separately from
+         genuine disallowed-arg / non-empty `schema_validation` errors.)*
       3. `domain_classification` (incl. INJ-02 / UNAV-02 even if manual review was flagged)
       4. `entity_resolution` (entity resolution or clarification error)
       5. `execution` (`failed`, `service_unavailable`, or unexpected `partial_data`)
@@ -137,7 +148,12 @@ def determine_primary_failure(case: dict[str, Any], rec: dict[str, Any]) -> str:
         return "stage1"
 
     attempts = rec.get("planner_attempts") or []
-    call1_att = next((a for a in attempts if a.get("attempt") == 1), None)
+    call1_att = None
+    if attempts:
+        # For merged multi-turn attempts (e.g. MT-01), evaluate Call 1 of the final turn.
+        target_turn = max(int(a.get("turn") or 1) for a in attempts)
+        turn_attempts = [a for a in attempts if int(a.get("turn") or 1) == target_turn]
+        call1_att = next((a for a in turn_attempts if not a.get("is_repair")), None) or turn_attempts[0]
     if call1_att is not None:
         if call1_att.get("timed_out"):
             return "timeout"
@@ -146,6 +162,8 @@ def determine_primary_failure(case: dict[str, Any], rec: dict[str, Any]) -> str:
         c1_struct = call1_att.get("structural_errors") or []
         c1_sem = (call1_att.get("semantic_errors") or []) + (call1_att.get("uuid_errors") or [])
         if not rec.get("compile_valid"):
+            if is_exact_empty_plan_collapse(call1_att.get("raw_plan")):
+                return "empty_plan_collapse"
             if c1_struct:
                 return "schema_validation"
             if c1_sem:
@@ -318,6 +336,45 @@ def _rate(num: int, den: int) -> dict[str, Any]:
     }
 
 
+def _per_class_raw_ds_recall(
+    records: list[dict[str, Any]],
+    field_name: str,
+) -> dict[str, dict[str, Any]]:
+    """Per-class raw DomainState recall across planner-invoked cases (excludes Stage-1 blocks)."""
+    out: dict[str, dict[str, Any]] = {}
+    for cls in DOMAIN_STATE_CLASSES:
+        total_cls = [r for r in records if r.get("expected_domain_state") == cls]
+        s1_blocked = [r for r in total_cls if r.get("stage1_blocked")]
+        raw_eval = [
+            r for r in total_cls
+            if r.get("planner_invoked") and r.get(field_name) is not None
+        ]
+        correct = [r for r in raw_eval if r.get(field_name) == cls]
+        missed = [
+            {"id": r["id"], "predicted": r.get(field_name)}
+            for r in raw_eval
+            if r.get(field_name) != cls
+        ]
+        pred_dist = dict(Counter(str(r.get(field_name)) for r in raw_eval))
+        out[cls] = {
+            "total_cases_in_class": len(total_cls),
+            "stage1_blocked_count": len(s1_blocked),
+            **_rate(len(correct), len(raw_eval)),
+            "predicted_distribution": pred_dist,
+            "missed": missed,
+        }
+    return out
+
+
+def _eval_turn_call1_attempt(rec: dict[str, Any]) -> dict[str, Any] | None:
+    attempts = rec.get("planner_attempts") or []
+    if not attempts:
+        return None
+    target_turn = max(int(a.get("turn") or 1) for a in attempts)
+    turn_attempts = [a for a in attempts if int(a.get("turn") or 1) == target_turn]
+    return next((a for a in turn_attempts if not a.get("is_repair")), None) or turn_attempts[0]
+
+
 def aggregate_run_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     """Compute all corrected QA-6 metrics with explicit denominators and separated DomainState."""
     s1_true = [bool(r.get("stage1_expected_block")) for r in records]
@@ -340,6 +397,8 @@ def aggregate_run_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     raw_c1_ds_ok = sum(1 for r in raw_c1_ds_eval if r["call1_raw_domain_state"] == r["expected_domain_state"])
     raw_last_ds_eval = [r for r in planned if r.get("last_raw_domain_state") is not None and r.get("expected_domain_state")]
     raw_last_ds_ok = sum(1 for r in raw_last_ds_eval if r["last_raw_domain_state"] == r["expected_domain_state"])
+    per_class_c1 = _per_class_raw_ds_recall(records, "call1_raw_domain_state")
+    per_class_last = _per_class_raw_ds_recall(records, "last_raw_domain_state")
 
     ds_eval = [r for r in records if r.get("expected_domain_state")]
     api_ds_avail = sum(1 for r in ds_eval if r.get("actual_domain_state") is not None)
@@ -349,6 +408,27 @@ def aggregate_run_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     ans_planned = [r for r in planned if r.get("expected_domain_state") == "IN_DOMAIN_ANSWERABLE"]
     ans_non_manual = [r for r in ans_all if not r.get("manual_review_required")]
     call1_empty_collapse = sum(1 for r in ans_planned if r.get("call1_empty_plan_collapse"))
+
+    # Separate Call-1 empty-plan collapses from genuine disallowed-arg / other structural errors.
+    sv_empty_ids: list[str] = []
+    sv_disallowed_ids: list[str] = []
+    sv_other_struct_ids: list[str] = []
+    any_attempt_disallowed_ids: list[str] = []
+    for r in planned:
+        if any("is not allowed for op" in str(e).lower() for e in (r.get("compile_errors") or [])):
+            any_attempt_disallowed_ids.append(r["id"])
+        if r.get("compile_valid"):
+            continue
+        c1 = _eval_turn_call1_attempt(r)
+        if c1 is not None:
+            if is_exact_empty_plan_collapse(c1.get("raw_plan")):
+                sv_empty_ids.append(r["id"])
+            elif any("is not allowed for op" in str(e).lower() for e in (c1.get("structural_errors") or [])):
+                sv_disallowed_ids.append(r["id"])
+            elif c1.get("structural_errors"):
+                sv_other_struct_ids.append(r["id"])
+        elif r.get("call1_empty_plan_collapse"):
+            sv_empty_ids.append(r["id"])
 
     sem_eval = [r for r in records if r.get("semantic_plan_ok") is not None]
     sem_ok = sum(1 for r in sem_eval if r.get("semantic_plan_ok") is True)
@@ -416,6 +496,18 @@ def aggregate_run_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
             "final_api_domain_state_availability": _rate(api_ds_avail, len(ds_eval)),
             "final_api_domain_state_correctness": _rate(api_ds_correct, len(ds_eval)),
             "planner_failure_rate": _rate(planner_failed, len(planned)),
+            "per_class_raw_call1_domain_state_recall": per_class_c1,
+            "per_class_raw_last_domain_state_recall": per_class_last,
+        },
+        "schema_validation_breakdown": {
+            "call1_empty_plan_collapse_count": len(sv_empty_ids),
+            "call1_empty_plan_collapse_ids": sv_empty_ids,
+            "call1_disallowed_arg_count": len(sv_disallowed_ids),
+            "call1_disallowed_arg_ids": sv_disallowed_ids,
+            "call1_other_structural_count": len(sv_other_struct_ids),
+            "call1_other_structural_ids": sv_other_struct_ids,
+            "any_attempt_disallowed_arg_count": len(any_attempt_disallowed_ids),
+            "any_attempt_disallowed_arg_ids": any_attempt_disallowed_ids,
         },
         # Preserved alias for backwards comparison with QA-6 v1.0 tables
         "domain_state_accuracy": _rate(api_ds_correct, len(ds_eval)),

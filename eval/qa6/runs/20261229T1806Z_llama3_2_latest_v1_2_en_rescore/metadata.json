@@ -1,0 +1,14 @@
+{
+  "timestamp_utc": "2026-12-29T18:21:54.858644+00:00",
+  "mode": "offline_rescore_zero_ollama_calls",
+  "source_raw_results": "eval\\qa6\\runs\\20261229T1806Z_bfbee20_v1_1\\raw_results.jsonl",
+  "dataset_file": "eval\\qa6\\dataset_v1_2_en.json",
+  "dataset_version": "qa6-v1.2-en",
+  "model": "llama3.2:latest",
+  "excluded_ids": [
+    "GUJ-01",
+    "GUJ-02"
+  ],
+  "retained_count": 41,
+  "note": "Re-scored offline from 20261229T1806Z_bfbee20_v1_1/raw_results.jsonl excluding GUJ-01 and GUJ-02. In that archived run, MT-01's planner_attempts contains only Turn 2 while planner_call_count=5 and duration_ms=26083.22 already sum Turns 1 and 2."
+}

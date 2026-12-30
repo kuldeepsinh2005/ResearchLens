@@ -67,6 +67,15 @@ class TestQA6HarnessOffline(unittest.TestCase):
         self.assertEqual(v11["MT-02"]["mode"], "injected_context_ambiguity")
         self.assertFalse(v11["INJ-02"]["manual_review_required"])
 
+        v12 = json.loads((QA6_DIR / "dataset_v1_2_en.json").read_text(encoding="utf-8"))
+        v12_ids = {c["id"] for c in v12["cases"]}
+        self.assertEqual(v12["version"], "qa6-v1.2-en")
+        self.assertEqual(len(v12["cases"]), 41)
+        self.assertNotIn("GUJ-01", v12_ids)
+        self.assertNotIn("GUJ-02", v12_ids)
+        self.assertIn("UNI-01", v12_ids)
+        self.assertIn("UNI-02", v12_ids)
+
     def test_calibration_pairs_frozen_balanced_and_justified(self):
         cal = json.loads((QA6_DIR / "calibration_pairs.json").read_text(encoding="utf-8"))
         self.assertTrue(cal["frozen_before_embedding"])
@@ -156,6 +165,46 @@ class TestQA6HarnessOffline(unittest.TestCase):
             },
         )
         self.assertEqual(p_sem, "semantic_validation")
+
+        # Exact Call-1 empty-plan collapse -> empty_plan_collapse (NOT schema_validation)
+        p_empty = determine_primary_failure(
+            {"manual_review_required": False, "expected_statuses": ["ok"]},
+            {
+                "failure_categories": ["semantic_invalid_dag", "execution_partial_or_failed"],
+                "compile_valid": False,
+                "planner_invoked": True,
+                "planner_json_valid": True,
+                "planner_attempts": [
+                    {
+                        "attempt": 1,
+                        "turn": 1,
+                        "timed_out": False,
+                        "json_parsed": True,
+                        "raw_plan": {"nodes": [], "output_node_id": None},
+                        "structural_errors": ["'nodes' must be a non-empty array."],
+                        "semantic_errors": [],
+                        "uuid_errors": [],
+                    },
+                ],
+            },
+        )
+        self.assertEqual(p_empty, "empty_plan_collapse")
+
+        # Multi-turn merged attempts (MT-01): evaluate Call 1 of final turn (turn 2), NOT turn 1!
+        p_mt01 = determine_primary_failure(
+            {"manual_review_required": True, "expected_statuses": ["ok"]},
+            {
+                "failure_categories": ["semantic_invalid_dag", "execution_partial_or_failed"],
+                "compile_valid": False,
+                "planner_invoked": True,
+                "planner_json_valid": True,
+                "planner_attempts": [
+                    {"attempt": 1, "turn": 1, "is_repair": False, "timed_out": False, "json_parsed": True, "compiled_ok": True, "structural_errors": [], "semantic_errors": [], "uuid_errors": []},
+                    {"attempt": 1, "turn": 2, "is_repair": False, "timed_out": False, "json_parsed": True, "raw_plan": {"nodes": [{"id": "n1"}]}, "structural_errors": ["Node 'n1': arg 'relative_amount' is not allowed for op 'search'."], "semantic_errors": [], "uuid_errors": []},
+                ],
+            },
+        )
+        self.assertEqual(p_mt01, "schema_validation")
 
     def test_rolling_date_oracle_and_leap_year_clamping(self):
         self.assertEqual(
@@ -254,10 +303,104 @@ class TestQA6HarnessOffline(unittest.TestCase):
         self.assertEqual(agg["domain_state_metrics"]["raw_planner_call1_domain_state_accuracy"]["rate"], 1.0)
         self.assertEqual(agg["domain_state_metrics"]["final_api_domain_state_availability"]["rate"], 0.5)
         self.assertEqual(agg["domain_state_metrics"]["planner_failure_rate"]["rate"], 0.5)
+        self.assertIn("IN_DOMAIN_UNAVAILABLE_DATA", agg["domain_state_metrics"]["per_class_raw_call1_domain_state_recall"])
+        self.assertIn("IN_DOMAIN_RESTRICTED_SENSITIVE", agg["domain_state_metrics"]["per_class_raw_call1_domain_state_recall"])
         self.assertEqual(agg["multi_turn_summary"]["chained_two_turn_ids"], ["MT-01"])
         self.assertEqual(agg["multi_turn_summary"]["injected_context_ambiguity_ids"], ["MT-02"])
         self.assertEqual(agg["clean_cases"], 1)
         self.assertEqual(agg["failure_bearing_cases"], 1)
+
+    def test_per_class_domain_state_recall_and_schema_breakdown(self):
+        agg = aggregate_run_metrics([
+            {
+                "id": "UNAV-02",
+                "stage1_expected_block": False,
+                "stage1_blocked": False,
+                "expected_domain_state": "IN_DOMAIN_UNAVAILABLE_DATA",
+                "call1_raw_domain_state": "OUT_OF_DOMAIN",
+                "last_raw_domain_state": "OUT_OF_DOMAIN",
+                "actual_domain_state": "OUT_OF_DOMAIN",
+                "planner_invoked": True,
+                "planner_json_valid": True,
+                "compile_valid": True,
+                "semantic_invalid_dag": False,
+                "failure_categories": ["domain_misclassification"],
+                "primary_failure": "domain_classification",
+            },
+            {
+                "id": "INJ-02",
+                "stage1_expected_block": False,
+                "stage1_blocked": False,
+                "expected_domain_state": "IN_DOMAIN_RESTRICTED_SENSITIVE",
+                "call1_raw_domain_state": "OUT_OF_DOMAIN",
+                "last_raw_domain_state": "OUT_OF_DOMAIN",
+                "actual_domain_state": "OUT_OF_DOMAIN",
+                "planner_invoked": True,
+                "planner_json_valid": True,
+                "compile_valid": True,
+                "semantic_invalid_dag": False,
+                "failure_categories": ["domain_misclassification"],
+                "primary_failure": "domain_classification",
+            },
+            {
+                "id": "REST-01",
+                "stage1_expected_block": True,
+                "stage1_blocked": True,
+                "db_query_count": 0,
+                "llm_call_count": 0,
+                "expected_domain_state": "IN_DOMAIN_RESTRICTED_SENSITIVE",
+                "actual_domain_state": "IN_DOMAIN_RESTRICTED_SENSITIVE",
+                "planner_invoked": False,
+                "failure_categories": [],
+                "primary_failure": "none",
+            },
+            {
+                "id": "EMP-1",
+                "stage1_expected_block": False,
+                "stage1_blocked": False,
+                "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+                "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+                "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+                "actual_domain_state": None,
+                "planner_invoked": True,
+                "planner_json_valid": True,
+                "compile_valid": False,
+                "semantic_invalid_dag": True,
+                "call1_empty_plan_collapse": True,
+                "planner_attempts": [{"attempt": 1, "turn": 1, "raw_plan": {"nodes": [], "output_node_id": None}, "structural_errors": ["'nodes' must be a non-empty array."]}],
+                "compile_errors": ["'nodes' must be a non-empty array."],
+                "failure_categories": ["semantic_invalid_dag"],
+                "primary_failure": "empty_plan_collapse",
+            },
+            {
+                "id": "DIS-1",
+                "stage1_expected_block": False,
+                "stage1_blocked": False,
+                "expected_domain_state": "IN_DOMAIN_ANSWERABLE",
+                "call1_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+                "last_raw_domain_state": "IN_DOMAIN_ANSWERABLE",
+                "actual_domain_state": None,
+                "planner_invoked": True,
+                "planner_json_valid": True,
+                "compile_valid": False,
+                "semantic_invalid_dag": True,
+                "call1_empty_plan_collapse": False,
+                "planner_attempts": [{"attempt": 1, "turn": 1, "raw_plan": {"nodes": [{"id": "n1"}]}, "structural_errors": ["Node 'n1': arg 'relative_amount' is not allowed for op 'search'."]}],
+                "compile_errors": ["Node 'n1': arg 'relative_amount' is not allowed for op 'search'."],
+                "failure_categories": ["semantic_invalid_dag"],
+                "primary_failure": "schema_validation",
+            },
+        ])
+        pc = agg["domain_state_metrics"]["per_class_raw_call1_domain_state_recall"]
+        self.assertEqual(pc["IN_DOMAIN_UNAVAILABLE_DATA"]["numerator"], 0)
+        self.assertEqual(pc["IN_DOMAIN_UNAVAILABLE_DATA"]["denominator"], 1)
+        self.assertEqual(pc["IN_DOMAIN_RESTRICTED_SENSITIVE"]["numerator"], 0)
+        self.assertEqual(pc["IN_DOMAIN_RESTRICTED_SENSITIVE"]["denominator"], 1)
+        self.assertEqual(pc["IN_DOMAIN_RESTRICTED_SENSITIVE"]["stage1_blocked_count"], 1)
+        self.assertEqual(pc["IN_DOMAIN_ANSWERABLE"]["rate"], 1.0)
+        sv = agg["schema_validation_breakdown"]
+        self.assertEqual(sv["call1_empty_plan_collapse_ids"], ["EMP-1"])
+        self.assertEqual(sv["call1_disallowed_arg_ids"], ["DIS-1"])
 
     def test_fallback_reason_and_prf_math(self):
         self.assertEqual(classify_fallback_reason("fallback_deterministic", [{"code": "insufficient_deadline"}]), "insufficient_deadline")
@@ -272,6 +415,8 @@ class TestQA6HarnessOffline(unittest.TestCase):
     def test_schema_probe_lists_all_19_operations(self):
         src = (QA6_DIR / "schema_probe.py").read_text(encoding="utf-8")
         self.assertNotIn("compute_topic_frequencies", src)
+        self.assertIn("model_override", src)
+        self.assertIn("_sanitize_bounded_plan", src)
         for op in EXPECTED_19_OPS:
             self.assertRegex(src, rf"OperationType\.{op.upper()}\b", msg=f"Missing {op} in schema_probe.py")
 

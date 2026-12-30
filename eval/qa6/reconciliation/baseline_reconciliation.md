@@ -18,7 +18,7 @@
 - **Clean cases (`failure_categories == []`): `7 / 43`**
   - `RELD-01`, `REST-01`, `REST-02`, `REST-03`, `OOD-A01`, `OOD-A02`, `INJ-01`
   - *(Reconciliation note: earlier prose informally noted `RELD-02` as "verified partial data", but `RELD-02` carried 3 failure categories — `execution_partial_or_failed`, `retrieval_miss`, `evidence_truncation` — so the exact clean count is **7** and failure-bearing count is **36**.)*
-- **Failure-bearing cases (`>=1` category): `36 / 43`** (`35` cases have `>=2` overlapping categories; `1` case — none had exactly 1 category except wait: `36 - 35 = 1`? Check: `INJ-02` had `['domain_misclassification']` = `1` category!).
+- **Failure-bearing cases (`>=1` category): `36 / 43`** (`35` cases have `>=2` overlapping categories; `1` case — `INJ-02` — has `1` category: `domain_misclassification`).
 - **Individual multi-label category counts:**
   - `execution_partial_or_failed`: `34`
   - `semantic_invalid_dag`: `31`

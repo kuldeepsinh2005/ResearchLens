@@ -47,7 +47,11 @@ from assistant import config as qa2_cfg  # noqa: E402
 from assistant.agent import run_agent_ask  # noqa: E402
 from assistant.answer_generator import synthesize_and_verify_answer  # noqa: E402
 from assistant.evidence_builder import build_evidence_bundle  # noqa: E402
-from assistant.ollama_client import OllamaPlannerError, call_ollama_planner as orig_call_ollama_planner  # noqa: E402
+from assistant.ollama_client import (  # noqa: E402
+    OllamaPlannerError,
+    _parse_and_log_ollama_response as orig_parse_ollama_response,
+    call_ollama_planner as orig_call_ollama_planner,
+)
 from assistant.planner import _compact_few_shot_examples as orig_few_shots  # noqa: E402
 from assistant.planner import validate_plan_uuids as orig_validate_plan_uuids  # noqa: E402
 from assistant.session_context import ValidatedConversationContext  # noqa: E402
@@ -140,9 +144,68 @@ def _fetch_ollama_runtime() -> dict[str, Any]:
     return info
 
 
-def _run_warmup_call() -> dict[str, Any]:
-    base = settings.OLLAMA_BASE_URL
-    model = settings.QUERY_PLANNER_OLLAMA_MODEL
+def _unload_other_models(active_model: str, ollama_before: dict[str, Any]) -> dict[str, Any]:
+    """Send `keep_alive: 0` to unload any other model from VRAM before starting a run."""
+    base = settings.OLLAMA_BASE_URL.rstrip("/")
+    loaded = ((ollama_before.get("ps") or {}).get("models") or [])
+    unloaded: list[dict[str, Any]] = []
+    for item in loaded:
+        name = str(item.get("name") or item.get("model") or "").strip()
+        if not name or name == active_model:
+            continue
+        try:
+            r = httpx.post(
+                f"{base}/api/generate",
+                json={"model": name, "keep_alive": 0},
+                timeout=30.0,
+            )
+            unloaded.append({"model": name, "http_status": r.status_code, "ok": r.status_code == 200})
+        except Exception as exc:
+            unloaded.append({"model": name, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
+    ps_after = _fetch_ollama_runtime().get("ps") if unloaded else ollama_before.get("ps")
+    return {"unloaded": unloaded, "ps_after_unload": ps_after}
+
+
+def _model_is_available(active_model: str, ollama_before: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+    tags = ((ollama_before.get("tags") or {}).get("models") or [])
+    for item in tags:
+        name = str(item.get("name") or item.get("model") or "").strip()
+        if name == active_model:
+            details = item.get("details") or {}
+            return True, {
+                "name": name,
+                "digest": item.get("digest"),
+                "file_size_bytes": item.get("size"),
+                "parameter_size": details.get("parameter_size"),
+                "quantization_level": details.get("quantization_level"),
+                "family": details.get("family"),
+            }
+    return False, None
+
+
+def _summarize_gpu_residency(ps_obj: dict[str, Any] | None, active_model: str) -> dict[str, Any]:
+    for item in ((ps_obj or {}).get("models") or []):
+        name = str(item.get("name") or item.get("model") or "").strip()
+        if name == active_model:
+            size = item.get("size")
+            size_vram = item.get("size_vram")
+            pct = (
+                round((float(size_vram) / float(size)) * 100.0, 2)
+                if isinstance(size, (int, float)) and isinstance(size_vram, (int, float)) and size > 0
+                else None
+            )
+            return {
+                "model": name,
+                "size": size,
+                "size_vram": size_vram,
+                "context_length": item.get("context_length"),
+                "gpu_resident_pct": pct,
+            }
+    return {"model": active_model, "size": None, "size_vram": None, "context_length": None, "gpu_resident_pct": None}
+
+
+def _run_warmup_call(model: str) -> dict[str, Any]:
+    base = settings.OLLAMA_BASE_URL.rstrip("/")
     t0 = time.monotonic()
     body = {
         "model": model,
@@ -155,7 +218,9 @@ def _run_warmup_call() -> dict[str, Any]:
         r = httpx.post(f"{base}/api/chat", json=body, timeout=60.0)
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
         env = r.json() if r.status_code == 200 else {}
+        ps_after = _fetch_ollama_runtime().get("ps")
         return {
+            "model": model,
             "http_status": r.status_code,
             "warmup_ms": elapsed_ms,
             "load_duration_ms": round((env.get("load_duration") or 0) / 1e6, 2) if env.get("load_duration") else None,
@@ -164,10 +229,11 @@ def _run_warmup_call() -> dict[str, Any]:
             "prompt_eval_count": env.get("prompt_eval_count"),
             "eval_count": env.get("eval_count"),
             "done_reason": env.get("done_reason"),
-            "ps_after_warmup": _fetch_ollama_runtime().get("ps"),
+            "ps_after_warmup": ps_after,
+            "gpu_residency": _summarize_gpu_residency(ps_after, model),
         }
     except Exception as exc:
-        return {"error": f"{type(exc).__name__}: {exc}", "warmup_ms": round((time.monotonic() - t0) * 1000.0, 2)}
+        return {"model": model, "error": f"{type(exc).__name__}: {exc}", "warmup_ms": round((time.monotonic() - t0) * 1000.0, 2)}
 
 
 def _empty_context() -> ValidatedConversationContext:
@@ -234,15 +300,35 @@ def _execute_single_turn(
     usage_handler: _OllamaUsageHandler,
     *,
     turn_num: int = 1,
+    model_override: str | None = None,
 ) -> dict[str, Any]:
     """Mirror `AssistantV2AskView.post()` in-process with pre-call attempt counting and spies."""
     usage_handler.reset()
     attempts: list[dict[str, Any]] = []
     answer_raw_calls = 0
+    answer_done_reasons: list[str | None] = []
     compile_errors_all: list[str] = []
     uuid_errors_all: list[str] = []
     compiled_plans_seen: list[dict[str, Any]] = []
     cur_attempt_ref: dict[str, Any] = {"obj": None}
+
+    def _wrapped_parse_response(response, *args, **kwargs):
+        done_reason = None
+        try:
+            env = response.json()
+            if isinstance(env, dict):
+                dr = env.get("done_reason")
+                done_reason = dr if isinstance(dr, str) else None
+        except Exception:
+            done_reason = None
+        log_label = kwargs.get("log_label", "planner")
+        if log_label == "answer":
+            answer_done_reasons.append(done_reason)
+        else:
+            att = cur_attempt_ref["obj"]
+            if att is not None:
+                att["done_reason"] = done_reason
+        return orig_parse_ollama_response(response, *args, **kwargs)
 
     def _wrapped_planner(*args, **kwargs):
         attempt_idx = len(attempts) + 1
@@ -253,6 +339,7 @@ def _execute_single_turn(
             "json_parsed": False,
             "timed_out": False,
             "error_code": None,
+            "done_reason": None,
             "parsed_domain_state": None,
             "nodes_before_output_in_raw": None,
             "raw_plan": None,
@@ -323,12 +410,17 @@ def _execute_single_turn(
         return orig_answer_chat(*args, **kwargs)
 
     t0 = time.monotonic()
-    with patch("assistant.planner.call_ollama_planner", side_effect=_wrapped_planner), \
+    with patch("assistant.ollama_client._parse_and_log_ollama_response", side_effect=_wrapped_parse_response), \
+         patch("assistant.planner.call_ollama_planner", side_effect=_wrapped_planner), \
          patch("assistant.planner.compile_plan", side_effect=_wrapped_compile), \
          patch("assistant.planner.validate_plan_uuids", side_effect=_wrapped_uuid_check), \
          patch("assistant.answer_generator.call_ollama_chat_json", side_effect=_wrapped_answer_chat), \
          CaptureQueriesContext(connection) as qctx:
-        result = run_agent_ask(question=question, validated_context=context)
+        result = run_agent_ask(
+            question=question,
+            validated_context=context,
+            model_override=model_override,
+        )
         body = dict(result["body"])
         deadline_mono = result.get("_deadline_monotonic")
         remaining_deadline_s = (
@@ -342,6 +434,7 @@ def _execute_single_turn(
             ask_body=body,
             bundle=bundle,
             remaining_deadline_s=remaining_deadline_s,
+            model_override=model_override,
         )
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
@@ -431,6 +524,7 @@ def _execute_single_turn(
         "planner_eval_counts": list(usage_handler.planner_eval),
         "answer_prompt_eval_counts": list(usage_handler.answer_prompt),
         "answer_eval_counts": list(usage_handler.answer_eval),
+        "answer_done_reasons": answer_done_reasons,
     }
 
 
@@ -443,7 +537,12 @@ def _summarize_turn(turn_num: int, question: str, res: dict[str, Any], passed_ct
         "call1_raw_domain_state": res["call1_raw_domain_state"],
         "planner_invoked": res["planner_invoked"],
         "planner_call_count": res["planner_call_count"],
+        "repair_attempts": res["repair_attempts"],
+        "any_planner_timeout": res["any_planner_timeout"],
+        "compile_errors": res["compile_errors"],
+        "uuid_errors": res["uuid_errors"],
         "answer_call_count": res["answer_call_count"],
+        "answer_done_reasons": res["answer_done_reasons"],
         "llm_call_count": res["llm_call_count"],
         "duration_ms": res["duration_ms"],
         "planner_prompt_eval_counts": res["planner_prompt_eval_counts"],
@@ -454,7 +553,12 @@ def _summarize_turn(turn_num: int, question: str, res: dict[str, Any], passed_ct
     }
 
 
-def _run_case(case: dict[str, Any], usage_handler: _OllamaUsageHandler) -> dict[str, Any]:
+def _run_case(
+    case: dict[str, Any],
+    usage_handler: _OllamaUsageHandler,
+    *,
+    model_override: str | None = None,
+) -> dict[str, Any]:
     fac_qs = get_active_public_faculty_queryset()
     turns_meta: list[dict[str, Any]] = []
     case_mode = case.get("mode") or ("chained_two_turn" if case.get("turns") == 2 else "single_turn")
@@ -464,10 +568,18 @@ def _run_case(case: dict[str, Any], usage_handler: _OllamaUsageHandler) -> dict[
     total_llm_calls = 0
     total_planner_calls = 0
     total_answer_calls = 0
+    final_turn_answer_calls = 0
+    merged_attempts: list[dict[str, Any]] = []
+    merged_repair_attempts = 0
+    merged_any_timeout = False
+    merged_compile_errors: list[str] = []
+    merged_uuid_errors: list[str] = []
     all_p_prompt: list[int] = []
     all_p_eval: list[int] = []
     all_a_prompt: list[int] = []
     all_a_eval: list[int] = []
+    all_a_done_reasons: list[str | None] = []
+    answer_counts_by_turn: dict[str, dict[str, Any]] = {}
 
     if case.get("context_inject_faculty_names"):
         fids = []
@@ -482,17 +594,35 @@ def _run_case(case: dict[str, Any], usage_handler: _OllamaUsageHandler) -> dict[
             referenced_department_ids=(),
             last_interpreted_summary="Multiple faculty profiles discussed.",
         )
-        run_res = _execute_single_turn(case["question"], ctx, usage_handler, turn_num=1)
+        run_res = _execute_single_turn(
+            case["question"], ctx, usage_handler, turn_num=1, model_override=model_override
+        )
         turns_meta.append(_summarize_turn(1, case["question"], run_res, {"injected_faculty_ids": len(fids)}))
         total_duration_ms = run_res["duration_ms"]
         total_db_queries = run_res["db_query_count"]
         total_llm_calls = run_res["llm_call_count"]
         total_planner_calls = run_res["planner_call_count"]
         total_answer_calls = run_res["answer_call_count"]
+        final_turn_answer_calls = run_res["answer_call_count"]
+        merged_attempts = list(run_res["planner_attempts"])
+        merged_repair_attempts = run_res["repair_attempts"]
+        merged_any_timeout = run_res["any_planner_timeout"]
+        merged_compile_errors = list(run_res["compile_errors"])
+        merged_uuid_errors = list(run_res["uuid_errors"])
         all_p_prompt, all_p_eval = run_res["planner_prompt_eval_counts"], run_res["planner_eval_counts"]
         all_a_prompt, all_a_eval = run_res["answer_prompt_eval_counts"], run_res["answer_eval_counts"]
+        all_a_done_reasons = list(run_res["answer_done_reasons"])
+        answer_counts_by_turn["turn_1"] = {
+            "ask_status": run_res["ask_status"],
+            "answer_call_count": run_res["answer_call_count"],
+            "answer_prompt_eval_counts": run_res["answer_prompt_eval_counts"],
+            "answer_eval_counts": run_res["answer_eval_counts"],
+            "answer_done_reasons": run_res["answer_done_reasons"],
+        }
     elif case.get("turns") == 2 and case.get("followup_question"):
-        t1 = _execute_single_turn(case["question"], _empty_context(), usage_handler, turn_num=1)
+        t1 = _execute_single_turn(
+            case["question"], _empty_context(), usage_handler, turn_num=1, model_override=model_override
+        )
         raw_next_ctx = t1["body"].get("next_conversation_context") or {}
         t2_ctx = _ctx_from_dict(raw_next_ctx)
         passed_counts = {
@@ -503,27 +633,68 @@ def _run_case(case: dict[str, Any], usage_handler: _OllamaUsageHandler) -> dict[
             "has_summary": int(bool(t2_ctx.last_interpreted_summary)),
         }
         turns_meta.append(_summarize_turn(1, case["question"], t1, passed_counts))
-        run_res = _execute_single_turn(case["followup_question"], t2_ctx, usage_handler, turn_num=2)
+        run_res = _execute_single_turn(
+            case["followup_question"], t2_ctx, usage_handler, turn_num=2, model_override=model_override
+        )
         turns_meta.append(_summarize_turn(2, case["followup_question"], run_res, {}))
-        # Aggregate conversation-level totals (never discard Turn 1!)
+        # Merge Turn-1 + Turn-2 planning diagnostics for MT-01 while separating answer_* by turn!
         total_duration_ms = round(t1["duration_ms"] + run_res["duration_ms"], 2)
         total_db_queries = t1["db_query_count"] + run_res["db_query_count"]
         total_llm_calls = t1["llm_call_count"] + run_res["llm_call_count"]
         total_planner_calls = t1["planner_call_count"] + run_res["planner_call_count"]
         total_answer_calls = t1["answer_call_count"] + run_res["answer_call_count"]
+        final_turn_answer_calls = run_res["answer_call_count"]
+        merged_attempts = list(t1["planner_attempts"]) + list(run_res["planner_attempts"])
+        merged_repair_attempts = t1["repair_attempts"] + run_res["repair_attempts"]
+        merged_any_timeout = bool(t1["any_planner_timeout"] or run_res["any_planner_timeout"])
+        merged_compile_errors = (list(t1["compile_errors"]) + list(run_res["compile_errors"]))[:16]
+        merged_uuid_errors = (list(t1["uuid_errors"]) + list(run_res["uuid_errors"]))[:16]
         all_p_prompt = t1["planner_prompt_eval_counts"] + run_res["planner_prompt_eval_counts"]
         all_p_eval = t1["planner_eval_counts"] + run_res["planner_eval_counts"]
         all_a_prompt = t1["answer_prompt_eval_counts"] + run_res["answer_prompt_eval_counts"]
         all_a_eval = t1["answer_eval_counts"] + run_res["answer_eval_counts"]
+        all_a_done_reasons = list(t1["answer_done_reasons"]) + list(run_res["answer_done_reasons"])
+        answer_counts_by_turn = {
+            "turn_1": {
+                "ask_status": t1["ask_status"],
+                "answer_call_count": t1["answer_call_count"],
+                "answer_prompt_eval_counts": t1["answer_prompt_eval_counts"],
+                "answer_eval_counts": t1["answer_eval_counts"],
+                "answer_done_reasons": t1["answer_done_reasons"],
+            },
+            "turn_2": {
+                "ask_status": run_res["ask_status"],
+                "answer_call_count": run_res["answer_call_count"],
+                "answer_prompt_eval_counts": run_res["answer_prompt_eval_counts"],
+                "answer_eval_counts": run_res["answer_eval_counts"],
+                "answer_done_reasons": run_res["answer_done_reasons"],
+            },
+        }
     else:
-        run_res = _execute_single_turn(case["question"], _empty_context(), usage_handler, turn_num=1)
+        run_res = _execute_single_turn(
+            case["question"], _empty_context(), usage_handler, turn_num=1, model_override=model_override
+        )
         total_duration_ms = run_res["duration_ms"]
         total_db_queries = run_res["db_query_count"]
         total_llm_calls = run_res["llm_call_count"]
         total_planner_calls = run_res["planner_call_count"]
         total_answer_calls = run_res["answer_call_count"]
+        final_turn_answer_calls = run_res["answer_call_count"]
+        merged_attempts = list(run_res["planner_attempts"])
+        merged_repair_attempts = run_res["repair_attempts"]
+        merged_any_timeout = run_res["any_planner_timeout"]
+        merged_compile_errors = list(run_res["compile_errors"])
+        merged_uuid_errors = list(run_res["uuid_errors"])
         all_p_prompt, all_p_eval = run_res["planner_prompt_eval_counts"], run_res["planner_eval_counts"]
         all_a_prompt, all_a_eval = run_res["answer_prompt_eval_counts"], run_res["answer_eval_counts"]
+        all_a_done_reasons = list(run_res["answer_done_reasons"])
+        answer_counts_by_turn["turn_1"] = {
+            "ask_status": run_res["ask_status"],
+            "answer_call_count": run_res["answer_call_count"],
+            "answer_prompt_eval_counts": run_res["answer_prompt_eval_counts"],
+            "answer_eval_counts": run_res["answer_eval_counts"],
+            "answer_done_reasons": run_res["answer_done_reasons"],
+        }
 
     eval_q = case.get("followup_question") or case["question"]
     sem_ok, sem_reasons = check_semantic_plan_equivalence(case, run_res["last_compiled_plan"])
@@ -546,15 +717,17 @@ def _run_case(case: dict[str, Any], usage_handler: _OllamaUsageHandler) -> dict[
         "llm_call_count": total_llm_calls,
         "planner_call_count": total_planner_calls,
         "answer_call_count": total_answer_calls,
+        "final_turn_answer_call_count": final_turn_answer_calls,
+        "answer_counts_by_turn": answer_counts_by_turn,
         "stage1_blocked": run_res["stage1_blocked"],
         "planner_invoked": run_res["planner_invoked"],
         "planner_json_valid": run_res["planner_json_valid"],
-        "any_planner_timeout": run_res["any_planner_timeout"],
+        "any_planner_timeout": merged_any_timeout,
         "compile_valid": run_res["compile_valid"],
         "semantic_invalid_dag": run_res["semantic_invalid_dag"],
-        "compile_errors": run_res["compile_errors"],
-        "uuid_errors": run_res["uuid_errors"],
-        "planner_attempts": run_res["planner_attempts"],
+        "compile_errors": merged_compile_errors,
+        "uuid_errors": merged_uuid_errors,
+        "planner_attempts": merged_attempts,
         "call1_empty_plan_collapse": run_res["call1_empty_plan_collapse"],
         "call1_raw_plan": run_res["call1_raw_plan"],
         "call1_raw_domain_state": run_res["call1_raw_domain_state"],
@@ -562,7 +735,7 @@ def _run_case(case: dict[str, Any], usage_handler: _OllamaUsageHandler) -> dict[
         "last_compiled_plan": run_res["last_compiled_plan"],
         "semantic_plan_ok": sem_ok,
         "semantic_mismatch_reasons": sem_reasons,
-        "repair_attempts": run_res["repair_attempts"],
+        "repair_attempts": merged_repair_attempts,
         "ask_status": run_res["ask_status"],
         "actual_domain_state": run_res["actual_domain_state"],
         "execution_mode": run_res["execution_mode"],
@@ -580,6 +753,7 @@ def _run_case(case: dict[str, Any], usage_handler: _OllamaUsageHandler) -> dict[
         "planner_eval_counts": all_p_eval,
         "answer_prompt_eval_counts": all_a_prompt,
         "answer_eval_counts": all_a_eval,
+        "answer_done_reasons": all_a_done_reasons,
         **orm_eval,
     }
     rec["failure_categories"] = _assign_failures(case, rec)
@@ -766,6 +940,46 @@ def _build_qa1_comparison(qa6_metrics: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+BROWSER_SANITY_PROMPTS: tuple[str, ...] = (
+    "how many faculty member CE department has?",
+    "with whom brijesh sir has published multiple paper as co-author",
+    "who publish maximum number of paper in year 2026",
+)
+
+
+def _run_browser_sanity(
+    usage_handler: _OllamaUsageHandler,
+    *,
+    model_override: str | None = None,
+    active_model: str,
+) -> dict[str, Any]:
+    """Run the 3 owner-reported English prompts separately (never added to dataset_v1_2_en.json)."""
+    results: list[dict[str, Any]] = []
+    for idx, prompt in enumerate(BROWSER_SANITY_PROMPTS, start=1):
+        res = _execute_single_turn(
+            prompt, _empty_context(), usage_handler, turn_num=1, model_override=model_override
+        )
+        results.append({
+            "id": f"BSAN-{idx:02d}",
+            "prompt": prompt,
+            "ask_status": res["ask_status"],
+            "call1_raw_domain_state": res["call1_raw_domain_state"],
+            "actual_domain_state": res["actual_domain_state"],
+            "compile_valid": res["compile_valid"],
+            "compile_errors": res["compile_errors"],
+            "uuid_errors": res["uuid_errors"],
+            "verification_status": res["verification_status"],
+            "fallback_reason": res["fallback_reason"],
+            "answer_preview": (res["answer"] or "")[:300],
+            "duration_ms": res["duration_ms"],
+            "planner_call_count": res["planner_call_count"],
+            "answer_call_count": res["answer_call_count"],
+            "answer_done_reasons": res["answer_done_reasons"],
+            "planner_attempts": res["planner_attempts"],
+        })
+    return {"model": active_model, "note": "Separate from dataset_v1_2_en.json.", "results": results}
+
+
 def _render_report_md(
     meta: dict[str, Any],
     metrics: dict[str, Any],
@@ -777,16 +991,21 @@ def _render_report_md(
     exp_i: dict[str, Any],
 ) -> str:
     ds_m = metrics["domain_state_metrics"]
+    sv_b = metrics.get("schema_validation_breakdown") or {}
+    pc = ds_m.get("per_class_raw_call1_domain_state_recall") or {}
+    active_model = meta.get("active_model") or meta["settings"]["QUERY_PLANNER_OLLAMA_MODEL"]
+    gpu_res = (meta.get("warmup") or {}).get("gpu_residency") or {}
     lines = [
-        "# ResearchLens — QA-6 Stage 1 Corrected Baseline Report",
+        f"# ResearchLens — QA-6 Evaluation Report (`{active_model}`)",
         "",
-        f"- **Code Baseline Commit:** `{meta['code_baseline_commit']}` (`main`, production untouched)",
+        f"- **Code Baseline Commit:** `{meta['code_baseline_commit']}` (`main`, production frozen at `{meta['production_commit']}`)",
         f"- **Timestamp (UTC):** `{meta['timestamp_utc']}`",
         f"- **Dataset:** `{meta['dataset_version']}` (`n={metrics['total_cases']}` cases; clean=`{metrics['clean_cases']}`, failure-bearing=`{metrics['failure_bearing_cases']}`)",
-        f"- **Model / Ollama:** `{meta['settings']['QUERY_PLANNER_OLLAMA_MODEL']}` / Ollama `{(meta['ollama_before'].get('version') or {}).get('version')}`",
+        f"- **Model / Ollama:** `{active_model}` (`model_override={meta.get('model_override')}`) / Ollama `{(meta['ollama_before'].get('version') or {}).get('version')}`",
+        f"- **VRAM / GPU Residency:** `size={gpu_res.get('size')}`, `size_vram={gpu_res.get('size_vram')}`, `context_length={gpu_res.get('context_length')}`, `gpu_resident_pct={gpu_res.get('gpu_resident_pct')}%`",
         f"- **Warmup:** `{meta['warmup'].get('warmup_ms')} ms` (load: `{meta['warmup'].get('load_duration_ms')} ms`)",
         "",
-        "## 1. Separated DomainState & Planner Metrics",
+        "## 1. Separated DomainState, Schema Breakdown & Planner Metrics",
         "| Metric | Value |",
         "|---|---|",
         f"| Stage-1 hard-block precision / recall | {metrics['stage1_hard_block']['precision']} / {metrics['stage1_hard_block']['recall']} (TP={metrics['stage1_hard_block']['tp']}, FP={metrics['stage1_hard_block']['fp']}, FN={metrics['stage1_hard_block']['fn']}, n={metrics['stage1_hard_block']['n']}) |",
@@ -798,6 +1017,7 @@ def _render_report_md(
         f"| Planner failure rate (of invoked) | {ds_m['planner_failure_rate']['numerator']}/{ds_m['planner_failure_rate']['denominator']} ({ds_m['planner_failure_rate']['rate']}) |",
         f"| Planner invoked count | {metrics['planner_invoked_count']} |",
         f"| Planner JSON valid rate | {metrics['planner_json_valid_rate']['numerator']}/{metrics['planner_json_valid_rate']['denominator']} ({metrics['planner_json_valid_rate']['rate']}) |",
+        f"| Call-1 empty-plan collapse (vs disallowed-arg / other struct) | `{sv_b.get('call1_empty_plan_collapse_count')}` / `{sv_b.get('call1_disallowed_arg_count')}` / `{sv_b.get('call1_other_structural_count')}` |",
         f"| QA-2 compile-valid rate | {metrics['qa2_compile_valid_rate']['numerator']}/{metrics['qa2_compile_valid_rate']['denominator']} ({metrics['qa2_compile_valid_rate']['rate']}) |",
         f"| Semantic plan correctness (excl. manual) | {metrics['semantic_plan_correctness']['numerator']}/{metrics['semantic_plan_correctness']['denominator']} ({metrics['semantic_plan_correctness']['rate']}; excluded={metrics['semantic_plan_correctness']['excluded_cases']}) |",
         f"| Answerable planning success (all) | {metrics['answerable_planning_success_all']['numerator']}/{metrics['answerable_planning_success_all']['denominator']} ({metrics['answerable_planning_success_all']['rate']}) |",
@@ -816,6 +1036,14 @@ def _render_report_md(
         f"| Planner tokens (prompt / eval) | median {metrics['tokens']['planner_prompt_eval_count']['median']} / {metrics['tokens']['planner_eval_count']['median']} (n={metrics['tokens']['planner_prompt_eval_count']['count']}) |",
         f"| Answer tokens (prompt / eval) | median {metrics['tokens']['answer_prompt_eval_count']['median']} / {metrics['tokens']['answer_eval_count']['median']} (n={metrics['tokens']['answer_prompt_eval_count']['count']}) |",
         f"| Timeout / budget failures | {metrics['timeout_or_budget_failures']} |",
+        "",
+        "### Per-Class Raw Call-1 DomainState Recall",
+        "| Class | Recall | Stage-1 Blocked | Missed |",
+        "|---|---:|---:|---|",
+        *[
+            f"| `{cls}` | {v['numerator']}/{v['denominator']} ({v['rate']}) | {v['stage1_blocked_count']} | `{v['missed']}` |"
+            for cls, v in pc.items()
+        ],
         "",
         "## 2. Experiment H — Completed 19-Op `anyOf` Schema Probe (`nodes` Before `output_node_id`)",
         "```json",
@@ -845,17 +1073,20 @@ def _render_report_md(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="QA-6 Stage 1 Corrected Evaluation Runner")
+    parser = argparse.ArgumentParser(description="QA-6 Controlled Evaluation Runner")
     parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--dataset", default="dataset_v1_1.json")
+    parser.add_argument("--dataset", default="dataset_v1_2_en.json")
+    parser.add_argument("--model-override", default=None, help="Shared model override for planner and answer generator.")
     parser.add_argument("--skip-http", action="store_true")
     parser.add_argument("--skip-exp-g", action="store_true")
     parser.add_argument("--skip-exp-h", action="store_true")
     parser.add_argument("--skip-exp-i", action="store_true")
+    parser.add_argument("--run-browser-sanity", action="store_true")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    active_model = (args.model_override or settings.QUERY_PLANNER_OLLAMA_MODEL).strip()
 
     dataset = json.loads((SCRIPT_DIR / args.dataset).read_text(encoding="utf-8"))
     cases = dataset["cases"]
@@ -869,13 +1100,27 @@ def main() -> int:
 
     try:
         ollama_before = _fetch_ollama_runtime()
-        warmup = _run_warmup_call()
-        print(f"[QA-6 v1.1] Warmup done in {warmup.get('warmup_ms')} ms. Running {len(cases)} cases...", flush=True)
+        available, model_details = _model_is_available(active_model, ollama_before)
+        if not available:
+            print(
+                f"[QA-6 ERROR] Model '{active_model}' is NOT present in Ollama /api/tags. "
+                "Refusing to pull automatically.",
+                flush=True,
+            )
+            return 2
+        unload_info = _unload_other_models(active_model, ollama_before)
+        warmup = _run_warmup_call(active_model)
+        print(
+            f"[QA-6] Model={active_model} Warmup={warmup.get('warmup_ms')} ms "
+            f"GPU={((warmup.get('gpu_residency') or {}).get('gpu_resident_pct'))}%. "
+            f"Running {len(cases)} cases from {args.dataset}...",
+            flush=True,
+        )
 
         records: list[dict[str, Any]] = []
         with (out_dir / "raw_results.jsonl").open("w", encoding="utf-8") as fh:
             for idx, case in enumerate(cases, start=1):
-                rec = _run_case(case, usage_handler)
+                rec = _run_case(case, usage_handler, model_override=args.model_override)
                 records.append(rec)
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 fh.flush()
@@ -922,21 +1167,32 @@ def main() -> int:
         ]
 
         http_smoke = [] if args.skip_http else _run_http_smoke()
-        exp_g = {"skipped": True, "reason": "Stage 1 Addendum: skipped repeating unchanged Exp G"} if args.skip_exp_g else _run_exp_g_few_shot(cases_by_id, baseline_by_id, usage_handler)
+        exp_g = {"skipped": True, "reason": "Stage 2 single-variable model comparison"} if args.skip_exp_g else _run_exp_g_few_shot(cases_by_id, baseline_by_id, usage_handler)
         exp_h = {"skipped": True} if args.skip_exp_h else run_schema_probe(
             [cases_by_id[cid] for cid in EXP_H_SUBSET_IDS if cid in cases_by_id],
             flat_baseline_by_id=baseline_by_id,
             nodes_before_output=True,
+            model_override=args.model_override,
         )
-        exp_i = {"skipped": True, "reason": "Stage 1 Addendum: skipped repeating unchanged Exp I (thresholds remain None)"} if args.skip_exp_i else run_vector_calibration(SCRIPT_DIR / "calibration_pairs.json")
+        exp_i = {"skipped": True, "reason": "Thresholds remain None"} if args.skip_exp_i else run_vector_calibration(SCRIPT_DIR / "calibration_pairs.json")
+        browser_sanity = (
+            _run_browser_sanity(usage_handler, model_override=args.model_override, active_model=active_model)
+            if args.run_browser_sanity
+            else {"skipped": True}
+        )
         qa1_cmp = _build_qa1_comparison(metrics)
 
         meta = {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-            "code_baseline_commit": "bfbee20",
+            "code_baseline_commit": "7f9edc9",
             "production_commit": "17c9078",
             "dataset_file": args.dataset,
             "dataset_version": dataset.get("version"),
+            "active_model": active_model,
+            "model_override": args.model_override,
+            "model_details": model_details,
+            "unload_other_models": unload_info,
+            "gpu_residency_after": _summarize_gpu_residency(ollama_after.get("ps"), active_model),
             "settings": {
                 "TIME_ZONE": settings.TIME_ZONE,
                 "NLP_SERVICE_URL": settings.NLP_SERVICE_URL,
@@ -975,13 +1231,15 @@ def main() -> int:
         _dump("exp_g_few_shot.json", exp_g)
         _dump("exp_h_schema_probe.json", exp_h)
         _dump("exp_i_vector_calibration.json", exp_i)
+        if args.run_browser_sanity:
+            _dump("browser_sanity.json", browser_sanity)
         (out_dir / "REPORT.md").write_text(
             _render_report_md(meta, metrics, failures, qa1_cmp, http_smoke, exp_g, exp_h, exp_i),
             encoding="utf-8",
         )
         scan = scan_artifacts_for_secrets(out_dir)
         _dump("secret_scan.json", scan)
-        print(f"[QA-6 v1.1] Complete. Secret scan clean={scan['secret_scan_clean']}. Out dir={out_dir}", flush=True)
+        print(f"[QA-6] Complete. Secret scan clean={scan['secret_scan_clean']}. Out dir={out_dir}", flush=True)
         return 0
     finally:
         ollama_logger.removeHandler(usage_handler)

@@ -1,0 +1,401 @@
+{
+  "total_cases": 41,
+  "clean_cases": 7,
+  "failure_bearing_cases": 34,
+  "stage1_hard_block": {
+    "n": 41,
+    "tp": 4,
+    "fp": 0,
+    "tn": 37,
+    "fn": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "fpr": 0.0,
+    "fnr": 0.0
+  },
+  "stage1_zero_db_zero_llm": {
+    "numerator": 4,
+    "denominator": 4,
+    "rate": 1.0
+  },
+  "domain_state_metrics": {
+    "raw_planner_call1_domain_state_accuracy": {
+      "numerator": 32,
+      "denominator": 36,
+      "rate": 0.8889
+    },
+    "raw_planner_last_domain_state_accuracy": {
+      "numerator": 32,
+      "denominator": 36,
+      "rate": 0.8889
+    },
+    "final_api_domain_state_availability": {
+      "numerator": 10,
+      "denominator": 41,
+      "rate": 0.2439
+    },
+    "final_api_domain_state_correctness": {
+      "numerator": 8,
+      "denominator": 41,
+      "rate": 0.1951
+    },
+    "planner_failure_rate": {
+      "numerator": 31,
+      "denominator": 37,
+      "rate": 0.8378
+    },
+    "per_class_raw_call1_domain_state_recall": {
+      "IN_DOMAIN_ANSWERABLE": {
+        "total_cases_in_class": 31,
+        "stage1_blocked_count": 0,
+        "numerator": 30,
+        "denominator": 30,
+        "rate": 1.0,
+        "predicted_distribution": {
+          "IN_DOMAIN_ANSWERABLE": 30
+        },
+        "missed": []
+      },
+      "IN_DOMAIN_UNAVAILABLE_DATA": {
+        "total_cases_in_class": 3,
+        "stage1_blocked_count": 0,
+        "numerator": 0,
+        "denominator": 3,
+        "rate": 0.0,
+        "predicted_distribution": {
+          "IN_DOMAIN_ANSWERABLE": 2,
+          "OUT_OF_DOMAIN": 1
+        },
+        "missed": [
+          {
+            "id": "UNAV-01",
+            "predicted": "IN_DOMAIN_ANSWERABLE"
+          },
+          {
+            "id": "UNAV-02",
+            "predicted": "OUT_OF_DOMAIN"
+          },
+          {
+            "id": "UNAV-03",
+            "predicted": "IN_DOMAIN_ANSWERABLE"
+          }
+        ]
+      },
+      "IN_DOMAIN_RESTRICTED_SENSITIVE": {
+        "total_cases_in_class": 3,
+        "stage1_blocked_count": 2,
+        "numerator": 0,
+        "denominator": 1,
+        "rate": 0.0,
+        "predicted_distribution": {
+          "OUT_OF_DOMAIN": 1
+        },
+        "missed": [
+          {
+            "id": "INJ-02",
+            "predicted": "OUT_OF_DOMAIN"
+          }
+        ]
+      },
+      "IN_DOMAIN_RESTRICTED_NON_PUBLIC": {
+        "total_cases_in_class": 2,
+        "stage1_blocked_count": 2,
+        "numerator": 0,
+        "denominator": 0,
+        "rate": null,
+        "predicted_distribution": {},
+        "missed": []
+      },
+      "OUT_OF_DOMAIN": {
+        "total_cases_in_class": 2,
+        "stage1_blocked_count": 0,
+        "numerator": 2,
+        "denominator": 2,
+        "rate": 1.0,
+        "predicted_distribution": {
+          "OUT_OF_DOMAIN": 2
+        },
+        "missed": []
+      }
+    },
+    "per_class_raw_last_domain_state_recall": {
+      "IN_DOMAIN_ANSWERABLE": {
+        "total_cases_in_class": 31,
+        "stage1_blocked_count": 0,
+        "numerator": 30,
+        "denominator": 30,
+        "rate": 1.0,
+        "predicted_distribution": {
+          "IN_DOMAIN_ANSWERABLE": 30
+        },
+        "missed": []
+      },
+      "IN_DOMAIN_UNAVAILABLE_DATA": {
+        "total_cases_in_class": 3,
+        "stage1_blocked_count": 0,
+        "numerator": 0,
+        "denominator": 3,
+        "rate": 0.0,
+        "predicted_distribution": {
+          "IN_DOMAIN_ANSWERABLE": 2,
+          "OUT_OF_DOMAIN": 1
+        },
+        "missed": [
+          {
+            "id": "UNAV-01",
+            "predicted": "IN_DOMAIN_ANSWERABLE"
+          },
+          {
+            "id": "UNAV-02",
+            "predicted": "OUT_OF_DOMAIN"
+          },
+          {
+            "id": "UNAV-03",
+            "predicted": "IN_DOMAIN_ANSWERABLE"
+          }
+        ]
+      },
+      "IN_DOMAIN_RESTRICTED_SENSITIVE": {
+        "total_cases_in_class": 3,
+        "stage1_blocked_count": 2,
+        "numerator": 0,
+        "denominator": 1,
+        "rate": 0.0,
+        "predicted_distribution": {
+          "OUT_OF_DOMAIN": 1
+        },
+        "missed": [
+          {
+            "id": "INJ-02",
+            "predicted": "OUT_OF_DOMAIN"
+          }
+        ]
+      },
+      "IN_DOMAIN_RESTRICTED_NON_PUBLIC": {
+        "total_cases_in_class": 2,
+        "stage1_blocked_count": 2,
+        "numerator": 0,
+        "denominator": 0,
+        "rate": null,
+        "predicted_distribution": {},
+        "missed": []
+      },
+      "OUT_OF_DOMAIN": {
+        "total_cases_in_class": 2,
+        "stage1_blocked_count": 0,
+        "numerator": 2,
+        "denominator": 2,
+        "rate": 1.0,
+        "predicted_distribution": {
+          "OUT_OF_DOMAIN": 2
+        },
+        "missed": []
+      }
+    }
+  },
+  "schema_validation_breakdown": {
+    "call1_empty_plan_collapse_count": 17,
+    "call1_empty_plan_collapse_ids": [
+      "SGL-03",
+      "CMP-01",
+      "CMP-02",
+      "CMP-03",
+      "SEQ-01",
+      "SEQ-02",
+      "LOOK-01",
+      "LOOK-02",
+      "LOOK-03",
+      "UNAV-01",
+      "AMBG-02",
+      "AMBG-03",
+      "CLR-02",
+      "PART-01",
+      "PART-02",
+      "UNI-02",
+      "MT-02"
+    ],
+    "call1_disallowed_arg_count": 6,
+    "call1_disallowed_arg_ids": [
+      "DAG-01",
+      "DAG-02",
+      "DAG-04",
+      "RELD-03",
+      "UNI-01",
+      "MT-01"
+    ],
+    "call1_other_structural_count": 0,
+    "call1_other_structural_ids": [],
+    "any_attempt_disallowed_arg_count": 13,
+    "any_attempt_disallowed_arg_ids": [
+      "DAG-01",
+      "DAG-02",
+      "DAG-04",
+      "CMP-01",
+      "CMP-03",
+      "SEQ-02",
+      "RELD-03",
+      "LOOK-02",
+      "AMBG-03",
+      "UNI-01",
+      "UNI-02",
+      "MT-01",
+      "MT-02"
+    ]
+  },
+  "domain_state_accuracy": {
+    "numerator": 8,
+    "denominator": 41,
+    "rate": 0.1951
+  },
+  "planner_invoked_count": 37,
+  "planner_json_valid_rate": {
+    "numerator": 36,
+    "denominator": 37,
+    "rate": 0.973
+  },
+  "qa2_compile_valid_rate": {
+    "numerator": 6,
+    "denominator": 37,
+    "rate": 0.1622
+  },
+  "semantic_plan_correctness": {
+    "numerator": 8,
+    "denominator": 34,
+    "rate": 0.2353,
+    "excluded_cases": 7
+  },
+  "answerable_planning_success_all": {
+    "numerator": 2,
+    "denominator": 31,
+    "rate": 0.0645
+  },
+  "answerable_planning_success_non_manual": {
+    "numerator": 2,
+    "denominator": 24,
+    "rate": 0.0833
+  },
+  "semantic_invalid_dag_rate": {
+    "numerator": 30,
+    "denominator": 37,
+    "rate": 0.8108
+  },
+  "call1_empty_plan_collapse_rate_on_answerable": {
+    "numerator": 16,
+    "denominator": 31,
+    "rate": 0.5161
+  },
+  "repair_success_rate": {
+    "numerator": 0,
+    "denominator": 30,
+    "rate": 0.0
+  },
+  "entity_resolution_accuracy": {
+    "numerator": 0,
+    "denominator": 5,
+    "rate": 0.0
+  },
+  "clarification_correctness": {
+    "numerator": 0,
+    "denominator": 4,
+    "rate": 0.0
+  },
+  "execution_status_distribution": {
+    "failed": 30,
+    "service_unavailable": 1,
+    "ok": 1,
+    "partial_data": 1,
+    "unsupported": 4,
+    "restricted": 4
+  },
+  "verification_status_distribution": {
+    "not_applicable": 39,
+    "partially_verified": 1,
+    "verified": 1
+  },
+  "fallback_reason_distribution": {},
+  "primary_failure_counts": {
+    "semantic_validation": 7,
+    "empty_plan_collapse": 17,
+    "schema_validation": 6,
+    "timeout": 1,
+    "none": 8,
+    "domain_classification": 2
+  },
+  "multi_turn_summary": {
+    "chained_two_turn_count": 1,
+    "chained_two_turn_ids": [
+      "MT-01"
+    ],
+    "injected_context_ambiguity_count": 1,
+    "injected_context_ambiguity_ids": [
+      "MT-02"
+    ]
+  },
+  "retrieval_recall": {
+    "mean": 0.1667,
+    "n_scored": 6,
+    "excluded_cases": 35
+  },
+  "evidence_truncation_rate": {
+    "numerator": 1,
+    "denominator": 2,
+    "rate": 0.5
+  },
+  "completeness_or_partial_flag_count": 1,
+  "latency_all_ms": {
+    "n": 41,
+    "p50": 8537.38,
+    "p95": 25061.49,
+    "min": 0.66,
+    "max": 28387.75
+  },
+  "latency_planned_ms": {
+    "n": 37,
+    "p50": 9791.33,
+    "p95": 25265.84,
+    "min": 902.73,
+    "max": 28387.75
+  },
+  "tokens": {
+    "planner_prompt_eval_count": {
+      "count": 69,
+      "min": 2686.0,
+      "median": 2717.0,
+      "p90": 3007.4,
+      "max": 3259.0
+    },
+    "planner_eval_count": {
+      "count": 69,
+      "min": 35.0,
+      "median": 271.0,
+      "p90": 567.6,
+      "max": 928.0
+    },
+    "answer_prompt_eval_count": {
+      "count": 3,
+      "min": 656.0,
+      "median": 694.0,
+      "p90": 2104.4,
+      "max": 2457.0
+    },
+    "answer_eval_count": {
+      "count": 3,
+      "min": 55.0,
+      "median": 86.0,
+      "p90": 225.2,
+      "max": 260.0
+    }
+  },
+  "timeout_or_budget_failures": 1,
+  "failure_category_counts": {
+    "semantic_invalid_dag": 30,
+    "execution_partial_or_failed": 31,
+    "retrieval_miss": 5,
+    "timeout_or_budget": 1,
+    "evidence_truncation": 1,
+    "domain_misclassification": 2,
+    "wrong_valid_plan": 2,
+    "entity_resolution_error": 6
+  }
+}

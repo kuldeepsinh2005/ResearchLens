@@ -228,14 +228,30 @@ def _check_nodes_before_output(raw_dict: dict[str, Any]) -> bool | None:
     return None
 
 
+_MAX_SAVED_PLAN_CHARS = 2400
+
+
+def _sanitize_bounded_plan(raw_plan: Any) -> dict[str, Any] | str | None:
+    if raw_plan is None:
+        return None
+    if isinstance(raw_plan, dict):
+        encoded = json.dumps(raw_plan, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded) <= _MAX_SAVED_PLAN_CHARS:
+            return raw_plan
+        return encoded[:_MAX_SAVED_PLAN_CHARS] + "...[truncated]"
+    return str(raw_plan)[:400]
+
+
 def run_schema_probe(
     cases: list[dict[str, Any]],
     *,
     flat_baseline_by_id: dict[str, dict[str, Any]] | None = None,
     nodes_before_output: bool = True,
+    model_override: str | None = None,
 ) -> dict[str, Any]:
     """Compare full 19-op `anyOf` schema (nodes-before-output variant) vs flat-union baseline."""
-    _, model, timeout_s = get_ollama_planner_config()
+    _, default_model, timeout_s = get_ollama_planner_config()
+    model = (model_override or default_model).strip()
     sys_prompt = build_system_prompt()
     candidate_schema = build_discriminated_anyof_schema(nodes_before_output=nodes_before_output)
     local_today = timezone.localdate().isoformat()
@@ -272,7 +288,9 @@ def run_schema_probe(
             "domain_state": None,
             "prompt_eval_count": None,
             "eval_count": None,
+            "done_reason": None,
             "latency_ms": None,
+            "raw_plan": None,
             "structural_errors": [],
             "compile_errors": [],
             "error": None,
@@ -292,8 +310,10 @@ def run_schema_probe(
             entry["schema_accepted"] = True
             entry["prompt_eval_count"] = usage.get("prompt_eval_count")
             entry["eval_count"] = usage.get("eval_count")
+            entry["done_reason"] = usage.get("done_reason")
             entry["domain_state"] = raw.get("domain_state")
             entry["nodes_before_output_in_raw"] = _check_nodes_before_output(raw)
+            entry["raw_plan"] = _sanitize_bounded_plan(raw)
             layered = validate_layered(raw, schema=candidate_schema, case=case)
             entry.update(layered)
         except OllamaPlannerError as exc:
