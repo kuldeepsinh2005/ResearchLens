@@ -916,12 +916,41 @@ def compile_query_spec_to_plan(
         counter[0] += 1
         return f"n{counter[0]}"
 
+    topic_q = (spec.get("topic_query") or "").strip() if isinstance(spec.get("topic_query"), str) else ""
+
+    def _make_source_node(ent_name: str, *, allow_topic: bool = True) -> str:
+        ent_sp = get_entity(ent_name)
+        nid = _next_id()
+        if allow_topic and topic_q:
+            if ent_sp is None or not ent_sp.is_searchable:
+                raise QueryPlanValidationError(
+                    [f"topic_query is not supported for non-searchable entity '{ent_name}'."]
+                )
+            s_kwargs: dict[str, Any] = {
+                "entity": ent_name,
+                "query": topic_q,
+                "search_mode": SearchMode.FACTUAL.value,
+            }
+            if ent_name == "FacultyProfile":
+                basis = spec.get("topic_match_basis")
+                s_kwargs["topic_match_basis"] = (
+                    basis if basis in {b.value for b in TopicMatchBasis} else TopicMatchBasis.BOTH_EXPLICIT.value
+                )
+            nodes.append(_make_node(nid, OperationType.SEARCH, [], "EntitySet", **s_kwargs))
+            return nid
+        nodes.append(_make_node(nid, OperationType.SCAN, [], "EntitySet", entity=ent_name))
+        return nid
+
     bound_depts = [b for _, b in bound_subjects if b.entity_name == "Department"]
     bound_facs = [b for _, b in bound_subjects if b.entity_name == "FacultyProfile"]
     bound_pubs = [b for _, b in bound_subjects if b.entity_name == "Publication"]
 
     # 1. LOOKUP (single bound subject entity)
     if intent == "lookup" and len(bound_subjects) == 1:
+        if topic_q:
+            raise QueryPlanValidationError(
+                ["topic_query is not supported with intent='lookup'; use intent='list' or 'count' to filter records by topic."]
+            )
         b = bound_subjects[0][1]
         n_scan = _next_id()
         nodes.append(_make_node(n_scan, OperationType.SCAN, [], "EntitySet", entity=b.entity_name))
@@ -947,8 +976,7 @@ def compile_query_spec_to_plan(
                 raise QueryPlanValidationError(
                     ["Comparing two faculty with more than 1 shared publication filter exceeds MAX_DAG_NODES=8."]
                 )
-            n_scan = _next_id()
-            nodes.append(_make_node(n_scan, OperationType.SCAN, [], "EntitySet", entity="Publication"))
+            n_scan = _make_source_node("Publication")
             pub_cur, flt_errs = _append_filter_nodes(nodes, n_scan, "Publication", pub_flts["Publication"], counter)
             if flt_errs:
                 raise QueryPlanValidationError(flt_errs)
@@ -992,8 +1020,7 @@ def compile_query_spec_to_plan(
             cu = spec.get("count_unit") or _default_count_unit_for_entity(target_entity)
             if not cu:
                 raise QueryPlanValidationError([f"Cannot determine count_unit for compare on entity '{target_entity}'."])
-            n_scan = _next_id()
-            nodes.append(_make_node(n_scan, OperationType.SCAN, [], "EntitySet", entity=target_entity))
+            n_scan = _make_source_node(target_entity)
             shared_cur, flt_errs = _append_filter_nodes(nodes, n_scan, target_entity, filters, counter)
             if flt_errs:
                 raise QueryPlanValidationError(flt_errs)
@@ -1024,8 +1051,7 @@ def compile_query_spec_to_plan(
         by_ent, ferrs = _split_filters_by_entity(filters, ("Publication",))
         if ferrs:
             raise QueryPlanValidationError(ferrs)
-        n_pub = _next_id()
-        nodes.append(_make_node(n_pub, OperationType.SCAN, [], "EntitySet", entity="Publication"))
+        n_pub = _make_source_node("Publication")
         pub_cur, flt_errs = _append_filter_nodes(nodes, n_pub, "Publication", by_ent["Publication"], counter)
         if flt_errs:
             raise QueryPlanValidationError(flt_errs)
@@ -1104,8 +1130,7 @@ def compile_query_spec_to_plan(
             if f_errs:
                 raise QueryPlanValidationError(f_errs)
             for yr in year_eqs:
-                n_pub = _next_id()
-                nodes.append(_make_node(n_pub, OperationType.SCAN, [], "EntitySet", entity="Publication"))
+                n_pub = _make_source_node("Publication")
                 n_yf = _next_id()
                 nodes.append(
                     _make_node(
@@ -1168,8 +1193,7 @@ def compile_query_spec_to_plan(
         fac_cur, f_errs = _append_filter_nodes(nodes, fac_cur, "FacultyProfile", by_ent["FacultyProfile"], counter)
         if f_errs:
             raise QueryPlanValidationError(f_errs)
-        n_pub = _next_id()
-        nodes.append(_make_node(n_pub, OperationType.SCAN, [], "EntitySet", entity="Publication"))
+        n_pub = _make_source_node("Publication")
         pub_cur, p_errs = _append_filter_nodes(nodes, n_pub, "Publication", by_ent["Publication"], counter)
         if p_errs:
             raise QueryPlanValidationError(p_errs)
@@ -1200,8 +1224,7 @@ def compile_query_spec_to_plan(
             (rel_spec is not None and rel_spec.name == "approved_faculty")
             or [g.strip() for g in (spec.get("group_by") or []) if isinstance(g, str) and g.strip()] == ["id"]
         ):
-            n_pub = _next_id()
-            nodes.append(_make_node(n_pub, OperationType.SCAN, [], "EntitySet", entity="Publication"))
+            n_pub = _make_source_node("Publication")
             pub_cur, p_errs = _append_filter_nodes(nodes, n_pub, "Publication", by_ent["Publication"], counter)
             if p_errs:
                 raise QueryPlanValidationError(p_errs)
@@ -1242,8 +1265,7 @@ def compile_query_spec_to_plan(
 
         # Deduplicated Publication list / count / year-group / year-rank via semi-join on approved_faculty:
         # scan(Publication) -> filters -> join_semi(filter(scan(FacultyProfile), dept_id == uuid)) -> optional aggregate/group/rank
-        n_pub = _next_id()
-        nodes.append(_make_node(n_pub, OperationType.SCAN, [], "EntitySet", entity="Publication"))
+        n_pub = _make_source_node("Publication")
         pub_cur, p_errs = _append_filter_nodes(nodes, n_pub, "Publication", by_ent["Publication"], counter)
         if p_errs:
             raise QueryPlanValidationError(p_errs)
@@ -1309,6 +1331,10 @@ def compile_query_spec_to_plan(
         or (intent in {"rank", "group_count"} and target_entity == "Publication" and rel_spec.name == "approved_faculty")
     ):
         if rel_spec.name in {"coauthored_with", "coauthored_with_listed"}:
+            if topic_q:
+                raise QueryPlanValidationError(
+                    [f"topic_query is not yet supported with relationship '{rel_spec.name}'; filter publications by topic directly instead."]
+                )
             direction = _safe_direction(rel_spec, spec.get("relationship_direction"))
             depth_raw = spec.get("depth")
             depth = depth_raw if isinstance(depth_raw, int) and not isinstance(depth_raw, bool) and 1 <= depth_raw <= min(rel_spec.max_depth, MAX_TRAVERSAL_DEPTH) else 1
@@ -1337,8 +1363,7 @@ def compile_query_spec_to_plan(
             by_ent, ferrs = _split_filters_by_entity(filters, ("Publication",))
             if ferrs:
                 raise QueryPlanValidationError(ferrs)
-            n_scan = _next_id()
-            nodes.append(_make_node(n_scan, OperationType.SCAN, [], "EntitySet", entity="Publication"))
+            n_scan = _make_source_node("Publication")
             cur, f_errs = _append_filter_nodes(nodes, n_scan, "Publication", by_ent["Publication"], counter)
             if f_errs:
                 raise QueryPlanValidationError(f_errs)
@@ -1385,8 +1410,11 @@ def compile_query_spec_to_plan(
         by_ent, ferrs = _split_filters_by_entity(filters, (src_ent, tgt_ent))
         if ferrs:
             raise QueryPlanValidationError(ferrs)
-        n_scan = _next_id()
-        nodes.append(_make_node(n_scan, OperationType.SCAN, [], "EntitySet", entity=src_ent))
+        if topic_q and src_ent != "Publication":
+            raise QueryPlanValidationError(
+                [f"topic_query cannot be applied after traversal from '{src_ent}' to '{tgt_ent}' in a single Query IR plan."]
+            )
+        n_scan = _make_source_node(src_ent, allow_topic=(src_ent == "Publication"))
         cur = n_scan
         if src_ent == "FacultyProfile" and bound_facs:
             nf = _next_id()
@@ -1433,6 +1461,49 @@ def compile_query_spec_to_plan(
         by_ent, ferrs = _split_filters_by_entity(filters, ("Publication",))
         if ferrs:
             raise QueryPlanValidationError(ferrs)
+        auth_role = spec.get("author_role") if spec.get("author_role") in {r.value for r in AuthorRole} else None
+        if topic_q:
+            if auth_role in {AuthorRole.FIRST.value, AuthorRole.LAST.value}:
+                raise QueryPlanValidationError(
+                    ["Combining author_role ('FIRST'/'LAST') with topic_query on a single-faculty publication query is not supported in one Query IR plan."]
+                )
+            # Start with factual SEARCH on Publication, apply publication filters, then semi-join
+            # to the bound FacultyProfile via approved_faculty (preserves public scope & <= MAX_DAG_NODES=8).
+            n_pub = _make_source_node("Publication")
+            pub_cur, p_errs = _append_filter_nodes(nodes, n_pub, "Publication", by_ent["Publication"], counter)
+            if p_errs:
+                raise QueryPlanValidationError(p_errs)
+            n_fac = _next_id()
+            nodes.append(_make_node(n_fac, OperationType.SCAN, [], "EntitySet", entity="FacultyProfile"))
+            n_ff = _next_id()
+            nodes.append(_make_node(n_ff, OperationType.FILTER, [n_fac], "RecordSet", field="id", predicate_op="eq", value=bound_facs[0].resolved_id))
+            nj = _next_id()
+            nodes.append(
+                _make_node(
+                    nj,
+                    OperationType.JOIN,
+                    [pub_cur, n_ff],
+                    "RecordSet",
+                    relationship="approved_faculty",
+                    direction="forward",
+                    join_mode="semi",
+                )
+            )
+            cur = nj
+            if intent == "count":
+                na = _next_id()
+                nodes.append(
+                    _make_node(
+                        na,
+                        OperationType.AGGREGATE,
+                        [cur],
+                        "AggregateResult",
+                        count_unit=CountUnit.UNIQUE_PUBLICATIONS.value,
+                    )
+                )
+                cur = na
+            _validate_dag_budget(nodes)
+            return {"plan_id": "qs_fac_pubs", "domain_state": ds_raw, "output_node_id": cur, "nodes": nodes}
         n_scan = _next_id()
         nodes.append(_make_node(n_scan, OperationType.SCAN, [], "EntitySet", entity="FacultyProfile"))
         n_flt = _next_id()
@@ -1443,8 +1514,8 @@ def compile_query_spec_to_plan(
             "direction": "reverse",
             "depth": 1,
         }
-        if spec.get("author_role") in {r.value for r in AuthorRole}:
-            trav_kwargs["author_role"] = spec["author_role"]
+        if auth_role:
+            trav_kwargs["author_role"] = auth_role
         nodes.append(
             _make_node(
                 n_trav,
@@ -1477,22 +1548,7 @@ def compile_query_spec_to_plan(
     if ent_spec is None:
         raise QueryPlanValidationError([f"Unregistered entity {target_entity!r}."])
 
-    topic_q = (spec.get("topic_query") or "").strip() if isinstance(spec.get("topic_query"), str) else ""
-    n_src = _next_id()
-    if topic_q and ent_spec.is_searchable:
-        s_kwargs: dict[str, Any] = {
-            "entity": target_entity,
-            "query": topic_q,
-            "search_mode": SearchMode.FACTUAL.value,
-        }
-        if target_entity == "FacultyProfile":
-            basis = spec.get("topic_match_basis")
-            s_kwargs["topic_match_basis"] = (
-                basis if basis in {b.value for b in TopicMatchBasis} else TopicMatchBasis.BOTH_EXPLICIT.value
-            )
-        nodes.append(_make_node(n_src, OperationType.SEARCH, [], "EntitySet", **s_kwargs))
-    else:
-        nodes.append(_make_node(n_src, OperationType.SCAN, [], "EntitySet", entity=target_entity))
+    n_src = _make_source_node(target_entity)
 
     cur = n_src
     # Bind Department scope on FacultyProfile (e.g. B-01)

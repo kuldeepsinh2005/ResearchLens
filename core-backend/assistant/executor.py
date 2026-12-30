@@ -1733,6 +1733,24 @@ def _execute_node(
                     alias = "count" if cu is not None else "value"
 
         status = ObservationStatus.OK if val is not None else ObservationStatus.EMPTY
+        agg_truncated = False
+        agg_notes: list[str] = []
+        if inp.source_queryset is None or len(inp.entity_names) != 1:
+            agg_truncated = bool(inp.provenance.truncated)
+            for note in inp.provenance.notes:
+                if note in {
+                    "scan_incomplete",
+                    "total_count_is_lower_bound",
+                    "join_input_truncated",
+                    "lexical_pool_capped_lower_bound",
+                    "lexical_truncated",
+                    "computed_on_bounded_materialized_inputs",
+                } and note not in agg_notes:
+                    agg_notes.append(note)
+            if agg_truncated and "total_count_is_lower_bound" not in agg_notes:
+                agg_notes.append("total_count_is_lower_bound")
+            if inp.provenance.status == ObservationStatus.PARTIAL_DATA and status == ObservationStatus.OK:
+                status = ObservationStatus.PARTIAL_DATA
         prov = ProvenanceEnvelope(
             operation_id=node.node_id,
             operation_type=op,
@@ -1744,7 +1762,9 @@ def _execute_node(
             metric_unit=mu,
             association_scope=asc,
             actual_count=1 if val is not None else 0,
+            truncated=agg_truncated,
             duration_ms=elapsed_ms(started),
+            notes=tuple(agg_notes),
         )
         return RuntimeResult(
             result_type=ResultType.AGGREGATE_RESULT,

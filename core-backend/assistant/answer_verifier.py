@@ -80,6 +80,30 @@ _ZERO_AGG_RE = re.compile(
 _HIGHER_COMP_RE = re.compile(r"\b(?:more|higher|greater|increased|exceeds?)\b", re.IGNORECASE)
 _LOWER_COMP_RE = re.compile(r"\b(?:fewer|lower|less|decreased)\b", re.IGNORECASE)
 _TIED_COMP_RE = re.compile(r"\b(?:tied|equal|same\s+(?:count|value|number))\b", re.IGNORECASE)
+_VAGUE_SCALAR_SUB_RE = re.compile(
+    r"\b(?:at\s+least\s+one|one\s+or\s+more|some|several|many|multiple|a\s+few|various)\s+"
+    r"(?:publications?|papers?|records?|results?|faculty(?:\s+members?)?|items?|matches?|authors?)\b",
+    re.IGNORECASE,
+)
+_NEGATED_MEMBERSHIP_RE = re.compile(
+    r"\b(?:"
+    r"(?:did|does|do|has|have|had)\s+not\s+(?:publish|author|co[-\s]?author|write|appear|match|belong|meet|qualify)"
+    r"|(?:didn't|doesn't|don't|hasn't|haven't|hadn't)\s+(?:publish|author|co[-\s]?author|write|appear|match|belong|meet|qualify)"
+    r"|never\s+(?:published|authored|co[-\s]?authored|wrote|appeared|matched|belonged)"
+    r"|(?:is|are|was|were)\s+not\s+(?:a\s+member|in\s+the\s+matching|among\s+the\s+matching|part\s+of\s+the\s+matching|matching|included\s+in)"
+    r"|no\s+(?:publications?|papers?)\s+(?:in|from|for|by|matching)"
+    r")\b",
+    re.IGNORECASE,
+)
+_DISCLOSURE_UNCERTAINTY_RE = re.compile(
+    r"\b(?:"
+    r"(?:does|do|did|can|could)\s+not\s+(?:confirm|guarantee|prove|mean|imply|indicate|specify|establish|verify|include|list|contain|provide|show|reflect|cover)"
+    r"|(?:doesn't|don't|cannot|can't)\s+(?:confirm|guarantee|prove|mean|imply|indicate|specify|establish|verify|include|list|contain|provide|show|reflect|cover)"
+    r"|(?:research\s+interests?|abstract|doi|date|metadata|profile|url|link|history|expertise|field|venue|publisher)\b"
+    r"|(?:not|never|un)\s*(?:an?\s+)?(?:approved|verified|confirmed|complete|exact|direct)"
+    r")\b",
+    re.IGNORECASE,
+)
 _RANK_POS_RE = re.compile(r"\b(?:rank(?:ed)?\s*#?(\d+)|#(\d+)\s+rank|position\s+(\d+)|(\d+)(?:st|nd|rd|th)\s+place)\b", re.IGNORECASE)
 
 
@@ -946,9 +970,16 @@ def build_deterministic_answer(ask_body: dict[str, Any], bundle: EvidenceBundle)
     if flags.get("partial_lexical"):
         disclosures.append("Used relaxed lexical matching fallback.")
     if bundle.evidence_truncated:
-        if bundle.omitted_row_count > 0:
+        if rt not in {"AggregateResult", "ScalarResult", "ComparisonResult"} and not bundle.is_explain_result:
+            if total is not None and total > shown:
+                omitted_display = max(bundle.omitted_row_count, total - shown)
+            else:
+                omitted_display = bundle.omitted_row_count + max(0, len(bundle.items) - shown)
+        else:
+            omitted_display = bundle.omitted_row_count
+        if omitted_display > 0:
             disclosures.append(
-                f"Evidence is truncated ({bundle.omitted_row_count} row(s) omitted) and is not a complete list."
+                f"Evidence is truncated ({omitted_display} row(s) omitted) and is not a complete list."
             )
         else:
             disclosures.append(
@@ -1240,6 +1271,25 @@ def _verify_segment_unit(
                     issues.append(_issue("comparison_direction_contradiction", "core", comp_err, idx))
                     return None, issues, True
 
+            # Reject negating membership of a positive RecordSet member while preserving
+            # legitimate uncertainty, missing-metadata, and approval-status disclosures.
+            if (
+                not is_limitation
+                and bundle.result_type == "RecordSet"
+                and not bundle.is_explain_result
+                and bundle.entity_name in {"FacultyProfile", "Publication"}
+                and cited_items
+                and not _DISCLOSURE_UNCERTAINTY_RE.search(clause)
+                and _NEGATED_MEMBERSHIP_RE.search(clause)
+            ):
+                issues.append(_issue(
+                    "membership_polarity_contradiction",
+                    "core",
+                    "Negated membership or publication activity for a record present in the positive matching RecordSet.",
+                    idx,
+                ))
+                return None, issues, True
+
         if bundle.result_type == "RankedResult" and cited_items:
             rank_err = _check_ranking_positions(sent, cited_items)
             if rank_err:
@@ -1296,6 +1346,7 @@ def verify_generated_answer(
     issues: list[dict[str, Any]] = []
     has_core_failure = False
     verified_texts: list[str] = []
+    verified_segment_texts: list[str] = []
     valid_tags = set(bundle.citation_map.keys())
     summary_nums = _bundle_summary_numbers(bundle)
 
@@ -1322,6 +1373,42 @@ def verify_generated_answer(
             break
         if cleaned:
             verified_texts.append(cleaned)
+            verified_segment_texts.append(cleaned)
+
+    # AggregateResult / ScalarResult must communicate the actual numeric scalar value
+    # (never accept vague substitutes like "at least one paper" for scalar_value=15).
+    if (
+        not has_core_failure
+        and bundle.result_type in {"AggregateResult", "ScalarResult"}
+        and not bundle.has_null_numeric_value
+        and isinstance(bundle.scalar_display, (int, float))
+        and not isinstance(bundle.scalar_display, bool)
+    ):
+        scalar_num = float(bundle.scalar_display)
+        seg_joined = " ".join(verified_segment_texts)
+        seg_masked = _TAG_RE.sub(" ", _mask_quotes(seg_joined, bundle.quoted_literals))
+        has_exact_scalar = False
+        for nm in _NUMBER_RE.finditer(seg_masked):
+            try:
+                nv = float(nm.group(1).replace(",", ""))
+            except ValueError:
+                continue
+            if _number_matches_allowed(nv, nm.group(2) == "%", {scalar_num}):
+                has_exact_scalar = True
+                break
+        if not has_exact_scalar:
+            is_lb = bool(bundle.flags.get("total_count_is_lower_bound"))
+            has_vague_sub = bool(_VAGUE_SCALAR_SUB_RE.search(seg_masked))
+            # For exact aggregates/scalars, always require the numeric value.
+            # For lower-bound aggregates, reject vague substitutes ("at least one paper")
+            # while still allowing pure completeness/uncertainty disclosures (e.g. "not an exact count").
+            if not is_lb or has_vague_sub:
+                issues.append(_issue(
+                    "missing_scalar_value",
+                    "core",
+                    f"Aggregate/scalar answer omitted the required evidence value ({bundle.scalar_display}).",
+                ))
+                has_core_failure = True
 
     lim_note = raw_output.get("limitations_note")
     if not has_core_failure and isinstance(lim_note, str) and lim_note.strip():

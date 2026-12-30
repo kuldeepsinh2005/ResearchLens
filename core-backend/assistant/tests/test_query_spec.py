@@ -735,3 +735,272 @@ class TestQuerySpecPolishDB(TestCase):
             ).verification_status,
             "fallback_deterministic",
         )
+
+    def test_p0a_topic_query_propagation_and_explicit_rejections(self):
+        from assistant.runtime_types import ExecutionContext
+
+        scope = CallerScope(mode="PUBLIC")
+        User = get_user_model()
+        other_dept = Department.objects.create(code="IT", name="Information Technology", is_active=True)
+        u_it = User.objects.create_user(email="it_fac@ddu.ac.in", password="pw", role="FACULTY", is_active=True)
+        fac_it = FacultyProfile.objects.create(user=u_it, department=other_dept, full_name="IT Faculty", designation="Professor", is_active=True)
+
+        p_topic_24 = Publication.objects.create(title="Neural Sequence Tagging with Bidirectional LSTM", publication_year=2024, venue_type="JOURNAL")
+        p_topic_26 = Publication.objects.create(title="LSTM Forecasting for Smart Grids", publication_year=2026, venue_type="CONFERENCE")
+        p_other_24 = Publication.objects.create(title="Static Compiler Optimization Passes", publication_year=2024, venue_type="JOURNAL")
+        p_pend_24 = Publication.objects.create(title="Unapproved LSTM Draft Paper", publication_year=2024, venue_type="JOURNAL")
+        p_it_24 = Publication.objects.create(title="LSTM Anomaly Detection for Cloud Nodes", publication_year=2024, venue_type="JOURNAL")
+
+        PublicationAuthor.objects.create(publication=p_topic_24, faculty=self.fac1, author_name=self.fac1.full_name, author_position=1, approval_status=ApprovalStatus.APPROVED)
+        PublicationAuthor.objects.create(publication=p_topic_24, faculty=self.fac2, author_name=self.fac2.full_name, author_position=2, approval_status=ApprovalStatus.APPROVED)
+        PublicationAuthor.objects.create(publication=p_topic_26, faculty=self.fac1, author_name=self.fac1.full_name, author_position=1, approval_status=ApprovalStatus.APPROVED)
+        PublicationAuthor.objects.create(publication=p_other_24, faculty=self.fac1, author_name=self.fac1.full_name, author_position=1, approval_status=ApprovalStatus.APPROVED)
+        PublicationAuthor.objects.create(publication=p_pend_24, faculty=self.fac1, author_name=self.fac1.full_name, author_position=1, approval_status=ApprovalStatus.PENDING)
+        PublicationAuthor.objects.create(publication=p_it_24, faculty=fac_it, author_name=fac_it.full_name, author_position=1, approval_status=ApprovalStatus.APPROVED)
+
+        b_fac1 = TrustedResolutionBinding("FacultyProfile", str(self.fac1.id), ResolutionOutcome.EXACT, scope, self.fac1.full_name)
+        b_fac2 = TrustedResolutionBinding("FacultyProfile", str(self.fac2.id), ResolutionOutcome.EXACT, scope, self.fac2.full_name)
+        b_ce = TrustedResolutionBinding("Department", str(self.dept.id), ResolutionOutcome.EXACT, scope, f"{self.dept.code} — {self.dept.name}")
+
+        # A. Faculty + topic (+ year): returns only approved matching publications, never unrelated or PENDING
+        fac_topic_spec = _empty_spec(
+            intent="list",
+            target_entity="Publication",
+            subject_entities=[{"entity": "FacultyProfile", "query": self.fac1.full_name}],
+            topic_query="LSTM",
+            filters=[{"kind": "literal", "field": "publication_year", "op": "eq", "value": 2024}],
+        )
+        cp_ft = compile_plan(compile_query_spec_to_plan(fac_topic_spec, trusted_bindings=(b_fac1,), caller_scope=scope), caller_scope=scope)
+        self.assertIn(OperationType.SEARCH, [n.op_type for n in cp_ft.nodes])
+        self.assertLessEqual(len(cp_ft.nodes), 8)
+        obs_ft = execute_plan(cp_ft, context=ExecutionContext(caller_scope=scope))
+        self.assertEqual(obs_ft.status, ObservationStatus.OK)
+        self.assertEqual({r.get("Publication.id") or r.get("id") for r in obs_ft.final_result.rows}, {str(p_topic_24.id)})
+
+        # A2. Faculty + topic (no year): returns both approved LSTM papers, excludes compiler & PENDING
+        fac_topic_all = _empty_spec(
+            intent="list",
+            target_entity="Publication",
+            subject_entities=[{"entity": "FacultyProfile", "query": self.fac1.full_name}],
+            topic_query="LSTM",
+        )
+        cp_fta = compile_plan(compile_query_spec_to_plan(fac_topic_all, trusted_bindings=(b_fac1,), caller_scope=scope), caller_scope=scope)
+        obs_fta = execute_plan(cp_fta, context=ExecutionContext(caller_scope=scope))
+        self.assertEqual({r.get("Publication.id") or r.get("id") for r in obs_fta.final_result.rows}, {str(p_topic_24.id), str(p_topic_26.id)})
+
+        # B. Department + topic: includes CE LSTM pubs, excludes IT LSTM pub and CE compiler pub
+        dept_topic_spec = _empty_spec(
+            intent="list",
+            target_entity="Publication",
+            subject_entities=[{"entity": "Department", "query": self.dept.code}],
+            topic_query="LSTM",
+        )
+        cp_dt = compile_plan(compile_query_spec_to_plan(dept_topic_spec, trusted_bindings=(b_ce,), caller_scope=scope), caller_scope=scope)
+        self.assertIn(OperationType.SEARCH, [n.op_type for n in cp_dt.nodes])
+        obs_dt = execute_plan(cp_dt, context=ExecutionContext(caller_scope=scope))
+        self.assertEqual({r.get("Publication.id") or r.get("id") for r in obs_dt.final_result.rows}, {str(p_topic_24.id), str(p_topic_26.id)})
+
+        # C. Two-faculty shared publication + topic: returns only shared LSTM publication
+        shared_topic_spec = _empty_spec(
+            intent="list",
+            target_entity="Publication",
+            subject_entities=[
+                {"entity": "FacultyProfile", "query": self.fac1.full_name},
+                {"entity": "FacultyProfile", "query": self.fac2.full_name},
+            ],
+            topic_query="LSTM",
+        )
+        cp_st = compile_plan(compile_query_spec_to_plan(shared_topic_spec, trusted_bindings=(b_fac1, b_fac2), caller_scope=scope), caller_scope=scope)
+        self.assertIn(OperationType.SEARCH, [n.op_type for n in cp_st.nodes])
+        obs_st = execute_plan(cp_st, context=ExecutionContext(caller_scope=scope))
+        self.assertEqual({r.get("Publication.id") or r.get("id") for r in obs_st.final_result.rows}, {str(p_topic_24.id)})
+
+        # D. Multi-year faculty intersection + topic compiles cleanly within MAX_DAG_NODES=8
+        multi_yr_topic = _empty_spec(
+            intent="list",
+            target_entity="FacultyProfile",
+            topic_query="LSTM",
+            filters=[
+                {"kind": "literal", "field": "publication_year", "op": "eq", "value": 2026},
+                {"kind": "literal", "field": "publication_year", "op": "eq", "value": 2024},
+            ],
+        )
+        cp_myt = compile_plan(compile_query_spec_to_plan(multi_yr_topic, caller_scope=scope), caller_scope=scope)
+        self.assertEqual(sum(1 for n in cp_myt.nodes if n.op_type == OperationType.SEARCH), 2)
+        self.assertLessEqual(len(cp_myt.nodes), 8)
+        obs_myt = execute_plan(cp_myt, context=ExecutionContext(caller_scope=scope))
+        self.assertEqual({r.get("FacultyProfile.id") or r.get("id") for r in obs_myt.final_result.rows}, {str(self.fac1.id)})
+
+        # E. Unsupported topic_query combinations fail closed (never silently discarded)
+        bad_topic_cases = [
+            ("lookup", _empty_spec(intent="lookup", target_entity="FacultyProfile", subject_entities=[{"entity": "FacultyProfile", "query": self.fac1.full_name}], topic_query="LSTM"), (b_fac1,)),
+            ("coauthored_with", _empty_spec(intent="relationship", target_entity="FacultyProfile", subject_entities=[{"entity": "FacultyProfile", "query": self.fac1.full_name}], relationship="coauthored_with", topic_query="LSTM"), (b_fac1,)),
+            ("first_author_topic", _empty_spec(intent="count", target_entity="Publication", subject_entities=[{"entity": "FacultyProfile", "query": self.fac1.full_name}], author_role="FIRST", topic_query="LSTM"), (b_fac1,)),
+            ("non_searchable_dept", _empty_spec(intent="list", target_entity="Department", topic_query="LSTM"), ()),
+        ]
+        for label, bad_spec, bindings in bad_topic_cases:
+            with self.assertRaises(QueryPlanValidationError, msg=label):
+                compile_query_spec_to_plan(bad_spec, trusted_bindings=bindings, caller_scope=scope)
+
+    def test_p0b_exact_scalar_presence_and_recordset_membership_polarity(self):
+        # 1. Exact AggregateResult (15): "15 papers" passes, "at least one paper" fails with missing_scalar_value
+        agg_ask = {
+            "status": "ok",
+            "result_type": "AggregateResult",
+            "data": {"scalar_value": 15, "rows": [{"count": 15}]},
+            "provenance": {"count_unit": "UNIQUE_PUBLICATIONS", "applied_filter_years": [2026]},
+        }
+        b_agg = build_evidence_bundle(agg_ask)
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "The CE department published 15 papers in 2026.", "citations": []}]},
+                bundle=b_agg,
+                ask_body=agg_ask,
+            ).verification_status,
+            "verified",
+        )
+        v_vague = verify_generated_answer(
+            raw_output={"segments": [{"text": "The CE department published at least one paper in 2026.", "citations": []}]},
+            bundle=b_agg,
+            ask_body=agg_ask,
+        )
+        self.assertEqual(v_vague.verification_status, "fallback_deterministic")
+        self.assertTrue(any(i["code"] == "missing_scalar_value" for i in v_vague.issues))
+
+        # Lower-bound AggregateResult: vague "at least one paper" fails, pure uncertainty disclosure still passes
+        lb_ask = {
+            "status": "partial_data",
+            "result_type": "AggregateResult",
+            "data": {"scalar_value": 500, "rows": [{"count": 500}]},
+            "provenance": {"count_unit": "UNIQUE_PUBLICATIONS", "notes": ["total_count_is_lower_bound"]},
+        }
+        b_lb = build_evidence_bundle(lb_ask)
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "At least one paper matched the query.", "citations": []}]},
+                bundle=b_lb,
+                ask_body=lb_ask,
+            ).verification_status,
+            "fallback_deterministic",
+        )
+        self.assertEqual(
+            verify_generated_answer(
+                raw_output={"segments": [{"text": "The result is not an exact count and may be incomplete.", "citations": []}]},
+                bundle=b_lb,
+                ask_body=lb_ask,
+            ).verification_status,
+            "verified",
+        )
+
+        # 2. Positive RecordSet membership: contradictory negation fails, legitimate disclosures pass
+        rs_ask = {
+            "status": "ok",
+            "result_type": "RecordSet",
+            "data": {
+                "entity_name": "FacultyProfile",
+                "rows": [{"FacultyProfile.id": str(self.fac1.id), "FacultyProfile.full_name": "Prof. Ami M. Shah"}],
+                "total_count": 1,
+            },
+            "provenance": {"actual_count": 1, "applied_filter_years": [2025, 2026]},
+        }
+        b_rs = build_evidence_bundle(rs_ask)
+        v_neg = verify_generated_answer(
+            raw_output={"segments": [{"text": "Prof. Ami M. Shah is the only faculty member in this dataset who did not publish in both 2025 and 2026.", "citations": ["F1"]}]},
+            bundle=b_rs,
+            ask_body=rs_ask,
+        )
+        self.assertEqual(v_neg.verification_status, "fallback_deterministic")
+        self.assertTrue(any(i["code"] == "membership_polarity_contradiction" for i in v_neg.issues))
+
+        for good_disclosure in (
+            "The evidence does not confirm completeness for Prof. Ami M. Shah [F1].",
+            "Research interests are not available for Prof. Ami M. Shah [F1].",
+            "The association is not approved for Prof. Ami M. Shah [F1].",
+        ):
+            res_ok = verify_generated_answer(
+                raw_output={"segments": [{"text": good_disclosure, "citations": ["F1"]}]},
+                bundle=b_rs,
+                ask_body=rs_ask,
+            )
+            self.assertEqual(res_ok.verification_status, "verified", msg=f"{good_disclosure}: {res_ok.issues}")
+
+    def test_p0c_fallback_arithmetic_and_aggregate_case_b_provenance(self):
+        from assistant.executor import _execute_node
+        from assistant.runtime_types import ExecutionContext
+
+        # 1. 15 total, 7 retained in EvidenceBundle (omitted_row_count=8), 6 displayed -> "showing 6" & "9 row(s) omitted"
+        rows_7 = [
+            {"id": str(uuid.uuid4()), "Publication.id": str(uuid.uuid4()), "Publication.title": f"Paper {i}", "Publication.publication_year": 2026}
+            for i in range(7)
+        ]
+        ask_15 = {
+            "status": "ok",
+            "result_type": "RecordSet",
+            "data": {"entity_name": "Publication", "rows": rows_7, "total_count": 15},
+            "provenance": {"actual_count": 7, "truncated": True},
+        }
+        b_15 = build_evidence_bundle(ask_15)
+        b_15.omitted_row_count = 8
+        b_15.evidence_truncated = True
+        det_15 = build_deterministic_answer(ask_15, b_15)
+        self.assertIn("Found 15 matching record(s) (showing 6):", det_15)
+        self.assertEqual(det_15.count("\n- "), 6)
+        self.assertIn("9 row(s) omitted", det_15)
+        self.assertNotIn("8 row(s) omitted", det_15)
+
+        # 2. Truncated TRAVERSE -> AGGREGATE (Case B, source_queryset=None) preserves truncated/lower-bound metadata
+        agg_plan = compile_plan(
+            {
+                "plan_id": "p_agg_cb",
+                "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
+                "output_node_id": "n2",
+                "nodes": [
+                    {"id": "n1", "op": "scan", "inputs": [], "output_type": "EntitySet", "args": {"entity": "Publication"}},
+                    {"id": "n2", "op": "aggregate", "inputs": ["n1"], "output_type": "AggregateResult", "args": {"count_unit": "UNIQUE_PUBLICATIONS"}},
+                ],
+            },
+            caller_scope=CallerScope(mode="PUBLIC"),
+        )
+        agg_node = next(n for n in agg_plan.nodes if n.op_type == OperationType.AGGREGATE)
+        ctx = ExecutionContext(caller_scope=CallerScope(mode="PUBLIC"))
+
+        trunc_in = RuntimeResult(
+            result_type=ResultType.RELATIONSHIP_SET,
+            status=ObservationStatus.PARTIAL_DATA,
+            provenance=ProvenanceEnvelope(
+                "n1",
+                OperationType.TRAVERSE,
+                ResultType.RELATIONSHIP_SET,
+                ObservationStatus.PARTIAL_DATA,
+                truncated=True,
+                notes=("scan_incomplete", "total_count_is_lower_bound"),
+            ),
+            entity_name="Publication",
+            entity_names=("Publication",),
+            rows=[{"id": str(uuid.uuid4())}, {"id": str(uuid.uuid4())}],
+            source_queryset=None,
+            total_count=2,
+        )
+        trunc_out = _execute_node(agg_node, {"n1": trunc_in}, ctx=ctx, bindings={}, all_provenance={})
+        self.assertTrue(trunc_out.provenance.truncated)
+        self.assertEqual(trunc_out.status, ObservationStatus.PARTIAL_DATA)
+        self.assertIn("scan_incomplete", trunc_out.provenance.notes)
+        self.assertIn("total_count_is_lower_bound", trunc_out.provenance.notes)
+        self.assertEqual(trunc_out.scalar_value, 2)
+
+        # 3. Complete non-queryset TRAVERSE -> AGGREGATE remains exact OK, truncated=False, notes=()
+        ok_in = RuntimeResult(
+            result_type=ResultType.RELATIONSHIP_SET,
+            status=ObservationStatus.OK,
+            provenance=ProvenanceEnvelope("n1", OperationType.TRAVERSE, ResultType.RELATIONSHIP_SET, ObservationStatus.OK, truncated=False),
+            entity_name="Publication",
+            entity_names=("Publication",),
+            rows=[{"id": str(uuid.uuid4())}, {"id": str(uuid.uuid4())}],
+            source_queryset=None,
+            total_count=2,
+        )
+        ok_out = _execute_node(agg_node, {"n1": ok_in}, ctx=ctx, bindings={}, all_provenance={})
+        self.assertFalse(ok_out.provenance.truncated)
+        self.assertEqual(ok_out.status, ObservationStatus.OK)
+        self.assertEqual(ok_out.provenance.notes, ())
+        self.assertEqual(ok_out.scalar_value, 2)
