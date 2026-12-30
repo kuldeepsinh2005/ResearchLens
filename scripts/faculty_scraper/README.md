@@ -5,8 +5,15 @@ Standalone utility for collecting publicly available faculty directory metadata 
 ## Requirements
 
 - Python 3.11+
+- Install runtime dependencies from `scripts/faculty_scraper/requirements.txt`:
+
+```bash
+pip install -r scripts/faculty_scraper/requirements.txt
+```
+
 - `beautifulsoup4`
-- `httpx` or `requests`
+- `httpx` (or optional `requests` if already installed)
+- `pytest` (only needed to run `test_faculty_scraper.py`)
 
 ## CLI Usage
 

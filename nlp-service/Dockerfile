@@ -7,11 +7,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install CPU-only PyTorch wheel first so Docker builds remain compact and GPU-independent.
-RUN pip install --no-cache-dir "torch>=2.5,<2.7" --index-url https://download.pytorch.org/whl/cpu
-
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install CPU-only PyTorch wheel first (version spec sourced from requirements.txt)
+# so Docker builds remain compact and GPU-independent without duplicating the constraint.
+RUN TORCH_SPEC="$(grep -E '^torch([<>=!~]|$)' requirements.txt | head -n 1 | tr -d '\r')" \
+    && test -n "$TORCH_SPEC" \
+    && pip install --no-cache-dir "$TORCH_SPEC" --index-url https://download.pytorch.org/whl/cpu \
+    && pip install --no-cache-dir -r requirements.txt
 
 RUN mkdir -p /models
 
