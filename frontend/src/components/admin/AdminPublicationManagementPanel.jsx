@@ -3,8 +3,12 @@ import { adminFacultyApi, publicationsApi } from "../../api/client.js";
 import AlertBanner from "../AlertBanner.jsx";
 import PaginationControls from "../PaginationControls.jsx";
 import EnrichmentSummaryPanel from "../publications/EnrichmentSummaryPanel.jsx";
+import {
+  EMPTY_PAGE,
+  VENUE_TYPE_OPTIONS as VENUE_TYPES,
+  normalizePage,
+} from "../../utils/constants.js";
 
-const VENUE_TYPES = ["", "JOURNAL", "CONFERENCE", "BOOK_CHAPTER", "PATENT", "OTHER"];
 const VISIBILITY_OPTIONS = [
   { value: "", label: "All Visibility" },
   { value: "PUBLIC", label: "Public" },
@@ -17,16 +21,6 @@ const APPROVAL_OPTIONS = [
   { value: "REJECTED", label: "Rejected" },
   { value: "UNCLAIMED", label: "Unclaimed" },
 ];
-const EMPTY_PAGE = { count: 0, results: [], next: null, previous: null };
-
-function normalizePage(res) {
-  return {
-    count: typeof res?.count === "number" ? res.count : 0,
-    results: Array.isArray(res?.results) ? res.results : [],
-    next: res?.next || null,
-    previous: res?.previous || null,
-  };
-}
 
 function buildMetadataForm(pub) {
   return {

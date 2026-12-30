@@ -3,8 +3,8 @@ import { facultyApi, publicationsApi } from "../../api/client.js";
 import { useAuth } from "../../context/AuthContext.jsx";
 import { formatDiscoveryError } from "../../utils/discoveryErrors.js";
 import AlertBanner from "../AlertBanner.jsx";
+import { VENUE_TYPE_OPTIONS as VENUE_TYPES } from "../../utils/constants.js";
 
-const VENUE_TYPES = ["", "JOURNAL", "CONFERENCE", "BOOK_CHAPTER", "PATENT", "OTHER"];
 const METADATA_SOURCES = ["MANUAL", "CROSSREF", "OPENALEX", "GOOGLE_SCHOLAR"];
 
 function canOfferLinkExisting(dupCheck) {

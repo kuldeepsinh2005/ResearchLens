@@ -3,6 +3,11 @@ import { duplicateDecisionsApi } from "../../api/client.js";
 import AlertBanner from "../AlertBanner.jsx";
 import PaginationControls from "../PaginationControls.jsx";
 import DuplicateComparisonCard from "../duplicates/DuplicateComparisonCard.jsx";
+import {
+  EMPTY_PAGE,
+  isInvalidPageError,
+  normalizePage,
+} from "../../utils/constants.js";
 
 const WORKFLOW_STATUS_OPTIONS = [
   { value: "", label: "All Workflow States" },
@@ -27,27 +32,6 @@ const PENDING_DECISIONS = new Set(["NEEDS_REVIEW", "REOPENED"]);
 const REOPENABLE_DECISIONS = new Set(["DEFERRED", "CONFIRMED_DISTINCT"]);
 
 const QUEUE_PAGE_SIZE = 10;
-const EMPTY_PAGE = { count: 0, results: [], next: null, previous: null };
-
-function isInvalidPageError(err) {
-  if (!err || err.status !== 404) return false;
-  const detail =
-    typeof err.data?.detail === "string"
-      ? err.data.detail
-      : typeof err.message === "string"
-      ? err.message
-      : "";
-  return /^invalid page\.?$/i.test(detail.trim());
-}
-
-function normalizePage(res) {
-  return {
-    count: typeof res?.count === "number" ? res.count : 0,
-    results: Array.isArray(res?.results) ? res.results : [],
-    next: res?.next || null,
-    previous: res?.previous || null,
-  };
-}
 
 function DecisionBadge({ decision }) {
   const styles = {

@@ -5,30 +5,14 @@ import AlertBanner from "../AlertBanner.jsx";
 import PaginationControls from "../PaginationControls.jsx";
 import EnrichmentSummaryPanel from "../publications/EnrichmentSummaryPanel.jsx";
 import CorrectAuthorPositionPanel from "./CorrectAuthorPositionPanel.jsx";
+import {
+  EMPTY_PAGE,
+  VENUE_TYPE_OPTIONS as VENUE_TYPES,
+  isInvalidPageError,
+  normalizePage as normalizePageResponse,
+} from "../../utils/constants.js";
 
-const VENUE_TYPES = ["", "JOURNAL", "CONFERENCE", "BOOK_CHAPTER", "PATENT", "OTHER"];
 const FACULTY_PUB_PAGE_SIZE = 10;
-const EMPTY_PAGE = { count: 0, results: [], next: null, previous: null };
-
-function isInvalidPageError(err) {
-  if (!err || err.status !== 404) return false;
-  const detail =
-    typeof err.data?.detail === "string"
-      ? err.data.detail
-      : typeof err.message === "string"
-      ? err.message
-      : "";
-  return /^invalid page\.?$/i.test(detail.trim());
-}
-
-function normalizePageResponse(res) {
-  return {
-    count: typeof res?.count === "number" ? res.count : 0,
-    results: Array.isArray(res?.results) ? res.results : [],
-    next: res?.next || null,
-    previous: res?.previous || null,
-  };
-}
 
 function StatusBadge({ status, isRemoved }) {
   const statusStyles = {

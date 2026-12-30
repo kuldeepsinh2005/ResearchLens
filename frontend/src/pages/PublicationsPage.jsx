@@ -3,8 +3,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { departmentsApi, facultyApi, publicationsApi } from "../api/client.js";
 import AlertBanner from "../components/AlertBanner.jsx";
 import PaginationControls from "../components/PaginationControls.jsx";
-
-const VENUE_TYPES = ["JOURNAL", "CONFERENCE", "BOOK_CHAPTER", "PATENT", "OTHER"];
+import { VENUE_TYPES } from "../utils/constants.js";
 
 export default function PublicationsPage() {
   const [searchParams, setSearchParams] = useSearchParams();

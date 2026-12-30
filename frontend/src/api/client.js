@@ -119,12 +119,8 @@ export async function apiRequest(
   });
 
   if (response.status === 401 && auth && !_retry && getRefreshToken()) {
-    try {
-      await getValidRefreshedToken();
-      return apiRequest(path, { method, body, auth, signal, _retry: true });
-    } catch (refreshErr) {
-      throw refreshErr;
-    }
+    await getValidRefreshedToken();
+    return apiRequest(path, { method, body, auth, signal, _retry: true });
   }
 
   let data = null;

@@ -3,6 +3,7 @@ import { duplicateDecisionsApi } from "../../api/client.js";
 import AlertBanner from "../AlertBanner.jsx";
 import PaginationControls from "../PaginationControls.jsx";
 import DuplicateComparisonCard from "../duplicates/DuplicateComparisonCard.jsx";
+import { EMPTY_PAGE, normalizePage } from "../../utils/constants.js";
 
 const WORKFLOW_STATUS_OPTIONS = [
   { value: "", label: "All Workflow States" },
@@ -35,17 +36,6 @@ const PAIR_TIER_BADGES = {
     style: "bg-amber-50 text-amber-800 border-amber-200",
   },
 };
-
-const EMPTY_PAGE = { count: 0, results: [], next: null, previous: null };
-
-function normalizePage(res) {
-  return {
-    count: typeof res?.count === "number" ? res.count : 0,
-    results: Array.isArray(res?.results) ? res.results : [],
-    next: res?.next || null,
-    previous: res?.previous || null,
-  };
-}
 
 function DecisionBadge({ decision }) {
   const styles = {
