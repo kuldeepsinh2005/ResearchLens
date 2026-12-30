@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 
+from django.conf import settings
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -277,6 +278,13 @@ class AssistantV2AskView(APIView):
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        planner_mode = str(getattr(settings, "ASSISTANT_V2_PLANNER_MODE", "query_spec") or "query_spec").strip().lower()
+        if planner_mode == "tools":
+            from .tool_agent import run_tools_ask
+
+            tools_result = run_tools_ask(question=question, validated_context=validated_ctx)
+            return Response(tools_result["body"], status=tools_result["http_status"])
 
         result = run_agent_ask(question=question, validated_context=validated_ctx)
         body = dict(result["body"])
