@@ -262,8 +262,12 @@ class TestQA4AgentAndContext(TestCase):
                 {"id": "n1", "op": "search", "inputs": [], "output_type": "SuggestionSet", "args": {"entity": "Publication", "query": "meteorology", "search_mode": "SEMANTIC_SUGGESTION"}},
             ],
         }
+        from assistant.retrieval_adapter import RetrievalResponse
+
+        step1_empty_resp = RetrievalResponse("Publication", [], ObservationStatus.EMPTY, None, 0, suggestions=[])
         seq = [step1, step2]
         with patch("assistant.planner.call_ollama_planner", side_effect=lambda **kw: seq.pop(0)), \
+             patch("assistant.executor.search_publications_hybrid_qa3", return_value=step1_empty_resp), \
              patch("assistant.retrieval_adapter.generate_embeddings", return_value={"model": "BAAI/bge-small-en-v1.5", "dimensions": 384, "embeddings": [_unit_vec(0)]}):
             res = run_agent_ask(question="Find papers on UnmatchedZzzTerm", validated_context=ValidatedConversationContext())
         self.assertEqual(res["body"]["execution_mode"], "ADAPTIVE")
@@ -284,7 +288,8 @@ class TestQA4AgentAndContext(TestCase):
             ],
         }
         seq2 = [step1, widened]
-        with patch("assistant.planner.call_ollama_planner", side_effect=lambda **kw: seq2.pop(0)):
+        with patch("assistant.planner.call_ollama_planner", side_effect=lambda **kw: seq2.pop(0)), \
+             patch("assistant.executor.search_publications_hybrid_qa3", return_value=step1_empty_resp):
             res2 = run_agent_ask(question="Find papers on UnmatchedZzzTerm", validated_context=ValidatedConversationContext())
         self.assertEqual(res2["body"]["status"], "empty")
         self.assertEqual(res2["body"]["data"]["rows"], [])
@@ -599,8 +604,13 @@ class TestQA4AgentAndContext(TestCase):
             error_code="embedding_unavailable",
         )
 
+        from assistant.retrieval_adapter import RetrievalResponse
+
+        step1_no_sug = RetrievalResponse("Publication", [], ObservationStatus.EMPTY, None, 0, suggestions=[])
+
         # 1. OllamaPlannerError on Step 2
-        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, OllamaPlannerError("down", code="timeout")]):
+        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, OllamaPlannerError("down", code="timeout")]), \
+             patch("assistant.executor.search_publications_hybrid_qa3", return_value=step1_no_sug):
             r_err = run_agent_ask(question="Find NoMatchZzz", validated_context=ValidatedConversationContext())
         self.assertEqual(r_err["http_status"], 200)
         self.assertEqual(r_err["body"]["status"], "empty")
@@ -609,20 +619,23 @@ class TestQA4AgentAndContext(TestCase):
         self.assertIsNone(r_err["body"]["error_code"])
 
         # 2. planning_failed on Step 2
-        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, step2_bad, step2_bad]):
+        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, step2_bad, step2_bad]), \
+             patch("assistant.executor.search_publications_hybrid_qa3", return_value=step1_no_sug):
             r_pf = run_agent_ask(question="Find NoMatchZzz", validated_context=ValidatedConversationContext())
         self.assertEqual(r_pf["body"]["status"], "empty")
         self.assertEqual(r_pf["body"]["result_type"], "EntitySet")
         self.assertIsNone(r_pf["body"]["error_code"])
 
         # 3. non-answerable on Step 2
-        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, step2_ood]):
+        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, step2_ood]), \
+             patch("assistant.executor.search_publications_hybrid_qa3", return_value=step1_no_sug):
             r_na = run_agent_ask(question="Find NoMatchZzz", validated_context=ValidatedConversationContext())
         self.assertEqual(r_na["body"]["status"], "empty")
         self.assertEqual(r_na["body"]["result_type"], "EntitySet")
 
         # 4. non-suggestion rewrite on Step 2
-        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, step2_scan]):
+        with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, step2_scan]), \
+             patch("assistant.executor.search_publications_hybrid_qa3", return_value=step1_no_sug):
             r_rw = run_agent_ask(question="Find NoMatchZzz", validated_context=ValidatedConversationContext())
         self.assertEqual(r_rw["body"]["status"], "empty")
         self.assertEqual(r_rw["body"]["result_type"], "EntitySet")
@@ -637,6 +650,7 @@ class TestQA4AgentAndContext(TestCase):
             return real_exec(*args, **kwargs) if exec_calls["n"] == 1 else failed_sug_obs
 
         with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, step2_sug]), \
+             patch("assistant.executor.search_publications_hybrid_qa3", return_value=step1_no_sug), \
              patch("assistant.agent.execute_plan", side_effect=_exec_seq):
             r_exf = run_agent_ask(question="Find NoMatchZzz", validated_context=ValidatedConversationContext())
         self.assertEqual(r_exf["body"]["status"], "empty")
@@ -651,6 +665,7 @@ class TestQA4AgentAndContext(TestCase):
             return real_exec(*args, **kwargs) if exec_calls["n"] == 1 else partial_sug_obs
 
         with patch("assistant.planner.call_ollama_planner", side_effect=[step1_empty, step2_sug]), \
+             patch("assistant.executor.search_publications_hybrid_qa3", return_value=step1_no_sug), \
              patch("assistant.agent.execute_plan", side_effect=_exec_partial):
             r_ex_p = run_agent_ask(question="Find NoMatchZzz", validated_context=ValidatedConversationContext())
         self.assertEqual(r_ex_p["body"]["status"], "empty")

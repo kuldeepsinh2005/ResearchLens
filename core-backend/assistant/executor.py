@@ -62,7 +62,7 @@ from publications.author_matching import author_names_match_for_slot, normalize_
 from .retrieval_adapter import (
     search_faculty_topic_lexical,
     search_faculty_vector_qa3,
-    search_publications_lexical,
+    search_publications_hybrid_qa3,
     search_publications_vector_qa3,
 )
 from .runtime_types import (
@@ -749,7 +749,8 @@ def _execute_node(
                 completeness=s_comp,
             )
 
-        # FACTUAL lexical search
+        # FACTUAL lexical/hybrid search
+        pub_suggestions: list[dict[str, Any]] = []
         if ent == "FacultyProfile":
             resp = search_faculty_topic_lexical(
                 q_str,
@@ -764,15 +765,36 @@ def _execute_node(
             ]
             matched_qs = _base_public_queryset("FacultyProfile").filter(id__in=[r["id"] for r in rows])
         elif ent == "Publication":
-            resp = search_publications_lexical(
+            resp = search_publications_hybrid_qa3(
                 q_str,
+                context=ctx,
                 base_qs=base_qs,
                 limit=ctx.max_intermediate_records,
-                timeout_ms=ctx.db_statement_timeout_ms,
             )
             rows = [
-                {**_serialize_model_row("Publication", it["publication"]), "score": it["score"], "author_match": it.get("author_match", False), "match_quality": it.get("match_quality")}
+                {
+                    **_serialize_model_row("Publication", it["publication"]),
+                    "score": it.get("fts_score") if "fts_score" in it else it.get("score"),
+                    "rrf_score": it.get("rrf_score"),
+                    "vector_similarity": it.get("vector_similarity"),
+                    "sources": it.get("sources"),
+                    "author_match": it.get("author_match", False),
+                    "match_quality": it.get("match_quality"),
+                }
                 for it in resp.items
+            ]
+            # Strictly keep vector-only hits separate in `suggestions` (never in `rows` or `matched_qs`).
+            pub_cap = _output_limit_for_entity("Publication", ctx)
+            pub_suggestions = [
+                {
+                    **_serialize_model_row("Publication", it["publication"]),
+                    "similarity": it.get("similarity") if it.get("similarity") is not None else it.get("vector_similarity"),
+                    "distance": it.get("distance") if it.get("distance") is not None else it.get("vector_distance"),
+                    "sources": it.get("sources") or ["vector"],
+                    "match_quality": MatchQuality.SEMANTIC_SUGGESTION.value,
+                }
+                for it in (resp.suggestions or [])[:pub_cap]
+                if it.get("publication") is not None
             ]
             matched_qs = _base_public_queryset("Publication").filter(id__in=[r["id"] for r in rows])
         elif ent == "Department":
@@ -840,6 +862,7 @@ def _execute_node(
             entity_names=(ent,),
             source_queryset=matched_qs,
             rows=rows,
+            suggestions=pub_suggestions,
             total_count=total,
             completeness=completeness,
         )

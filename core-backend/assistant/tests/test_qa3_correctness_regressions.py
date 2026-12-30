@@ -1064,8 +1064,11 @@ class TestQA3FinalCorrections(TestCase):
         self.assertEqual(len(r5.items), 1)
         self.assertEqual(r5.total_count, 2)
 
-        # 6. Upstream lexical truncation survives through executor.py SEARCH
-        with patch("assistant.executor.search_publications_lexical", side_effect=lambda *a, **kw: _fake_lex(*a, _trunc=True, **kw)):
+        # 6. Upstream lexical truncation survives through executor.py hybrid SEARCH
+        from assistant.types import MatchQuality as _MQ
+        empty_vec = RetrievalResponse("Publication", [], ObservationStatus.EMPTY, _MQ.SEMANTIC_SUGGESTION, 0)
+        with patch("assistant.retrieval_adapter.search_publications_lexical", side_effect=lambda *a, **kw: _fake_lex(*a, _trunc=True, **kw)), \
+             patch("assistant.retrieval_adapter.search_publications_vector_qa3", return_value=empty_vec):
             obs_s = execute_plan(compile_plan(_plan([
                 _n("n1", "search", [], "EntitySet", entity="Publication", query="Security", search_mode="FACTUAL"),
             ])))

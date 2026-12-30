@@ -987,6 +987,18 @@ def _run_agent_ask_impl(
                 },
             }
 
+        # Propagate separate non-factual suggestions attached by hybrid factual SEARCH
+        # (never promotes them into `data`, `citations`, or `next_conversation_context`).
+        if final.result_type != ResultType.SUGGESTION_SET and final.suggestions:
+            seen_sug_ids = {str(s.get("id")) for s in suggestions if isinstance(s, dict) and s.get("id")}
+            for s in final.suggestions:
+                sid = str(s.get("id")) if isinstance(s, dict) and s.get("id") else None
+                if sid and sid in seen_sug_ids:
+                    continue
+                if sid:
+                    seen_sug_ids.add(sid)
+                suggestions.append(s)
+
         # 3) ResolutionResult handling STRICTLY BEFORE generic PARTIAL_DATA so candidates,
         #    match_evidence, clarification, and incomplete-scan semantics are never lost!
         if final.result_type == ResultType.RESOLUTION_RESULT and final.resolution is not None:
@@ -1143,6 +1155,7 @@ def _run_agent_ask_impl(
             out_node = plan.node_map().get(plan.output_node_id or "")
             can_suggest = (
                 not empty_followup_used
+                and not suggestions
                 and out_node is not None
                 and out_node.op_type in {OperationType.SEARCH, OperationType.FILTER}
                 and llm_calls_used < MAX_AGENT_ITERATIONS

@@ -200,3 +200,122 @@ class TestQA3RetrievalAndSafety(TestCase):
             after_timeout = cur.fetchone()[0]
         self.assertEqual(before_timeout, after_timeout)
         self.assertEqual(Publication.objects.count(), 2)
+
+    def test_p1b_hybrid_factual_publication_search_and_agent_separation(self):
+        from assistant.agent import run_agent_ask
+        from assistant.evidence_builder import build_evidence_bundle
+        from assistant.planner import PlannerOutcome
+        from assistant.session_context import ValidatedConversationContext
+        from assistant.types import CallerScope, DomainState
+        from assistant.domain_gate import DomainGateDecision
+
+        emb_ok = {"model": "BAAI/bge-small-en-v1.5", "dimensions": 384, "embeddings": [_unit_vec(0)]}
+
+        # 1. Lexical + vector overlap: p1 in factual rows with RRF/sources; vector-only p2 isolated in suggestions
+        with patch("assistant.retrieval_adapter.generate_embeddings", return_value=emb_ok):
+            obs = execute_plan(compile_plan(_plan([
+                _n("n1", "search", [], "EntitySet", entity="Publication", query="Speech", search_mode="FACTUAL"),
+            ])))
+        self.assertEqual(obs.status, ObservationStatus.OK)
+        self.assertEqual([r["id"] for r in obs.final_result.rows], [str(self.p1.id)])
+        self.assertEqual(obs.final_result.rows[0]["sources"], ["fts", "vector"])
+        self.assertIsNotNone(obs.final_result.rows[0]["rrf_score"])
+        self.assertEqual([s["id"] for s in obs.final_result.suggestions], [str(self.p2.id)])
+        self.assertEqual(obs.final_result.suggestions[0]["match_quality"], MatchQuality.SEMANTIC_SUGGESTION.value)
+
+        # 2. Empty lexical result keeps factual rows=[] and total_count=0 while returning vector-only suggestions
+        with patch("assistant.retrieval_adapter.generate_embeddings", return_value=emb_ok):
+            obs_empty = execute_plan(compile_plan(_plan([
+                _n("n1", "search", [], "EntitySet", entity="Publication", query="nonexistenttokenxyz", search_mode="FACTUAL"),
+            ])))
+        self.assertEqual(obs_empty.status, ObservationStatus.EMPTY)
+        self.assertEqual(obs_empty.final_result.rows, [])
+        self.assertEqual(obs_empty.final_result.total_count, 0)
+        self.assertEqual({s["id"] for s in obs_empty.final_result.suggestions}, {str(self.p1.id), str(self.p2.id)})
+
+        # 3. Upstream scope (year=2025) restricts BOTH lexical and vector suggestions before retrieval
+        with patch("assistant.retrieval_adapter.generate_embeddings", return_value=emb_ok):
+            obs_scoped = execute_plan(compile_plan(_plan([
+                _n("n1", "scan", [], "EntitySet", entity="Publication"),
+                _n("n2", "filter", ["n1"], "RecordSet", field="publication_year", predicate_op="eq", value=2025),
+                _n("n3", "search", ["n2"], "EntitySet", entity="Publication", query="nonexistenttokenxyz", search_mode="FACTUAL"),
+            ])))
+        self.assertEqual(obs_scoped.status, ObservationStatus.EMPTY)
+        self.assertEqual([s["id"] for s in obs_scoped.final_result.suggestions], [str(self.p1.id)])
+
+        # 4. Faculty-scoped JOIN after global SEARCH never leaks unscoped suggestions from other faculty
+        u_other = User.objects.create_user(email="p1b_other@ddu.ac.in", password="pw", role="FACULTY", is_active=True)
+        fac_other = FacultyProfile.objects.create(user=u_other, department=self.dept, full_name="Dr. Other Faculty", designation="Professor", is_active=True)
+        p_other = Publication.objects.create(title="Unrelated Other Paper", publication_year=2026)
+        PublicationAuthor.objects.create(publication=p_other, faculty=fac_other, author_name=fac_other.full_name, author_position=1, approval_status=ApprovalStatus.APPROVED)
+        PublicationEmbedding.objects.create(publication=p_other, model_name="BAAI/bge-small-en-v1.5", content_hash="po", embedding=_unit_vec(0))
+        with patch("assistant.retrieval_adapter.generate_embeddings", return_value=emb_ok):
+            obs_fac_join = execute_plan(compile_plan(_plan([
+                _n("n1", "search", [], "EntitySet", entity="Publication", query="Speech", search_mode="FACTUAL"),
+                _n("n2", "scan", [], "EntitySet", entity="FacultyProfile"),
+                _n("n3", "filter", ["n2"], "RecordSet", field="id", predicate_op="eq", value=str(self.fac1.id)),
+                _n("n4", "join", ["n1", "n3"], "RecordSet", relationship="approved_faculty", direction="forward", join_mode="semi"),
+            ])))
+        self.assertEqual([r["id"] for r in obs_fac_join.final_result.rows], [str(self.p1.id)])
+        self.assertEqual(obs_fac_join.final_result.suggestions, [])
+
+        # 5. Embedding failure degrades gracefully to usable lexical results with PARTIAL_DATA & warning
+        with patch("assistant.retrieval_adapter.generate_embeddings", side_effect=EmbeddingClientError("down", code="connection_error")):
+            obs_down = execute_plan(compile_plan(_plan([
+                _n("n1", "search", [], "EntitySet", entity="Publication", query="Speech", search_mode="FACTUAL"),
+            ])))
+        self.assertEqual(obs_down.status, ObservationStatus.PARTIAL_DATA)
+        self.assertEqual([r["id"] for r in obs_down.final_result.rows], [str(self.p1.id)])
+        self.assertEqual(obs_down.final_result.suggestions, [])
+        self.assertTrue(any("unavailable" in w.lower() for w in obs_down.warnings))
+
+        # 6. Agent propagates suggestions separately without extra Step-2 LLM call and excludes them from citations
+        cp_empty = compile_plan(
+            _plan([_n("n1", "search", [], "EntitySet", entity="Publication", query="nonexistenttokenxyz", search_mode="FACTUAL")]),
+            caller_scope=CallerScope(mode="PUBLIC"),
+        )
+        fake_outcome = PlannerOutcome(
+            status="ok",
+            domain_decision=DomainGateDecision(DomainState.IN_DOMAIN_ANSWERABLE, True, "answerable", "ok"),
+            raw_plan={},
+            compiled_plan=cp_empty,
+            interpreted_as="search Publication",
+            llm_calls_used=1,
+        )
+        with patch("assistant.agent.plan_with_llm", return_value=fake_outcome) as mock_plan, \
+             patch("assistant.retrieval_adapter.generate_embeddings", return_value=emb_ok):
+            agent_res = run_agent_ask(question="nonexistenttokenxyz", validated_context=ValidatedConversationContext())
+        self.assertEqual(mock_plan.call_count, 1)  # Zero redundant Step-2 LLM call!
+        body = agent_res["body"]
+        self.assertEqual(body["status"], "empty")
+        self.assertEqual(body["data"]["rows"], [])
+        self.assertTrue(len(body["suggestions"]) >= 2)
+        bundle = build_evidence_bundle(body)
+        self.assertEqual(bundle.items, [])
+        self.assertEqual(bundle.citations, [])
+        self.assertEqual(bundle.suggestions_count, len(body["suggestions"]))
+
+        # Same separation when lexical hits exist alongside vector-only suggestions
+        cp_hit = compile_plan(
+            _plan([_n("n1", "search", [], "EntitySet", entity="Publication", query="Speech", search_mode="FACTUAL")]),
+            caller_scope=CallerScope(mode="PUBLIC"),
+        )
+        fake_hit_outcome = PlannerOutcome(
+            status="ok",
+            domain_decision=DomainGateDecision(DomainState.IN_DOMAIN_ANSWERABLE, True, "answerable", "ok"),
+            raw_plan={},
+            compiled_plan=cp_hit,
+            interpreted_as="search Publication",
+            llm_calls_used=1,
+        )
+        with patch("assistant.agent.plan_with_llm", return_value=fake_hit_outcome), \
+             patch("assistant.retrieval_adapter.generate_embeddings", return_value=emb_ok):
+            hit_res = run_agent_ask(question="Speech", validated_context=ValidatedConversationContext())
+        hit_body = hit_res["body"]
+        self.assertEqual([r["id"] for r in hit_body["data"]["rows"]], [str(self.p1.id)])
+        sug_ids = {s["id"] for s in hit_body["suggestions"]}
+        self.assertIn(str(self.p2.id), sug_ids)
+        self.assertNotIn(str(self.p1.id), sug_ids)
+        hit_bundle = build_evidence_bundle(hit_body)
+        self.assertEqual({c["record_id"] for c in hit_bundle.citations}, {str(self.p1.id)})
+        self.assertTrue(sug_ids.issubset(hit_bundle.excluded_suggestion_ids))
