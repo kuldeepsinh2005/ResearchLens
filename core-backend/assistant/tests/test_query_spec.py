@@ -71,11 +71,26 @@ class TestQuerySpecCompilerAndSchema(SimpleTestCase):
 
             # Bound pass for subject_entities must skip resolve_entity and compile full factual DAG
             if spec.get("subject_entities"):
-                ent = spec["subject_entities"][0]["entity"]
-                binding = dept_binding if ent == "Department" else fac_binding
+                bindings = []
+                for idx, subj in enumerate(spec["subject_entities"]):
+                    ent = subj["entity"]
+                    if ent == "Department":
+                        bindings.append(dept_binding)
+                    else:
+                        bindings.append(
+                            fac_binding
+                            if idx == 0 and len(spec["subject_entities"]) == 1
+                            else TrustedResolutionBinding(
+                                entity_name=ent,
+                                resolved_id=str(uuid.uuid4()),
+                                outcome=ResolutionOutcome.EXACT,
+                                caller_scope=CallerScope(mode="PUBLIC"),
+                                canonical_label=subj["query"],
+                            )
+                        )
                 raw_bound = compile_query_spec_to_plan(
                     spec,
-                    trusted_bindings=(binding,),
+                    trusted_bindings=tuple(bindings),
                     caller_scope=CallerScope(mode="PUBLIC"),
                 )
                 cp_bound = compile_plan(raw_bound, caller_scope=CallerScope(mode="PUBLIC"))

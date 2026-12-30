@@ -24,8 +24,8 @@ from assistant.config import (
     MAX_REPAIR_ATTEMPTS,
     OVERALL_REQUEST_TIMEOUT_S,
 )
-from assistant.entity_resolver import bind_resolution_result
-from assistant.executor import execute_plan
+from assistant.entity_resolver import bind_resolution_result, resolve_entity
+from assistant.executor import execute_plan, read_only_timeout_block
 from assistant.ir import QueryPlan
 from assistant.runtime_types import (
     ExecutionContext,
@@ -43,9 +43,14 @@ from assistant.types import (
 )
 
 from .domain_gate import DomainGateDecision, check_stage1_hard_block
-from .intent_summary import PlanExecutionSummary, build_plan_summary_from_plan
+from .intent_summary import (
+    PlanExecutionSummary,
+    build_plan_summary_from_plan,
+    check_plan_semantic_integrity,
+)
 from .ollama_client import MIN_OLLAMA_DEADLINE_S, OllamaPlannerError
 from .planner import plan_with_llm
+from .query_spec import compile_query_spec_to_plan
 from .session_context import (
     MAX_MESSAGE_CHARS,
     MAX_RECENT_MESSAGES,
@@ -56,6 +61,7 @@ from .session_context import (
     parse_standalone_uuid,
     plan_fingerprint,
     reverify_context_uuids,
+    validate_plan_uuids,
 )
 from .trace_utils import (
     append_trace_entry,
@@ -921,9 +927,208 @@ def _run_agent_ask_impl(
             last_interpreted = outcome.interpreted_as
             last_plan_summary = getattr(outcome, "plan_summary", None) or build_plan_summary_from_plan(
                 plan,
-                raw_spec=None,
+                raw_spec=getattr(outcome, "raw_spec", None),
                 trusted_bindings=tuple(active_bindings),
             )
+
+        # D-5.1 Batch multi-entity resolution: when a QuerySpec has >=2 subject_entities
+        # and emitted a standalone resolve_entity step, resolve EVERY unbound subject in
+        # one deterministic DB pass (saves 1-3 LLM calls and guarantees no entity is dropped!).
+        raw_spec_obj = getattr(outcome, "raw_spec", None)
+        raw_subjs_list = (
+            [s for s in (raw_spec_obj.get("subject_entities") or []) if isinstance(s, dict)]
+            if isinstance(raw_spec_obj, dict)
+            else []
+        )
+        if (
+            len(plan.nodes) == 1
+            and plan.nodes[0].op_type == OperationType.RESOLVE_ENTITY
+            and len(raw_subjs_list) >= 2
+        ):
+            used_ids: set[str] = set()
+            batch_bindings: list[TrustedResolutionBinding] = list(active_bindings)
+            batch_trusted_uuids: set[str] = set(trusted_uuids)
+            batch_clar_res = None
+            batch_clar_ent = None
+            batch_not_found: list[tuple[str, str]] = []
+            resolved_labels: list[str] = []
+
+            with read_only_timeout_block(exec_ctx.db_statement_timeout_ms):
+                for subj in raw_subjs_list[:4]:
+                    ent_name = str(subj.get("entity") or "").strip()
+                    q_text = str(subj.get("query") or "").strip()
+                    if not ent_name or not q_text:
+                        continue
+                    # Skip if already bound in active_bindings
+                    existing = [
+                        b for b in batch_bindings
+                        if b.entity_name == ent_name
+                        and b.resolved_id not in used_ids
+                        and (
+                            q_text == b.resolved_id
+                            or q_text.lower() == b.canonical_label.lower()
+                        )
+                    ]
+                    if existing:
+                        used_ids.add(existing[0].resolved_id)
+                        resolved_labels.append(f"{ent_name}: {existing[0].canonical_label}")
+                        continue
+                    rd_item = resolve_entity(ent_name, q_text, caller_scope=caller_scope)
+                    for m in rd_item.match_evidence:
+                        sm = sanitize_text_snippet(m, max_chars=200)
+                        if sm and sm not in warnings:
+                            warnings.append(sm)
+                    if rd_item.outcome in {ResolutionOutcome.AMBIGUOUS, ResolutionOutcome.SUGGESTED}:
+                        batch_clar_res = rd_item
+                        batch_clar_ent = (ent_name, q_text)
+                        break
+                    if rd_item.outcome == ResolutionOutcome.NOT_FOUND:
+                        batch_not_found.append((ent_name, q_text))
+                        continue
+                    try:
+                        b_item = bind_resolution_result(rd_item, caller_scope=caller_scope)
+                    except RuntimeContractError:
+                        batch_clar_res = rd_item
+                        batch_clar_ent = (ent_name, q_text)
+                        break
+                    if b_item.resolved_id not in {b.resolved_id for b in batch_bindings}:
+                        batch_bindings.append(b_item)
+                    used_ids.add(b_item.resolved_id)
+                    batch_trusted_uuids.add(b_item.resolved_id)
+                    resolved_labels.append(f"{b_item.entity_name}: {b_item.canonical_label}")
+
+            if batch_clar_res is not None:
+                clar_q = batch_clar_ent[1] if batch_clar_ent else ""
+                if len(batch_clar_res.candidates) == 1:
+                    clar_msg = f"Did you mean {batch_clar_res.candidates[0].display_label} for '{clar_q}'? Please confirm to continue."
+                else:
+                    clar_msg = (
+                        f"Multiple or uncertain {batch_clar_res.entity_name} matches were found for '{clar_q}'; "
+                        "please clarify which record you mean."
+                    )
+                if resolved_labels:
+                    warnings.append("Resolved other reference(s): " + ", ".join(resolved_labels) + ".")
+                append_trace_entry(
+                    safe_trace,
+                    build_trace_entry(
+                        step=step_num,
+                        op_id="batch_resolve",
+                        operation="resolve_entity",
+                        status="ambiguous",
+                        summary=f"Batch resolution halted on ambiguous/suggested {batch_clar_res.entity_name}.",
+                    ),
+                )
+                return {
+                    "http_status": 200,
+                    "body": {
+                        "status": "clarification_required",
+                        "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
+                        "execution_mode": "ADAPTIVE",
+                        "interpreted_as": last_interpreted,
+                        "result_type": ResultType.RESOLUTION_RESULT.value,
+                        "data": None,
+                        "suggestions": suggestions,
+                        "clarification": {
+                            "entity_name": batch_clar_res.entity_name,
+                            "outcome": batch_clar_res.outcome.value,
+                            "candidates": [c.to_dict() for c in batch_clar_res.candidates],
+                            "match_evidence": list(batch_clar_res.match_evidence),
+                            "message": clar_msg,
+                        },
+                        "provenance": None,
+                        "safe_trace": safe_trace,
+                        "warnings": warnings,
+                        "error_code": "ambiguous_entity",
+                        "next_conversation_context": build_next_conversation_context(
+                            final_result=None,
+                            interpreted_as=last_interpreted,
+                            prior_context=reverified_ctx,
+                            question=question,
+                        ),
+                        "duration_ms": _elapsed_ms(started),
+                    },
+                }
+
+            if batch_not_found:
+                missing_desc = ", ".join(f"{e} '{q}'" for e, q in batch_not_found)
+                warnings.append(f"Could not find publicly visible record(s): {missing_desc}.")
+                if resolved_labels:
+                    warnings.append("Resolved other reference(s): " + ", ".join(resolved_labels) + ".")
+                append_trace_entry(
+                    safe_trace,
+                    build_trace_entry(
+                        step=step_num,
+                        op_id="batch_resolve",
+                        operation="resolve_entity",
+                        status="empty",
+                        summary="Batch resolution halted because at least one required entity was not found.",
+                    ),
+                )
+                return {
+                    "http_status": 200,
+                    "_plan_execution_summary": last_plan_summary,
+                    "_context_entities": reverified_ctx.canonical_entities,
+                    "_recent_context": _recent_context_snippet(),
+                    "body": {
+                        "status": "empty",
+                        "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
+                        "execution_mode": "ADAPTIVE",
+                        "interpreted_as": f"Could not resolve {missing_desc}; factual query was not executed.",
+                        "result_type": ResultType.RESOLUTION_RESULT.value,
+                        "data": None,
+                        "suggestions": suggestions,
+                        "clarification": None,
+                        "provenance": None,
+                        "safe_trace": safe_trace,
+                        "warnings": warnings,
+                        "error_code": "not_found",
+                        "next_conversation_context": build_next_conversation_context(
+                            final_result=None,
+                            interpreted_as=f"Entity not found: {missing_desc}.",
+                            prior_context=reverified_ctx,
+                            question=question,
+                        ),
+                        "duration_ms": _elapsed_ms(started),
+                    },
+                }
+
+            # All subjects resolved cleanly -> compile the full factual plan immediately (0 extra LLM calls!).
+            try:
+                re_raw = compile_query_spec_to_plan(
+                    raw_spec_obj,
+                    trusted_bindings=tuple(batch_bindings),
+                    caller_scope=caller_scope,
+                )
+                re_compiled = compile_plan(re_raw, caller_scope=caller_scope)
+                re_errs = validate_plan_uuids(re_compiled, frozenset(batch_trusted_uuids))
+                re_errs.extend(
+                    check_plan_semantic_integrity(
+                        raw_spec=raw_spec_obj,
+                        compiled_plan=re_compiled,
+                        trusted_bindings=tuple(batch_bindings),
+                    )
+                )
+                if not re_errs and not (
+                    len(re_compiled.nodes) == 1
+                    and re_compiled.nodes[0].op_type == OperationType.RESOLVE_ENTITY
+                ):
+                    active_bindings = batch_bindings
+                    trusted_uuids = batch_trusted_uuids
+                    plan = re_compiled
+                    execution_mode = "ADAPTIVE"
+                    last_interpreted = describe_plan(re_compiled)
+                    last_plan_summary = build_plan_summary_from_plan(
+                        re_compiled,
+                        raw_spec=raw_spec_obj,
+                        trusted_bindings=tuple(active_bindings),
+                    )
+                    # Automatically surface approved faculty attribution on multi-faculty Publication queries.
+                    fac_count = sum(1 for b in active_bindings if b.entity_name == "FacultyProfile")
+                    if raw_spec_obj.get("target_entity") == "Publication" and fac_count >= 2:
+                        include_related_faculty = True
+            except Exception:
+                # Fall through cleanly to normal single-step resolution path if direct compilation fails.
+                pass
 
         fp = plan_fingerprint(plan, active_bindings)
         if fp in seen_fingerprints:

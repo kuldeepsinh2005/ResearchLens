@@ -939,7 +939,11 @@ def build_deterministic_answer(
         base = (
             "No — no publicly visible records matched the factual query."
             if expected_shape == "yes_no"
-            else "No publicly visible records matched the factual query."
+            else (
+                "No publicly visible publications matched all specified entity and filter conditions."
+                if plan_summary is not None and getattr(plan_summary, "entity_logic", None) in {"all", "exclude"}
+                else "No publicly visible records matched the factual query."
+            )
         )
         if bundle.suggestions_count > 0:
             base += f" {bundle.suggestions_count} optional semantic suggestion(s) are shown separately below (not factual matches)."
@@ -1542,6 +1546,57 @@ def _check_task_fulfillment(
                     "missing_tied_rank_entity",
                     "core",
                     f"Ranking answer omitted tied rank-1 entity/entities: {', '.join(missing_tied[:4])}.",
+                ))
+
+    # 6. Result entity-type fulfilment: never accept a different entity type (e.g. PublicationAuthor
+    #    or FacultyProfile) as a successful answer when target_entity was Publication/FacultyProfile/Department.
+    target_ent = getattr(plan_summary, "target_entity", None)
+    intent_val = getattr(plan_summary, "intent", None)
+    if (
+        target_ent in {"Publication", "FacultyProfile", "Department"}
+        and intent_val in {"list", "lookup"}
+        and bundle.has_factual_data
+        and bundle.result_type in {"RecordSet", "EntitySet", "RelationshipSet"}
+        and bundle.entity_name
+        and bundle.entity_name != target_ent
+    ):
+        out.append(_issue(
+            "wrong_result_entity_type",
+            "core",
+            f"Requested '{target_ent}' records, but evidence returned '{bundle.entity_name}'.",
+        ))
+
+    # 7. Multi-entity 'all' (intersection) fulfilment: when required faculty names exist in
+    #    evidence's approved_faculty_names and include_related_faculty is set, ensure each appears.
+    if (
+        getattr(plan_summary, "entity_logic", None) == "all"
+        and getattr(plan_summary, "include_related_faculty", False)
+        and getattr(plan_summary, "required_entities", ())
+    ):
+        evidence_facs_low: set[str] = set()
+        for it in bundle.items:
+            if isinstance(it, dict):
+                for fn in (it.get("approved_faculty_names") or []):
+                    if isinstance(fn, str) and fn.strip():
+                        evidence_facs_low.add(fn.strip().lower())
+        if evidence_facs_low:
+            joined_low = joined.lower()
+            missing_req: list[str] = []
+            for req in plan_summary.required_entities:
+                req_s = str(req).strip()
+                if not req_s or req_s.lower() not in evidence_facs_low:
+                    continue
+                if req_s.lower() in joined_low:
+                    continue
+                toks = [t for t in re.sub(r"[^a-zA-Z0-9\s]", " ", req_s).split() if len(t) >= 3]
+                if toks and re.search(rf"\b{re.escape(toks[-1])}\b", joined_low, re.IGNORECASE):
+                    continue
+                missing_req.append(req_s)
+            if missing_req:
+                out.append(_issue(
+                    "missing_required_entity",
+                    "core",
+                    f"Multi-entity intersection answer omitted required faculty name(s): {', '.join(missing_req[:4])}.",
                 ))
     return out
 

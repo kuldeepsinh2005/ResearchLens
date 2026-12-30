@@ -241,6 +241,7 @@ class PlannerOutcome:
     warnings: tuple[str, ...] = ()
     include_related_faculty: bool = False
     plan_summary: Any | None = None
+    raw_spec: dict[str, Any] | None = None
 
 
 _MAX_REPAIR_PLAN_CHARS = 2000

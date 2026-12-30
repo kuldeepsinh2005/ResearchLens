@@ -28,6 +28,8 @@ EXPECTED_ANSWER_SHAPES: tuple[str, ...] = (
     "comparison",
     "explanation",
 )
+ENTITY_LOGIC_MODES: tuple[str, ...] = ("all", "any", "exclude")
+SUBJECT_ROLES: tuple[str, ...] = ("required", "excluded", "context")
 
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -116,11 +118,15 @@ class PlanExecutionSummary:
     max_count: int | None = None
     include_related_faculty: bool = False
     expected_answer_shape: str | None = None
+    entity_logic: str | None = None
+    required_entities: tuple[str, ...] = ()
+    excluded_entities: tuple[str, ...] = ()
     compare_mode: str | None = None
     compare_left: str | None = None
     compare_right: str | None = None
     # Populated after execution / evidence bundling:
     result_type: str | None = None
+    result_entity_name: str | None = None
     total_count: int | None = None
     truncated: bool = False
     scan_incomplete: bool = False
@@ -172,6 +178,12 @@ class PlanExecutionSummary:
             out["include_related_faculty"] = True
         if self.expected_answer_shape:
             out["expected_answer_shape"] = self.expected_answer_shape
+        if self.entity_logic:
+            out["entity_logic"] = self.entity_logic
+        if self.required_entities:
+            out["required_entities"] = list(self.required_entities)
+        if self.excluded_entities:
+            out["excluded_entities"] = list(self.excluded_entities)
         if self.compare_mode:
             comp: dict[str, Any] = {"mode": self.compare_mode}
             if self.compare_left:
@@ -351,6 +363,50 @@ def build_plan_summary_from_plan(
     raw_target = spec.get("target_entity")
     target_entity = raw_target if isinstance(raw_target, str) and raw_target.strip() else _infer_target_entity_from_plan(compiled_plan)
 
+    # Extract required / excluded canonical labels (never raw UUIDs).
+    req_labels: list[str] = []
+    exc_labels: list[str] = []
+    raw_subjs = spec.get("subject_entities") if isinstance(spec.get("subject_entities"), list) else []
+    if trusted_bindings and raw_subjs:
+        # Preserve role alignment cleanly when bindings match subject entries.
+        for idx, s in enumerate(raw_subjs[:4]):
+            if not isinstance(s, dict):
+                continue
+            role = s.get("role") if s.get("role") in SUBJECT_ROLES else "required"
+            b = trusted_bindings[idx] if idx < len(trusted_bindings) and trusted_bindings[idx].entity_name == s.get("entity") else None
+            lbl_raw = b.canonical_label if b is not None else str(s.get("query") or "")
+            if not lbl_raw or _UUID_RE.match(lbl_raw.strip()):
+                continue
+            lbl = sanitize_text_snippet(_strip_uuids(lbl_raw.strip()), max_chars=100)
+            if role == "excluded":
+                if lbl not in exc_labels:
+                    exc_labels.append(lbl)
+            elif role == "required":
+                if lbl not in req_labels:
+                    req_labels.append(lbl)
+    elif raw_subjs:
+        for s in raw_subjs[:4]:
+            if not isinstance(s, dict):
+                continue
+            role = s.get("role") if s.get("role") in SUBJECT_ROLES else "required"
+            q = str(s.get("query") or "").strip()
+            if not q or _UUID_RE.match(q):
+                continue
+            lbl = sanitize_text_snippet(_strip_uuids(q), max_chars=100)
+            if role == "excluded":
+                if lbl not in exc_labels:
+                    exc_labels.append(lbl)
+            elif role == "required":
+                if lbl not in req_labels:
+                    req_labels.append(lbl)
+
+    raw_logic = spec.get("entity_logic")
+    entity_logic = raw_logic if isinstance(raw_logic, str) and raw_logic in ENTITY_LOGIC_MODES else None
+    if entity_logic is None and exc_labels:
+        entity_logic = "exclude"
+    elif entity_logic is None and len([s for s in raw_subjs if isinstance(s, dict) and s.get("entity") == "FacultyProfile"]) >= 2 and (spec.get("target_entity") == "Publication"):
+        entity_logic = "all"
+
     return PlanExecutionSummary(
         domain_state=compiled_plan.domain_state.value,
         intent=intent,
@@ -372,10 +428,123 @@ def build_plan_summary_from_plan(
         max_count=max_count,
         include_related_faculty=bool(spec.get("include_related_faculty")),
         expected_answer_shape=expected_shape,
+        entity_logic=entity_logic,
+        required_entities=tuple(req_labels[:4]),
+        excluded_entities=tuple(exc_labels[:4]),
         compare_mode=compare_mode,
         compare_left=compare_left,
         compare_right=compare_right,
     )
+
+
+def check_plan_semantic_integrity(
+    *,
+    raw_spec: dict[str, Any] | None,
+    compiled_plan: QueryPlan,
+    trusted_bindings: tuple[TrustedResolutionBinding, ...] = (),
+) -> list[str]:
+    """Verify compiled `QueryPlan` faithfully satisfies `QuerySpec` semantics (D-5.1 Section 5).
+
+    Detects silent result-type swaps, missing multi-entity conditions, AND/OR/EXCLUDE
+    inversions, omitted relationships, count-vs-list mismatches, and identical compare operands.
+    """
+    if not isinstance(raw_spec, dict) or not compiled_plan.nodes:
+        return []
+    if compiled_plan.domain_state != DomainState.IN_DOMAIN_ANSWERABLE:
+        return []
+    ops = [n.op_type for n in compiled_plan.nodes]
+    # Standalone resolve_entity pass is checked after resolution completes.
+    if len(compiled_plan.nodes) == 1 and ops[0] == OperationType.RESOLVE_ENTITY:
+        return []
+    # Adaptive suggestion pass is exempt from factual target checks.
+    out_node = compiled_plan.node_map().get(compiled_plan.output_node_id or "")
+    if out_node is not None and out_node.output_type.value == "SuggestionSet":
+        return []
+
+    errors: list[str] = []
+    intent = raw_spec.get("intent")
+    target_ent = raw_spec.get("target_entity")
+    rel_name = raw_spec.get("relationship")
+    entity_logic = raw_spec.get("entity_logic")
+    raw_subjs = [s for s in (raw_spec.get("subject_entities") or []) if isinstance(s, dict)]
+
+    # 1. Count intent must compile to AggregateResult.
+    if intent == "count" and OperationType.AGGREGATE not in ops:
+        errors.append("Semantic mismatch: intent='count' must produce an aggregate count, not a list or traversal.")
+
+    # 2. Rank / group_count must include RANK / GROUP.
+    if intent == "rank" and OperationType.RANK not in ops:
+        errors.append("Semantic mismatch: intent='rank' is missing a RANK operation.")
+    if intent == "group_count" and OperationType.GROUP not in ops:
+        errors.append("Semantic mismatch: intent='group_count' is missing a GROUP operation.")
+
+    # 3. Output entity type must match target_entity for factual Publication/FacultyProfile requests.
+    if intent in {"list", "lookup"} and target_ent == "Publication" and out_node is not None:
+        if out_node.op_type == OperationType.TRAVERSE:
+            t_rel = out_node.args.get("relationship")
+            t_dir = out_node.args.get("direction")
+            if t_rel in {"coauthored_with", "coauthored_with_listed"}:
+                errors.append("Semantic mismatch: target_entity='Publication' cannot return co-author faculty/author rows.")
+            elif t_rel == "approved_faculty" and t_dir == "forward":
+                errors.append("Semantic mismatch: target_entity='Publication' cannot return forward FacultyProfile rows.")
+        elif out_node.op_type == OperationType.SCAN and out_node.args.get("entity") != "Publication":
+            errors.append(f"Semantic mismatch: target_entity='Publication' returned '{out_node.args.get('entity')}'.")
+
+    # 4. Multi-faculty logical semantics (all / any / exclude) must match JOIN modes and include every bound ID.
+    fac_subjs = [
+        s for s in raw_subjs
+        if s.get("entity") == "FacultyProfile" and (s.get("role") or "required") in {"required", "excluded"}
+    ]
+    if target_ent == "Publication" and intent in {"list", "count"} and (len(fac_subjs) >= 2 or any((s.get("role") == "excluded") for s in fac_subjs)):
+        join_nodes = [n for n in compiled_plan.nodes if n.op_type == OperationType.JOIN]
+        semi_joins = [n for n in join_nodes if (n.args.get("join_mode") or "inner") == "semi"]
+        anti_joins = [n for n in join_nodes if (n.args.get("join_mode") or "inner") == "anti"]
+        req_count = sum(1 for s in fac_subjs if (s.get("role") or "required") == "required")
+        exc_count = sum(1 for s in fac_subjs if s.get("role") == "excluded")
+        effective_logic = entity_logic or ("exclude" if exc_count > 0 else "all")
+
+        if effective_logic == "all" and len(semi_joins) < req_count:
+            errors.append(
+                f"Semantic mismatch: entity_logic='all' for {req_count} required faculty requires {req_count} semi-joins, got {len(semi_joins)}."
+            )
+        elif effective_logic == "any":
+            has_in_filter = any(
+                n.op_type == OperationType.FILTER
+                and n.args.get("field") == "id"
+                and n.args.get("predicate_op") == "in"
+                for n in compiled_plan.nodes
+            )
+            if not (semi_joins and has_in_filter):
+                errors.append("Semantic mismatch: entity_logic='any' requires a union (id IN [...]) semi-join.")
+        elif effective_logic == "exclude" and not anti_joins:
+            errors.append("Semantic mismatch: entity_logic='exclude' is missing an anti-join exclusion.")
+
+    # 5. Explicitly requested relationship must appear in compiled plan (unless compare/multi-year handles it).
+    if isinstance(rel_name, str) and rel_name and rel_name in {"coauthored_with", "coauthored_with_listed"}:
+        used_rels = {
+            n.args.get("relationship")
+            for n in compiled_plan.nodes
+            if n.op_type in {OperationType.TRAVERSE, OperationType.JOIN}
+        }
+        if rel_name not in used_rels:
+            errors.append(f"Semantic mismatch: requested relationship '{rel_name}' was omitted from the compiled plan.")
+
+    # 6. Compare operands must not constrain the exact same field to the exact same value.
+    if intent == "compare":
+        cmp_obj = raw_spec.get("compare")
+        if isinstance(cmp_obj, dict):
+            left_o, right_o = cmp_obj.get("left"), cmp_obj.get("right")
+            if (
+                isinstance(left_o, dict)
+                and isinstance(right_o, dict)
+                and left_o.get("field")
+                and left_o.get("field") == right_o.get("field")
+                and left_o.get("value") is not None
+                and str(left_o.get("value")).strip().lower() == str(right_o.get("value")).strip().lower()
+            ):
+                errors.append("Semantic mismatch: compare.left and compare.right constrain the same field to the same value.")
+
+    return errors
 
 
 def enrich_plan_summary_with_execution(
@@ -390,11 +559,13 @@ def enrich_plan_summary_with_execution(
     flags = getattr(bundle, "flags", None) or {}
     applied_years = tuple(getattr(bundle, "applied_filter_years", ()) or ())
     rt = ask_body.get("result_type") or getattr(bundle, "result_type", None)
+    ent_name = getattr(bundle, "entity_name", None)
     total_cnt = getattr(bundle, "total_count", None)
     return replace(
         summary,
         applied_filter_years=applied_years,
         result_type=str(rt) if rt else None,
+        result_entity_name=str(ent_name) if ent_name else None,
         total_count=total_cnt if isinstance(total_cnt, int) and not isinstance(total_cnt, bool) else None,
         truncated=bool(getattr(bundle, "evidence_truncated", False)),
         scan_incomplete=bool(flags.get("scan_incomplete")),
@@ -493,10 +664,13 @@ def build_verified_context_summary(
 
 
 __all__ = [
+    "ENTITY_LOGIC_MODES",
     "EXPECTED_ANSWER_SHAPES",
     "MAX_VERIFIED_SUMMARY_CHARS",
     "PlanExecutionSummary",
+    "SUBJECT_ROLES",
     "build_plan_summary_from_plan",
     "build_verified_context_summary",
+    "check_plan_semantic_integrity",
     "enrich_plan_summary_with_execution",
 ]

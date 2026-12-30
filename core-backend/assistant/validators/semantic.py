@@ -521,8 +521,12 @@ def _infer_traversal_depth(
     """Infer cumulative traversal depth across upstream DAG dependencies.
 
     TRAVERSE contributes its configured depth (default 1).
-    JOIN traverses a registered relationship edge between its inputs, so it contributes
-    +1 on top of the maximum upstream branch depth (without blindly summing independent branches).
+    JOIN(inner/left) traverses a registered relationship edge between its inputs,
+    contributing +1 on top of the maximum upstream branch depth.
+    JOIN(semi/anti) is a star existence/non-existence predicate preserving the left
+    entity set, so its depth is max(left_depth, right_depth + 1) — allowing multiple
+    co-author AND/EXCLUDE filters on the same Publication set without inflating hop depth,
+    while still bounding right-hand subpaths strictly within MAX_TRAVERSAL_DEPTH.
     Non-TRAVERSE, non-JOIN ops propagate the maximum upstream depth unchanged.
     """
     if nid in memo:
@@ -540,7 +544,13 @@ def _infer_traversal_depth(
         step = raw_depth if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) else 1
         total = upstream_max + step
     elif op == OperationType.JOIN:
-        total = upstream_max + 1
+        join_mode = args.get("join_mode") or "inner"
+        if join_mode in {"semi", "anti"} and len(inputs) == 2:
+            left_d = _infer_traversal_depth(inputs[0], nodes_by_id, memo) if inputs[0] in nodes_by_id else 0
+            right_d = _infer_traversal_depth(inputs[1], nodes_by_id, memo) if inputs[1] in nodes_by_id else 0
+            total = max(left_d, right_d + 1)
+        else:
+            total = upstream_max + 1
     else:
         total = upstream_max
     memo[nid] = total

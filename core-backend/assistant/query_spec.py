@@ -57,7 +57,13 @@ from assistant.validators.structural import OP_ALLOWED_ARG_KEYS
 
 from .domain_gate import decision_for_llm_domain_state
 from .entity_resolver import normalize_faculty_query
-from .intent_summary import EXPECTED_ANSWER_SHAPES, build_plan_summary_from_plan
+from .intent_summary import (
+    ENTITY_LOGIC_MODES,
+    EXPECTED_ANSWER_SHAPES,
+    SUBJECT_ROLES,
+    build_plan_summary_from_plan,
+    check_plan_semantic_integrity,
+)
 from .ollama_client import (
     MIN_OLLAMA_DEADLINE_S,
     OllamaPlannerError,
@@ -185,6 +191,7 @@ def _build_query_spec_json_schema() -> dict[str, Any]:
                     "properties": {
                         "entity": {"type": "string", "enum": entities},
                         "query": {"type": "string"},
+                        "role": {"type": ["string", "null"], "enum": [*SUBJECT_ROLES, None]},
                     },
                 },
             },
@@ -222,6 +229,7 @@ def _build_query_spec_json_schema() -> dict[str, Any]:
             "explain_target": {"type": ["string", "null"], "enum": [*_EXPLAIN_TARGETS, None]},
             "include_related_faculty": {"type": ["boolean", "null"]},
             "expected_answer_shape": {"type": ["string", "null"], "enum": [*EXPECTED_ANSWER_SHAPES, None]},
+            "entity_logic": {"type": ["string", "null"], "enum": [*ENTITY_LOGIC_MODES, None]},
         },
     }
 
@@ -257,6 +265,7 @@ def _empty_spec(**overrides: Any) -> dict[str, Any]:
         "explain_target": None,
         "include_related_faculty": None,
         "expected_answer_shape": None,
+        "entity_logic": None,
     }
     base.update(overrides)
     return base
@@ -384,6 +393,20 @@ def _query_spec_few_shot_examples() -> list[dict[str, Any]]:
                 topic_query="renewable energy",
                 filters=[{"kind": "literal", "field": "publication_year", "op": "eq", "value": 2025}],
                 expected_answer_shape="yes_no",
+            ),
+        },
+        {
+            "q": "Find papers containing both Author One and Author Two as co-authors.",
+            "spec": _empty_spec(
+                intent="list",
+                target_entity="Publication",
+                subject_entities=[
+                    {"entity": "FacultyProfile", "query": "Author One"},
+                    {"entity": "FacultyProfile", "query": "Author Two"},
+                ],
+                entity_logic="all",
+                include_related_faculty=True,
+                expected_answer_shape="list",
             ),
         },
         {
@@ -515,8 +538,9 @@ def build_query_spec_prompt() -> str:
         "5. 'most/top K in year Y' -> intent='rank', target Publication, filter publication_year eq Y, rel='approved_faculty', group_by=['id'], requested_k=K, descending=true, include_ties=true (+Department if named). "
         "Faculty-wise count table -> intent='group_count', same structure (no rank).\n"
         "6. 'papers by X' -> list Publication, subject FacultyProfile(X), rel=null. "
+        "Papers with MULTIPLE faculty (e.g. 'containing A and B', 'shared by A and B', 'A or B', 'A but not B') -> ALWAYS target_entity='Publication', intent='list'|'count', ALL named faculty in subject_entities, rel=null, include_related_faculty=true, entity_logic='all' (AND) | 'any' (OR) | 'exclude' (mark excluded ones role='excluded'). "
         "'X first/last author count' -> count Publication, rel='approved_faculty', author_role='FIRST'|'LAST', count_unit='UNIQUE_PUBLICATIONS'. "
-        "'co-authors of X' -> relationship FacultyProfile, rel='coauthored_with' (approved) or 'coauthored_with_listed' (incl. external); 'multiple' -> min_count=2.\n"
+        "'co-authors of X' (asking for PEOPLE, never papers!) -> relationship FacultyProfile, rel='coauthored_with' (approved) or 'coauthored_with_listed' (incl. external); 'multiple' -> min_count=2.\n"
         "7. Follow-ups (e.g. 'What about Y?', 'Who co-authored with her?'): keep the relevant entity from referenced_entities (do NOT guess if >1); apply NEW/changed constraints from the current question in filters[]/topic_query and drop superseded ones. "
         "If question starts with 'Regarding \"<Exact Name>\":', copy <Exact Name> verbatim into subject_entities[].query.\n"
         "8. Two-faculty/two-year compare -> intent='compare', subjects (faculty) or compare.left/right. Keep compared field ONLY in compare.left/right (NEVER duplicate it in filters[]). Never invent UUIDs/SQL. On repair_request, fix errors while keeping intent.\n"
@@ -878,6 +902,12 @@ def compile_query_spec_to_plan(
             [f"Invalid expected_answer_shape {raw_shape!r}; expected one of {list(EXPECTED_ANSWER_SHAPES)} or null."]
         )
 
+    raw_logic = spec.get("entity_logic")
+    if raw_logic is not None and raw_logic not in ENTITY_LOGIC_MODES:
+        raise QueryPlanValidationError(
+            [f"Invalid entity_logic {raw_logic!r}; expected one of {list(ENTITY_LOGIC_MODES)} or null."]
+        )
+
     raw_subjects = spec.get("subject_entities") or []
     if not isinstance(raw_subjects, list):
         raise QueryPlanValidationError(["subject_entities must be a list."])
@@ -887,6 +917,11 @@ def compile_query_spec_to_plan(
             raise QueryPlanValidationError([f"subject_entities[{idx}] must be an object."])
         ent = s.get("entity")
         q = s.get("query")
+        role = s.get("role")
+        if role is not None and role not in SUBJECT_ROLES:
+            raise QueryPlanValidationError(
+                [f"subject_entities[{idx}] has invalid role {role!r}; expected one of {list(SUBJECT_ROLES)} or null."]
+            )
         if not ent or not get_entity(ent):
             raise QueryPlanValidationError([f"subject_entities[{idx}] references disallowed entity {ent!r}."])
         if not isinstance(q, str) or not q.strip():
@@ -894,7 +929,7 @@ def compile_query_spec_to_plan(
                 f"subject_entities[{idx}] has an empty 'query'. Either supply the specific named entity to resolve, "
                 "or leave subject_entities=[] when no specific entity is named (use include_related_faculty=true to name faculty for listed publications)."
             ])
-        subjects.append({"entity": ent, "query": q.strip()})
+        subjects.append({"entity": ent, "query": q.strip(), "role": role or "required"})
 
     # Match subjects against existing trusted bindings FIRST; emit resolve_entity for the first unbound one.
     used_binding_ids: set[str] = set()
@@ -988,9 +1023,11 @@ def compile_query_spec_to_plan(
         nodes.append(_make_node(nid, OperationType.SCAN, [], "EntitySet", entity=ent_name))
         return nid
 
-    bound_depts = [b for _, b in bound_subjects if b.entity_name == "Department"]
-    bound_facs = [b for _, b in bound_subjects if b.entity_name == "FacultyProfile"]
-    bound_pubs = [b for _, b in bound_subjects if b.entity_name == "Publication"]
+    bound_depts = [b for s, b in bound_subjects if b.entity_name == "Department" and s.get("role") != "context"]
+    bound_facs = [b for s, b in bound_subjects if b.entity_name == "FacultyProfile" and s.get("role") != "context"]
+    required_facs = [b for s, b in bound_subjects if b.entity_name == "FacultyProfile" and s.get("role", "required") == "required"]
+    excluded_facs = [b for s, b in bound_subjects if b.entity_name == "FacultyProfile" and s.get("role") == "excluded"]
+    bound_pubs = [b for s, b in bound_subjects if b.entity_name == "Publication" and s.get("role") != "context"]
 
     # 1. LOOKUP (single bound subject entity)
     if intent == "lookup" and len(bound_subjects) == 1:
@@ -1115,8 +1152,18 @@ def compile_query_spec_to_plan(
 
         raise QueryPlanValidationError(["intent='compare' requires either two FacultyProfile subjects or compare.left/right field/value specs."])
 
-    # 3. Shared publications of 2 bound faculty (SEQ-01 style)
-    if len(bound_facs) == 2 and (target_entity == "Publication" or (rel_spec and rel_spec.name == "approved_faculty")):
+    # 3. Multi-entity Publication logical queries (all / any / exclude — works for 2, 3+ faculty!)
+    if (
+        (len(bound_facs) >= 2 or (excluded_facs and len(bound_facs) >= 1))
+        and target_entity == "Publication"
+        and intent in {"list", "count"}
+        and (rel_spec is None or rel_spec.name == "approved_faculty")
+    ):
+        effective_logic = raw_logic or ("exclude" if excluded_facs else "all")
+        if effective_logic == "exclude" and not excluded_facs:
+            raise QueryPlanValidationError([
+                "entity_logic='exclude' requires at least one subject_entities entry with role='excluded' (and remaining entries role='required')."
+            ])
         by_ent, ferrs = _split_filters_by_entity(filters, ("Publication",))
         if ferrs:
             raise QueryPlanValidationError(ferrs)
@@ -1127,9 +1174,12 @@ def compile_query_spec_to_plan(
         n_fac = _next_id()
         nodes.append(_make_node(n_fac, OperationType.SCAN, [], "EntitySet", entity="FacultyProfile"))
         cur_pub = pub_cur
-        for fb in bound_facs:
+
+        if effective_logic == "any":
+            # Union over ANY number of faculty in 4 nodes: filter(id IN [...]) -> join(semi)
+            any_ids = [fb.resolved_id for fb in (required_facs or bound_facs)]
             nf = _next_id()
-            nodes.append(_make_node(nf, OperationType.FILTER, [n_fac], "RecordSet", field="id", predicate_op="eq", value=fb.resolved_id))
+            nodes.append(_make_node(nf, OperationType.FILTER, [n_fac], "RecordSet", field="id", predicate_op="in", value=any_ids))
             nj = _next_id()
             nodes.append(
                 _make_node(
@@ -1143,12 +1193,52 @@ def compile_query_spec_to_plan(
                 )
             )
             cur_pub = nj
+        else:
+            # 'all' (intersection) or 'exclude' (required semi-joins + excluded anti-join)
+            for fb in required_facs:
+                nf = _next_id()
+                nodes.append(_make_node(nf, OperationType.FILTER, [n_fac], "RecordSet", field="id", predicate_op="eq", value=fb.resolved_id))
+                nj = _next_id()
+                nodes.append(
+                    _make_node(
+                        nj,
+                        OperationType.JOIN,
+                        [cur_pub, nf],
+                        "RecordSet",
+                        relationship="approved_faculty",
+                        direction="forward",
+                        join_mode="semi",
+                    )
+                )
+                cur_pub = nj
+            if excluded_facs:
+                exc_ids = [fb.resolved_id for fb in excluded_facs]
+                nf_exc = _next_id()
+                if len(exc_ids) == 1:
+                    nodes.append(_make_node(nf_exc, OperationType.FILTER, [n_fac], "RecordSet", field="id", predicate_op="eq", value=exc_ids[0]))
+                else:
+                    nodes.append(_make_node(nf_exc, OperationType.FILTER, [n_fac], "RecordSet", field="id", predicate_op="in", value=exc_ids))
+                nj_exc = _next_id()
+                nodes.append(
+                    _make_node(
+                        nj_exc,
+                        OperationType.JOIN,
+                        [cur_pub, nf_exc],
+                        "RecordSet",
+                        relationship="approved_faculty",
+                        direction="forward",
+                        join_mode="anti",
+                    )
+                )
+                cur_pub = nj_exc
+
         if intent == "count":
             na = _next_id()
             nodes.append(_make_node(na, OperationType.AGGREGATE, [cur_pub], "AggregateResult", count_unit=CountUnit.UNIQUE_PUBLICATIONS.value))
             cur_pub = na
         _validate_dag_budget(nodes)
-        return {"plan_id": "qs_shared_pubs", "domain_state": ds_raw, "output_node_id": cur_pub, "nodes": nodes}
+        plan_tag = "qs_shared_pubs_any" if effective_logic == "any" else ("qs_shared_pubs_exclude" if excluded_facs else "qs_shared_pubs")
+        return {"plan_id": plan_tag, "domain_state": ds_raw, "output_node_id": cur_pub, "nodes": nodes}
 
     # 3b. Two-year / cohort faculty intersection:
     # "Find faculty who published in both Y1 and Y2" ->
@@ -1902,6 +1992,12 @@ def plan_with_query_spec(
         if compiled is not None:
             uuid_errors = validate_plan_uuids(compiled, trusted_uuids)
             errors.extend(uuid_errors)
+            sem_errors = check_plan_semantic_integrity(
+                raw_spec=raw_spec if isinstance(raw_spec, dict) else None,
+                compiled_plan=compiled,
+                trusted_bindings=trusted_bindings,
+            )
+            errors.extend(sem_errors)
 
         if not errors and compiled is not None:
             decision = decision_for_llm_domain_state(compiled.domain_state)
@@ -1923,6 +2019,7 @@ def plan_with_query_spec(
                 error_code=None if decision.is_answerable else decision.reason_code,
                 include_related_faculty=bool(raw_spec.get("include_related_faculty")) if isinstance(raw_spec, dict) else False,
                 plan_summary=summary,
+                raw_spec=raw_spec if isinstance(raw_spec, dict) else None,
             )
 
         last_errors = redact_validation_errors(errors)
