@@ -47,7 +47,20 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm backend 
 docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm backend python manage.py collectstatic --noinput
 ```
 
-## 3. Required Environment Variables
+## 3. Environment Files & Loading
+
+Tracked templates (safe placeholders only) vs private local files (Git-ignored, never committed):
+
+| Tracked Template | Private File | Consumer & Loading Behavior |
+|---|---|---|
+| `.env.example` | `.env` (optional; not created by default) | Root `docker-compose.yml` `${VAR:-default}` interpolation only. Values under `backend.environment:` override `core-backend/.env`. |
+| `core-backend/.env.example` | `core-backend/.env` | Loaded directly by Django via `python-dotenv` (`override=False`) for development backend settings (SMTP, `OPENALEX_API_KEY`, `FRONTEND_BASE_URL`, Ollama, Assistant V2). |
+| `frontend/.env.example` | `frontend/.env` (optional) | Host-only Vite dev/build overrides. Vite embeds `VITE_*` variables statically at **build time**; never put secrets in them. |
+| `.env.prod.example` | `.env.prod` | Passed explicitly to `docker-compose.prod.yml` via `--env-file .env.prod`. Injects **all** runtime Django/NLP variables directly (production images contain no `.env` files and no source bind mounts). |
+
+In production, `frontend/Dockerfile.prod` receives `VITE_API_URL=/api/v1` as a Docker build `ARG` and bakes it into the static bundle at image build time — no `frontend/.env.prod` file is needed. Rebuild the `frontend` image whenever `VITE_API_URL` changes.
+
+## 4. Required Production Environment Variables
 
 See `.env.prod.example` for the complete documented template. Mandatory variables enforced by Compose and `config.settings_prod`:
 
@@ -63,7 +76,7 @@ When terminating HTTPS in front of Nginx, also configure:
 - `DJANGO_CSRF_COOKIE_SECURE=True`
 - `DJANGO_SECURE_HSTS_SECONDS=31536000` (once HTTPS is verified)
 
-## 4. Health Endpoints & Architecture
+## 5. Health Endpoints & Architecture
 
 ```text
 Browser ──► Nginx (:8080)
@@ -80,7 +93,7 @@ Browser ──► Nginx (:8080)
 - **Backend (internal, or via Nginx):** `GET /api/v1/health/` → JSON `{"service":"backend","status":"ok"|"degraded","database":"connected"|"unreachable"}`
 - **NLP (internal only):** `GET /health/` (process liveness) and `GET /health/ready/` (model readiness, `503` until loaded)
 
-## 5. Ollama Connectivity
+## 6. Ollama Connectivity
 
 Ollama is **not** run as a Docker container. Configure `OLLAMA_BASE_URL` to point to:
 
@@ -89,7 +102,7 @@ Ollama is **not** run as a Docker container. Configure `OLLAMA_BASE_URL` to poin
 
 Do not expose Ollama publicly. If Ollama is unreachable, existing application-level fallbacks and error handling remain unchanged.
 
-## 6. Security & Static/Media Notes
+## 7. Security & Static/Media Notes
 
 - **No paper/file uploads:** ResearchLens stores metadata and external links only; no `MEDIA_ROOT` volume is required.
 - **Static files:** Collected into `STATIC_ROOT=/app/staticfiles` and shared read-only with Nginx at `/var/www/static/`.
