@@ -8,7 +8,7 @@ from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.pagination import PageNumberPagination
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -117,6 +117,8 @@ from .services import (
     reuse_existing_publication_for_faculty,
     unclaim_faculty_association,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class PublicationListView(generics.ListAPIView):
@@ -247,9 +249,6 @@ class PublicationDetailUpdateView(generics.RetrieveUpdateAPIView):
             partial=partial,
         )
         return Response(PublicPublicationSerializer(publication).data)
-
-
-logger = logging.getLogger(__name__)
 
 
 def _attempt_manual_submit_abstract_enrichment(*, publication_id, actor_user) -> dict:

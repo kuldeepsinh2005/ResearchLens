@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime
 import hashlib
-import html
 import json
 import logging
 import re
@@ -16,7 +15,7 @@ from urllib.parse import urlparse
 import bibtexparser
 from bibtexparser.bparser import BibTexParser
 from django.core import signing
-from django.db import IntegrityError, transaction
+from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import APIException, NotFound, ValidationError
 
@@ -43,14 +42,14 @@ from .providers import (
     search_enrichment_candidates,
 )
 
-logger = logging.getLogger(__name__)
 from .services import (
-    _get_constraint_name,
     _unescape_text_entities,
     normalize_abstract_text,
     normalize_doi,
     normalize_title,
 )
+
+logger = logging.getLogger(__name__)
 
 MAX_AUTHOR_NAME_LENGTH = 200
 MAX_PUBLISHER_LENGTH = 200
@@ -2452,7 +2451,6 @@ def _get_missing_enrichment_fields(record: dict[str, Any] | None) -> list[str]:
 
 
 _MAX_ENRICHMENT_QUERY_AUTHORS = 2
-_MAX_ENRICHMENT_QUERY_VENUE_CHARS = 80
 
 
 def _clean_query_fragment(value: Any) -> str:
@@ -2463,13 +2461,6 @@ def _clean_query_fragment(value: Any) -> str:
     text = text.replace("{", "").replace("}", "")
     text = _WHITESPACE_RE.sub(" ", text).strip()
     return text.rstrip(".,;:").strip()
-
-
-def _truncate_at_word_boundary(text: str, max_chars: int) -> str:
-    if len(text) <= max_chars:
-        return text
-    clipped = text[:max_chars].rsplit(" ", 1)[0].strip()
-    return clipped or text[:max_chars].strip()
 
 
 def _extract_query_authors(record: dict[str, Any], limit: int) -> list[str]:

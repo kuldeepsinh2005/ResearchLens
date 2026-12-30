@@ -6,7 +6,6 @@ import contextlib
 import contextvars
 import datetime
 from email.utils import parsedate_to_datetime
-import html
 import logging
 import math
 import re
@@ -338,7 +337,6 @@ def _record_provider_event(
     log_fn = logger.warning if outcome == "failed" else logger.info
     log_fn(" ".join(parts))
 
-_JATS_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 _CROSSREF_TYPE_MAP = {

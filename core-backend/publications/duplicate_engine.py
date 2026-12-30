@@ -282,7 +282,6 @@ def build_candidate_retrieval_queryset(
         else []
     )
 
-    rank_whens = []
     if raw_tsquery:
         rank_query = SearchQuery(" | ".join(tokens), search_type="raw", config="simple")
         rank_expr = SearchRank(F("_title_fts"), rank_query)

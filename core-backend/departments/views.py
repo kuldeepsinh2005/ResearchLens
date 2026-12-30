@@ -8,7 +8,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from accounts.models import UserRole
-from accounts.permissions import IsDeptAdminOrSuperAdmin, IsSuperAdmin
+from accounts.permissions import IsSuperAdmin
 
 from .models import Department
 from .serializers import DepartmentSerializer, PublicDepartmentSerializer
