@@ -1,0 +1,51 @@
+# Git metadata
+.git
+.gitignore
+
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+*.env
+*.pem
+*.key
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python bytecode & caches
+**/__pycache__/
+**/*.py[cod]
+**/*$py.class
+*.egg-info/
+.eggs/
+
+# Test & quality tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Local databases & generated runtime artifacts
+*.sqlite3
+*.sqlite3-journal
+local_settings.py
+staticfiles/
+media/
+*.log
+
+# IDE & OS metadata
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
