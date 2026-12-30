@@ -42,6 +42,44 @@ def _unescape_text_entities(value: str) -> str:
     return current.replace(r"\&", "&")
 
 
+_ABSTRACT_TITLE_TAG_RE = re.compile(
+    r"<\s*(?:jats:)?(?:title|h[1-6])\b[^>]*>\s*abstract\s*[:\-–—]?\s*<\s*/\s*(?:jats:)?(?:title|h[1-6])\s*>",
+    flags=re.IGNORECASE,
+)
+_SCRIPT_STYLE_RE = re.compile(
+    r"<\s*(script|style)\b[^>]*>.*?<\s*/\s*\1\s*>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_XML_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_UNCLOSED_TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s[^<>]*)?$")
+_ABSTRACT_PREFIX_RE = re.compile(r"^\s*abstract\s*[:\-–—]\s*", flags=re.IGNORECASE)
+_HAS_ALNUM_RE = re.compile(r"[^\W_]", flags=re.UNICODE)
+
+
+def normalize_abstract_text(value: str | None) -> str | None:
+    """Normalize JATS/XML/HTML-encoded abstract text into clean, readable plain text.
+
+    Returns None for missing, non-string, empty, markup-only, or unusable values.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.replace("\u00a0", " ")
+    text = _SCRIPT_STYLE_RE.sub(" ", text)
+    text = _ABSTRACT_TITLE_TAG_RE.sub(" ", text)
+    text = _XML_HTML_TAG_RE.sub(" ", text)
+    text = _unescape_text_entities(text)
+    # Re-run after entity decoding to strip escaped tags like &lt;jats:p&gt;...&lt;/jats:p&gt;.
+    text = _SCRIPT_STYLE_RE.sub(" ", text)
+    text = _ABSTRACT_TITLE_TAG_RE.sub(" ", text)
+    text = _XML_HTML_TAG_RE.sub(" ", text)
+    text = _UNCLOSED_TAG_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = _ABSTRACT_PREFIX_RE.sub("", text).strip()
+    if not text or not _HAS_ALNUM_RE.search(text):
+        return None
+    return text
+
+
 def normalize_title(title: str | None) -> str:
     """Decode entities, unicode-normalize, lowercase, strip punctuation, and collapse whitespace."""
     if not title:
@@ -1018,6 +1056,31 @@ def assert_admin_can_manage_publication(user, locked_authors: list) -> None:
         raise PermissionDenied("You do not have permission to manage publications outside your department.")
 
 
+def _lock_publication_for_faculty(publication_id, actor_user):
+    """Lock Publication first, then ordered PublicationAuthor rows, and enforce faculty association."""
+    from accounts.models import UserRole
+    from .models import Publication, PublicationAuthor
+
+    if getattr(actor_user, "role", None) != UserRole.FACULTY or not getattr(actor_user, "is_active", False):
+        raise PermissionDenied("Active faculty privileges are required.")
+    profile = getattr(actor_user, "faculty_profile", None)
+    if profile is None or not profile.is_active:
+        raise PermissionDenied("An active faculty profile is required.")
+
+    locked_pub = Publication.objects.select_for_update().filter(pk=publication_id).first()
+    if locked_pub is None:
+        raise NotFound("Publication not found.")
+
+    locked_authors = list(
+        PublicationAuthor.objects.select_for_update()
+        .filter(publication=locked_pub)
+        .order_by("id")
+    )
+    if not any(row.faculty_id == profile.id for row in locked_authors):
+        raise PermissionDenied("You must be associated with this publication to edit its metadata.")
+    return locked_pub, locked_authors
+
+
 def _lock_publication_for_admin(publication_id, actor_user):
     """Lock Publication first, then ordered PublicationAuthor rows, and enforce admin scope."""
     from .models import Publication, PublicationAuthor
@@ -1466,6 +1529,8 @@ def admin_update_association_status(*, publication_id, author_id, action: str, a
 
 __all__ = [
     "ConflictError",
+    "_lock_publication_for_admin",
+    "_lock_publication_for_faculty",
     "admin_add_publication_author",
     "admin_assign_faculty_to_author",
     "admin_delete_unclaimed_author",
@@ -1487,6 +1552,7 @@ __all__ = [
     "get_faculty_suppression_action",
     "get_public_publications_queryset",
     "get_visible_faculty_publications_queryset",
+    "normalize_abstract_text",
     "normalize_doi",
     "normalize_title",
     "readd_dismissed_publication",

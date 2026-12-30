@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { adminFacultyApi, publicationsApi } from "../../api/client.js";
 import AlertBanner from "../AlertBanner.jsx";
 import PaginationControls from "../PaginationControls.jsx";
+import EnrichmentSummaryPanel from "../publications/EnrichmentSummaryPanel.jsx";
 
 const VENUE_TYPES = ["", "JOURNAL", "CONFERENCE", "BOOK_CHAPTER", "PATENT", "OTHER"];
 const VISIBILITY_OPTIONS = [
@@ -100,6 +101,8 @@ export default function AdminPublicationManagementPanel({ isSuperAdmin }) {
 
   // Metadata edit form
   const [metaForm, setMetaForm] = useState(buildMetadataForm(null));
+  const [enriching, setEnriching] = useState(false);
+  const [enrichResult, setEnrichResult] = useState(null);
 
   // Author list local order & inline actions
   const [orderedAuthors, setOrderedAuthors] = useState([]);
@@ -147,7 +150,7 @@ export default function AdminPublicationManagementPanel({ isSuperAdmin }) {
     loadList();
   }, [loadList]);
 
-  const syncSelectedPub = (pub) => {
+  const syncSelectedPub = (pub, { preserveEnrichResult = false } = {}) => {
     setSelectedPub(pub);
     setMetaForm(buildMetadataForm(pub));
     setOrderedAuthors(Array.isArray(pub?.authors) ? pub.authors : []);
@@ -160,6 +163,9 @@ export default function AdminPublicationManagementPanel({ isSuperAdmin }) {
     setConfirmSwap(false);
     setSwapAuthorA("");
     setSwapAuthorB("");
+    if (!preserveEnrichResult) {
+      setEnrichResult(null);
+    }
   };
 
   const openPublication = async (pubId) => {
@@ -215,6 +221,28 @@ export default function AdminPublicationManagementPanel({ isSuperAdmin }) {
       () => publicationsApi.updateAdminMetadata(selectedPub.id, payload),
       "Canonical publication metadata updated."
     );
+  };
+
+  const handleFindMissingMetadata = async () => {
+    if (!selectedPub) return;
+    setEnriching(true);
+    setError("");
+    setSuccess("");
+    try {
+      const res = await publicationsApi.enrichMissingMetadata(selectedPub.id);
+      setEnrichResult(res);
+      if (Array.isArray(res?.updated_fields) && res.updated_fields.length > 0 && res.publication) {
+        syncSelectedPub(res.publication, { preserveEnrichResult: true });
+        setSuccess(
+          `Discovered and updated ${res.updated_fields.length} missing metadata field(s).`
+        );
+        await loadList();
+      }
+    } catch (err) {
+      setError(err.message || "Failed to discover missing metadata.");
+    } finally {
+      setEnriching(false);
+    }
   };
 
   const handleSearchFaculty = async (qValue) => {
@@ -552,14 +580,30 @@ export default function AdminPublicationManagementPanel({ isSuperAdmin }) {
               />
             </div>
             {canEdit && (
-              <div className="md:col-span-2 flex justify-end">
+              <div className="md:col-span-2 flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={busy || enriching}
+                  onClick={handleFindMissingMetadata}
+                  className="px-4 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-700 font-medium hover:bg-indigo-100 disabled:opacity-50"
+                >
+                  {enriching ? "Finding Metadata..." : "Find Missing Metadata"}
+                </button>
                 <button
                   type="submit"
-                  disabled={busy}
+                  disabled={busy || enriching}
                   className="px-4 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-700 disabled:opacity-50"
                 >
                   {busy ? "Saving..." : "Save Canonical Metadata"}
                 </button>
+              </div>
+            )}
+            {enrichResult && (
+              <div className="md:col-span-2">
+                <EnrichmentSummaryPanel
+                  result={enrichResult}
+                  onDismiss={() => setEnrichResult(null)}
+                />
               </div>
             )}
           </form>

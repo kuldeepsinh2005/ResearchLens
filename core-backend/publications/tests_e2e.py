@@ -19,6 +19,15 @@ class Batch4EndToEndLifecycleTests(TestCase):
     """End-to-end integration tests covering Scenarios 1-7 across Phases 1-12."""
 
     def setUp(self):
+        _enr_p = patch(
+            "publications.metadata_enrichment.search_enrichment_candidates",
+            return_value={"search_mode": "query", "candidates": [], "warnings": [], "provider_results": [
+                {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False},
+                {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+            ]},
+        )
+        _enr_p.start()
+        self.addCleanup(_enr_p.stop)
         self.dept_ce = Department.objects.create(code="CE", name="Computer Engineering", is_active=True)
         self.dept_inactive = Department.objects.create(code="ME", name="Mechanical Engineering", is_active=False)
 
@@ -286,30 +295,14 @@ class Batch4EndToEndLifecycleTests(TestCase):
         # Now remove C again to test re-import preservation of is_removed=True
         self.assertEqual(self.client.post(f"/api/v1/publications/{pub_id}/association/remove/").status_code, 200)
 
-        # Faculty A cannot edit canonical metadata directly -> 403; Dept Admin edits canonical metadata
+        # Associated Faculty A edits canonical metadata directly
         self.client.force_authenticate(user=user_a)
-        self.assertEqual(
-            self.client.patch(
-                f"/api/v1/publications/{pub_id}/",
-                {"title": "Faculty Should Be Blocked"},
-                format="json",
-            ).status_code,
-            403,
-        )
-        dept_admin = User.objects.create_user(
-            email="e2e.deptadmin@ddu.ac.in",
-            password="Password123!",
-            role=UserRole.DEPT_ADMIN,
-            department=self.dept_ce,
-        )
-        self.client.force_authenticate(user=dept_admin)
         patch_res = self.client.patch(
             f"/api/v1/publications/{pub_id}/",
             {"title": "Manually Corrected Title", "venue_name": "Curated Journal"},
             format="json",
         )
         self.assertEqual(patch_res.status_code, 200)
-        self.client.force_authenticate(user=user_a)
 
         # Repeat discovery import with stale metadata -> preserves all states and curated metadata
         reimport_res = self.client.post(

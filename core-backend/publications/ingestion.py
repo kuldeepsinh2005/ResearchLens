@@ -17,6 +17,7 @@ from .models import ApprovalStatus, MetadataSource, Publication, PublicationAuth
 from .services import (
     _get_constraint_name,
     is_faculty_suppressed_on_slot,
+    normalize_abstract_text,
     normalize_doi,
     remove_faculty_suppression,
 )
@@ -155,9 +156,18 @@ def _fill_missing_publication_metadata(
     ):
         existing_val = getattr(publication, field_name)
         incoming_val = candidate.get(field_name)
-        if isinstance(incoming_val, str):
-            incoming_val = incoming_val.strip() or None
-        if not existing_val and incoming_val:
+        if field_name == "abstract":
+            existing_blank = normalize_abstract_text(existing_val) is None
+            incoming_val = normalize_abstract_text(incoming_val)
+        else:
+            if isinstance(incoming_val, str):
+                incoming_val = incoming_val.strip() or None
+            existing_blank = (
+                not existing_val.strip()
+                if isinstance(existing_val, str)
+                else not existing_val
+            )
+        if existing_blank and incoming_val:
             setattr(publication, field_name, incoming_val)
             updated_fields.append(field_name)
 

@@ -517,3 +517,377 @@ class DuplicateMergeEmbeddingSyncTests(TransactionTestCase):
         mock_gen.assert_not_called()
         self.assertFalse(PublicationEmbedding.objects.filter(publication_id=source2.id).exists())
         self.assertTrue(PublicationEmbedding.objects.filter(publication=target2).exists())
+
+
+@override_settings(EMBEDDING_MODEL=MODEL_NAME, EMBEDDING_DIMENSIONS=EXPECTED_EMBEDDING_DIMENSIONS)
+class FacultyAndAdminMetadataEmbeddingSyncTests(TestCase):
+    """Verify reinstated faculty metadata editing permissions and shared embedding sync."""
+
+    def setUp(self):
+        self.dept_ce = Department.objects.create(code="CE", name="Computer Engineering")
+        self.dept_it = Department.objects.create(code="IT", name="Information Technology")
+
+        self.super_admin = User.objects.create_user(
+            email="meta.super@ddu.ac.in", password="StrongPassword123!", role=UserRole.SUPER_ADMIN
+        )
+        self.ce_admin = User.objects.create_user(
+            email="meta.ceadmin@ddu.ac.in",
+            password="StrongPassword123!",
+            role=UserRole.DEPT_ADMIN,
+            department=self.dept_ce,
+        )
+        self.it_admin = User.objects.create_user(
+            email="meta.itadmin@ddu.ac.in",
+            password="StrongPassword123!",
+            role=UserRole.DEPT_ADMIN,
+            department=self.dept_it,
+        )
+
+        self.u_approved = User.objects.create_user(
+            email="meta.app@ddu.ac.in", password="StrongPassword123!", role=UserRole.FACULTY
+        )
+        self.u_pending = User.objects.create_user(
+            email="meta.pend@ddu.ac.in", password="StrongPassword123!", role=UserRole.FACULTY
+        )
+        self.u_rejected_removed = User.objects.create_user(
+            email="meta.rej@ddu.ac.in", password="StrongPassword123!", role=UserRole.FACULTY
+        )
+        self.u_unassociated = User.objects.create_user(
+            email="meta.unassoc@ddu.ac.in", password="StrongPassword123!", role=UserRole.FACULTY
+        )
+        self.u_suppressed = User.objects.create_user(
+            email="meta.supp@ddu.ac.in", password="StrongPassword123!", role=UserRole.FACULTY
+        )
+        self.u_inactive_profile = User.objects.create_user(
+            email="meta.inact@ddu.ac.in", password="StrongPassword123!", role=UserRole.FACULTY
+        )
+        self.u_no_profile = User.objects.create_user(
+            email="meta.noprof@ddu.ac.in", password="StrongPassword123!", role=UserRole.FACULTY
+        )
+
+        self.fac_approved = FacultyProfile.objects.create(
+            user=self.u_approved, department=self.dept_ce, full_name="Approved CE", designation="Professor"
+        )
+        self.fac_pending = FacultyProfile.objects.create(
+            user=self.u_pending, department=self.dept_ce, full_name="Pending CE", designation="Assistant Professor"
+        )
+        self.fac_rejected_removed = FacultyProfile.objects.create(
+            user=self.u_rejected_removed, department=self.dept_ce, full_name="Rejected CE", designation="Assistant Professor"
+        )
+        self.fac_unassociated = FacultyProfile.objects.create(
+            user=self.u_unassociated, department=self.dept_ce, full_name="Unassoc CE", designation="Professor"
+        )
+        self.fac_suppressed = FacultyProfile.objects.create(
+            user=self.u_suppressed, department=self.dept_ce, full_name="Suppressed CE", designation="Professor"
+        )
+        self.fac_inactive = FacultyProfile.objects.create(
+            user=self.u_inactive_profile,
+            department=self.dept_ce,
+            full_name="Inactive CE",
+            designation="Professor",
+            is_active=False,
+        )
+
+        with (
+            patch("publications.embedding_sync.generate_embeddings", side_effect=_fake_generate),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.pub = Publication.objects.create(
+                title="Canonical Metadata Sync Study",
+                abstract="Original abstract text.",
+                keywords=["Transformers"],
+                venue_name="ACL",
+                publisher="ACL Press",
+                publication_year=2025,
+                metadata_source=MetadataSource.OPENALEX,
+                source_url="https://openalex.org/W123456",
+            )
+            PublicationAuthor.objects.create(
+                publication=self.pub,
+                faculty=self.fac_approved,
+                author_name="Approved CE",
+                author_position=1,
+                approval_status=ApprovalStatus.APPROVED,
+                is_removed=False,
+            )
+            PublicationAuthor.objects.create(
+                publication=self.pub,
+                faculty=self.fac_pending,
+                author_name="Pending CE",
+                author_position=2,
+                approval_status=ApprovalStatus.PENDING,
+                is_removed=False,
+            )
+            PublicationAuthor.objects.create(
+                publication=self.pub,
+                faculty=self.fac_rejected_removed,
+                author_name="Rejected CE",
+                author_position=3,
+                approval_status=ApprovalStatus.REJECTED,
+                is_removed=True,
+            )
+            PublicationAuthor.objects.create(
+                publication=self.pub,
+                faculty=self.fac_inactive,
+                author_name="Inactive CE",
+                author_position=4,
+                approval_status=ApprovalStatus.APPROVED,
+                is_removed=False,
+            )
+            PublicationAuthor.objects.create(
+                publication=self.pub,
+                faculty=None,
+                author_name="Suppressed CE",
+                author_position=5,
+                approval_status=None,
+                unclaimed_faculty_ids=[
+                    {"faculty_id": str(self.fac_suppressed.id), "action": "REJECTED"}
+                ],
+            )
+
+        self.client = APIClient()
+
+    def test_faculty_permission_matrix_and_protected_fields(self):
+        url = f"/api/v1/publications/{self.pub.id}/"
+        admin_url = f"/api/v1/publications/admin/{self.pub.id}/"
+
+        # Unauthenticated -> 401
+        self.assertEqual(self.client.patch(url, {"title": "Anon"}, format="json").status_code, 401)
+
+        # Unassociated, suppressed (released), inactive-profile, and no-profile faculty -> 403
+        for blocked_user in (
+            self.u_unassociated,
+            self.u_suppressed,
+            self.u_inactive_profile,
+            self.u_no_profile,
+        ):
+            self.client.force_authenticate(user=blocked_user)
+            with (
+                patch("publications.embedding_sync.generate_embeddings", side_effect=_fake_generate) as mock_gen,
+                self.captureOnCommitCallbacks(execute=True),
+            ):
+                res = self.client.patch(url, {"title": "Blocked Edit"}, format="json")
+            self.assertEqual(res.status_code, 403, f"Expected 403 for {blocked_user.email}")
+            mock_gen.assert_not_called()
+
+        # Associated faculty across APPROVED, PENDING, REJECTED+is_removed can edit shared metadata
+        for idx, ok_user in enumerate((self.u_approved, self.u_pending, self.u_rejected_removed), start=1):
+            self.client.force_authenticate(user=ok_user)
+            res = self.client.patch(url, {"publisher": f"Publisher {idx}"}, format="json")
+            self.assertEqual(res.status_code, 200, f"Expected 200 for {ok_user.email}")
+            self.pub.refresh_from_db()
+            self.assertEqual(self.pub.publisher, f"Publisher {idx}")
+            self.assertEqual(self.pub.last_updated_by_id, ok_user.id)
+
+            # Admin endpoint remains strictly blocked for faculty -> 403
+            self.assertEqual(self.client.patch(admin_url, {"publisher": "Nope"}, format="json").status_code, 403)
+
+        # Protected fields rejected with 400 and zero DB/embedding side effects
+        self.client.force_authenticate(user=self.u_approved)
+        for bad_payload in (
+            {"metadata_source": "MANUAL"},
+            {"normalized_title": "spoofed"},
+            {"normalized_doi": "10.9999/spoofed"},
+            {"last_updated_by": str(self.super_admin.id)},
+            {"unclaimed_faculty_ids": []},
+            {"approval_status": "APPROVED"},
+            {"is_removed": False},
+            {"authors": []},
+            {"faculty_id": str(self.fac_approved.id)},
+            {"department_id": str(self.dept_it.id)},
+        ):
+            with (
+                patch("publications.embedding_sync.generate_embeddings", side_effect=_fake_generate) as mock_gen,
+                self.captureOnCommitCallbacks(execute=True),
+            ):
+                res = self.client.patch(url, bad_payload, format="json")
+            self.assertEqual(res.status_code, 400, f"Expected 400 for payload {bad_payload}")
+            mock_gen.assert_not_called()
+
+        # Other-department admin blocked (403); own-department admin and super admin allowed (200)
+        self.client.force_authenticate(user=self.it_admin)
+        self.assertEqual(self.client.patch(url, {"publisher": "IT Nope"}, format="json").status_code, 403)
+        self.assertEqual(self.client.patch(admin_url, {"publisher": "IT Nope"}, format="json").status_code, 403)
+
+        self.client.force_authenticate(user=self.ce_admin)
+        self.assertEqual(self.client.patch(url, {"publisher": "CE Admin OK"}, format="json").status_code, 200)
+        self.assertEqual(self.client.patch(admin_url, {"publisher": "CE Admin Detail OK"}, format="json").status_code, 200)
+
+        self.client.force_authenticate(user=self.super_admin)
+        self.assertEqual(self.client.patch(url, {"publisher": "SA OK"}, format="json").status_code, 200)
+        self.assertEqual(self.client.patch(admin_url, {"publisher": "SA Detail OK"}, format="json").status_code, 200)
+
+    def test_faculty_and_admin_updates_share_embedding_sync_and_skip_unchanged(self):
+        url = f"/api/v1/publications/{self.pub.id}/"
+        admin_url = f"/api/v1/publications/admin/{self.pub.id}/"
+        emb = PublicationEmbedding.objects.get(publication=self.pub)
+        prev_hash = emb.content_hash
+
+        # 1. Faculty updates each embedding-relevant field -> regenerates & updates hash/model
+        self.client.force_authenticate(user=self.u_approved)
+        for payload in (
+            {"title": "Canonical Metadata Sync Study v2"},
+            {"abstract": "Expanded abstract with evaluation results."},
+            {"keywords": ["Transformers", "Embeddings"]},
+            {"venue_name": "EMNLP"},
+        ):
+            with (
+                patch("publications.embedding_sync.generate_embeddings", side_effect=_fake_generate) as mock_gen,
+                self.captureOnCommitCallbacks(execute=True),
+            ):
+                res = self.client.patch(url, payload, format="json")
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(mock_gen.call_count, 1, f"Expected sync call for faculty edit {payload}")
+            self.pub.refresh_from_db()
+            emb.refresh_from_db()
+            expected_hash = compute_content_hash(build_publication_embedding_text(self.pub))
+            self.assertEqual(emb.content_hash, expected_hash)
+            self.assertNotEqual(emb.content_hash, prev_hash)
+            self.assertEqual(emb.model_name, MODEL_NAME)
+            self.assertEqual(len(emb.embedding), 384)
+            prev_hash = emb.content_hash
+
+        # 2. Faculty updates non-embedding fields & semantically identical keywords -> zero HTTP calls
+        for noop_payload in (
+            {"publisher": "Springer"},
+            {"publication_year": 2026},
+            {"doi": "10.1145/meta.sync.2026"},
+            {"paper_url": "https://example.org/paper"},
+            {"source_url": "https://openalex.org/W999999"},
+            {"keywords": ["Transformers", "  Embeddings  ", "transformers"]},
+            {"title": "Canonical Metadata Sync Study v2"},
+        ):
+            with (
+                patch("publications.embedding_sync.generate_embeddings", side_effect=_fake_generate) as mock_gen,
+                self.captureOnCommitCallbacks(execute=True),
+            ):
+                res = self.client.patch(url, noop_payload, format="json")
+            self.assertEqual(res.status_code, 200)
+            mock_gen.assert_not_called()
+
+        # 3. Admin PATCH via BOTH endpoints triggers the exact same sync path on relevant changes
+        self.client.force_authenticate(user=self.ce_admin)
+        for endpoint, payload in (
+            (admin_url, {"abstract": "Admin detail updated abstract."}),
+            (url, {"venue_name": "NeurIPS"}),
+        ):
+            with (
+                patch("publications.embedding_sync.generate_embeddings", side_effect=_fake_generate) as mock_gen,
+                self.captureOnCommitCallbacks(execute=True),
+            ):
+                res = self.client.patch(endpoint, payload, format="json")
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(mock_gen.call_count, 1)
+            self.pub.refresh_from_db()
+            emb.refresh_from_db()
+            self.assertEqual(
+                emb.content_hash,
+                compute_content_hash(build_publication_embedding_text(self.pub)),
+            )
+            self.assertEqual(emb.model_name, MODEL_NAME)
+
+        # Admin non-embedding edit skips HTTP call
+        with (
+            patch("publications.embedding_sync.generate_embeddings", side_effect=_fake_generate) as mock_gen,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            res = self.client.patch(admin_url, {"publisher": "MIT Press"}, format="json")
+        self.assertEqual(res.status_code, 200)
+        mock_gen.assert_not_called()
+
+        # 4. Model mismatch in stored embedding triggers regeneration
+        PublicationEmbedding.objects.filter(pk=emb.pk).update(model_name="old-model-v0")
+        with (
+            patch("publications.embedding_sync.generate_embeddings", side_effect=_fake_generate) as mock_gen,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            res = self.client.patch(url, {"publisher": "Elsevier"}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(mock_gen.call_count, 1)
+        emb.refresh_from_db()
+        self.assertEqual(emb.model_name, MODEL_NAME)
+
+    def test_embedding_failure_keeps_metadata_and_does_not_mark_stale_hash_current(self):
+        url = f"/api/v1/publications/{self.pub.id}/"
+        admin_url = f"/api/v1/publications/admin/{self.pub.id}/"
+        emb = PublicationEmbedding.objects.get(publication=self.pub)
+        stale_hash = emb.content_hash
+
+        # Faculty edit while NLP is down: metadata saves, API succeeds, old hash preserved (≠ new hash)
+        self.client.force_authenticate(user=self.u_approved)
+        with (
+            patch(
+                "publications.embedding_sync.generate_embeddings",
+                side_effect=EmbeddingClientError("NLP unavailable", code="connection_error"),
+            ),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            res = self.client.patch(url, {"abstract": "Faculty edit during outage."}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.pub.refresh_from_db()
+        self.assertEqual(self.pub.abstract, "Faculty edit during outage.")
+        emb.refresh_from_db()
+        self.assertEqual(emb.content_hash, stale_hash)
+        self.assertNotEqual(
+            emb.content_hash,
+            compute_content_hash(build_publication_embedding_text(self.pub)),
+        )
+
+        # Admin edit while NLP times out: same safe behavior
+        self.client.force_authenticate(user=self.ce_admin)
+        with (
+            patch(
+                "publications.embedding_sync.generate_embeddings",
+                side_effect=EmbeddingClientError("timeout", code="timeout"),
+            ),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            res = self.client.patch(admin_url, {"venue_name": "ICLR"}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.pub.refresh_from_db()
+        self.assertEqual(self.pub.venue_name, "ICLR")
+        emb.refresh_from_db()
+        self.assertEqual(emb.content_hash, stale_hash)
+        new_expected_hash = compute_content_hash(build_publication_embedding_text(self.pub))
+        self.assertNotEqual(emb.content_hash, new_expected_hash)
+
+        # Recovery: sync_publication_embedding detects stale hash and refreshes it cleanly
+        with patch("publications.embedding_sync.generate_embeddings", side_effect=_fake_generate) as mock_gen:
+            status = sync_publication_embedding(self.pub.id)
+        self.assertEqual(status, "updated")
+        self.assertEqual(mock_gen.call_count, 1)
+        emb.refresh_from_db()
+        self.assertEqual(emb.content_hash, new_expected_hash)
+        self.assertEqual(emb.model_name, MODEL_NAME)
+
+    def test_locked_faculty_recheck_blocks_concurrent_unlink(self):
+        from rest_framework.exceptions import PermissionDenied
+
+        from .services import _lock_publication_for_faculty
+
+        # Simulate faculty association already removed before lock acquisition
+        PublicationAuthor.objects.filter(publication=self.pub, faculty=self.fac_approved).delete()
+        with transaction.atomic():
+            with self.assertRaises(PermissionDenied):
+                _lock_publication_for_faculty(self.pub.id, self.u_approved)
+
+    def test_missing_embedding_is_healed_on_metadata_patch(self):
+        PublicationEmbedding.objects.filter(publication=self.pub).delete()
+        self.client.force_authenticate(user=self.u_approved)
+        with (
+            patch("publications.embedding_sync.generate_embeddings", side_effect=_fake_generate) as mock_gen,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            res = self.client.patch(
+                f"/api/v1/publications/{self.pub.id}/",
+                {"publisher": "Heal Trigger Press"},
+                format="json",
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(mock_gen.call_count, 1)
+        emb = PublicationEmbedding.objects.get(publication=self.pub)
+        self.assertEqual(
+            emb.content_hash,
+            compute_content_hash(build_publication_embedding_text(self.pub)),
+        )
+        self.assertEqual(emb.model_name, MODEL_NAME)

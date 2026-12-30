@@ -3,8 +3,10 @@ import { Link } from "react-router-dom";
 import { facultyApi, publicationsApi } from "../../api/client.js";
 import AlertBanner from "../AlertBanner.jsx";
 import PaginationControls from "../PaginationControls.jsx";
+import EnrichmentSummaryPanel from "../publications/EnrichmentSummaryPanel.jsx";
 import CorrectAuthorPositionPanel from "./CorrectAuthorPositionPanel.jsx";
 
+const VENUE_TYPES = ["", "JOURNAL", "CONFERENCE", "BOOK_CHAPTER", "PATENT", "OTHER"];
 const FACULTY_PUB_PAGE_SIZE = 10;
 const EMPTY_PAGE = { count: 0, results: [], next: null, previous: null };
 
@@ -61,9 +63,14 @@ export default function MyPublicationsTab() {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [busyId, setBusyId] = useState(null);
+  const [editingPubId, setEditingPubId] = useState(null);
   const [correctingPubId, setCorrectingPubId] = useState(null);
   const [confirmUnclaimPubId, setConfirmUnclaimPubId] = useState(null);
   const [confirmReaddKey, setConfirmReaddKey] = useState(null);
+  const [editForm, setEditForm] = useState({});
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [enrichingPubId, setEnrichingPubId] = useState(null);
+  const [enrichResultByPubId, setEnrichResultByPubId] = useState({});
 
   const requestIdRef = useRef(0);
   const skipNextLoadPageRef = useRef(null);
@@ -71,7 +78,7 @@ export default function MyPublicationsTab() {
 
   useEffect(() => {
     isMountedRef.current = true;
-    return () => {
+  return () => {
       isMountedRef.current = false;
     };
   }, []);
@@ -179,6 +186,91 @@ export default function MyPublicationsTab() {
     }
   };
 
+  const openEditor = (pub) => {
+    setEditingPubId(pub.id);
+    setEditForm({
+      title: pub.title || "",
+      doi: pub.doi || "",
+      abstract: pub.abstract || "",
+      publication_year: pub.publication_year ?? "",
+      publication_date: pub.publication_date || "",
+      venue_name: pub.venue_name || "",
+      venue_type: pub.venue_type || "",
+      publisher: pub.publisher || "",
+      keywords: Array.isArray(pub.keywords) ? pub.keywords.join(", ") : "",
+      paper_url: pub.paper_url || "",
+      source_url: pub.source_url || "",
+    });
+  };
+
+  const handleSaveMetadata = async (e, pubId) => {
+    e.preventDefault();
+    setSavingEdit(true);
+    setError("");
+    setSuccess("");
+    try {
+      const payload = {
+        title: editForm.title,
+        doi: editForm.doi.trim() || null,
+        abstract: editForm.abstract.trim() || null,
+        publication_year: Number(editForm.publication_year),
+        publication_date: editForm.publication_date.trim() || null,
+        venue_name: editForm.venue_name.trim() || null,
+        venue_type: editForm.venue_type || null,
+        publisher: editForm.publisher.trim() || null,
+        keywords: editForm.keywords
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        paper_url: editForm.paper_url.trim() || null,
+        source_url: editForm.source_url.trim(),
+      };
+      await publicationsApi.updateMetadata(pubId, payload);
+      setSuccess("Shared publication metadata updated.");
+      setEditingPubId(null);
+      await loadAssociations();
+    } catch (err) {
+      setError(err.message || "Failed to update publication metadata.");
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleFindMissingMetadata = async (pub) => {
+    setEnrichingPubId(pub.id);
+    setError("");
+    setSuccess("");
+    try {
+      const res = await publicationsApi.enrichMissingMetadata(pub.id);
+      setEnrichResultByPubId((prev) => ({ ...prev, [pub.id]: res }));
+      if (Array.isArray(res?.updated_fields) && res.updated_fields.length > 0) {
+        setSuccess(
+          `Updated ${res.updated_fields.length} missing metadata field(s) for "${pub.title}".`
+        );
+        if (editingPubId === pub.id && res.publication) {
+          setEditForm((prev) => {
+            const next = { ...prev };
+            for (const field of res.updated_fields) {
+              const updatedVal = res.publication[field];
+              next[field] =
+                field === "keywords"
+                  ? Array.isArray(updatedVal)
+                    ? updatedVal.join(", ")
+                    : ""
+                  : updatedVal ?? "";
+            }
+            return next;
+          });
+        }
+        await loadAssociations();
+      }
+    } catch (err) {
+      setError(err.message || "Failed to discover missing metadata.");
+    } finally {
+      setEnrichingPubId(null);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <AlertBanner message={error} onDismiss={() => setError("")} />
@@ -205,6 +297,7 @@ export default function MyPublicationsTab() {
                 }
                 setStatusFilter(opt.value);
                 setPage(1);
+                setEditingPubId(null);
                 setCorrectingPubId(null);
                 setConfirmUnclaimPubId(null);
                 setConfirmReaddKey(null);
@@ -255,7 +348,7 @@ export default function MyPublicationsTab() {
                 : "bg-slate-100 text-slate-700 border-slate-300";
             const isConfirming = confirmReaddKey === itemKey;
 
-            return (
+  return (
               <div
                 key={itemKey}
                 className="bg-white rounded-xl border border-slate-200 p-5 space-y-3"
@@ -353,8 +446,11 @@ export default function MyPublicationsTab() {
             const pub = assoc?.publication;
             if (!pub?.id) return null;
             const isBusy = busyId === pub.id;
+            const isEditing = editingPubId === pub.id;
+            const isEnriching = enrichingPubId === pub.id;
+            const enrichResult = enrichResultByPubId[pub.id];
 
-            return (
+  return (
               <div
                 key={assoc.id}
                 className="bg-white rounded-xl border border-slate-200 p-5 space-y-3"
@@ -393,6 +489,12 @@ export default function MyPublicationsTab() {
                           .map((a) => `${a.author_position}. ${a.author_name}`)
                           .join(", ")}
                       </div>
+                    )}
+                    {pub.abstract && (
+                      <p className="text-xs text-slate-600 line-clamp-3 pt-0.5">
+                        <span className="font-medium text-slate-700">Abstract:</span>{" "}
+                        {pub.abstract}
+                      </p>
                     )}
                   </div>
 
@@ -451,6 +553,7 @@ export default function MyPublicationsTab() {
                       type="button"
                       disabled={isBusy}
                       onClick={() => {
+                        setEditingPubId(null);
                         setCorrectingPubId(null);
                         setConfirmUnclaimPubId(confirmUnclaimPubId === pub.id ? null : pub.id);
                       }}
@@ -461,12 +564,33 @@ export default function MyPublicationsTab() {
                     <button
                       type="button"
                       onClick={() => {
+                        setEditingPubId(null);
                         setConfirmUnclaimPubId(null);
                         setCorrectingPubId(correctingPubId === pub.id ? null : pub.id);
                       }}
                       className="px-3 py-1.5 rounded-md text-xs font-medium border border-slate-300 text-slate-700 hover:bg-slate-50"
                     >
                       {correctingPubId === pub.id ? "Close Position" : "Correct Position"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy || isEnriching}
+                      onClick={() => handleFindMissingMetadata(pub)}
+                      className="px-3 py-1.5 rounded-md text-xs font-medium border border-indigo-300 text-indigo-700 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50"
+                    >
+                      {isEnriching ? "Finding Metadata..." : "Find Missing Metadata"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCorrectingPubId(null);
+                        setConfirmUnclaimPubId(null);
+                        if (isEditing) setEditingPubId(null);
+                        else openEditor(pub);
+                      }}
+                      className="px-3 py-1.5 rounded-md text-xs font-medium border border-slate-300 text-slate-700 hover:bg-slate-50"
+                    >
+                      {isEditing ? "Cancel Edit" : "Edit Metadata"}
                     </button>
                   </div>
                 </div>
@@ -479,6 +603,19 @@ export default function MyPublicationsTab() {
                   <p className="text-xs text-slate-500">
                     This publication will no longer appear on your public profile. Your author position remains assigned to you.
                   </p>
+                )}
+
+                {enrichResult && (
+                  <EnrichmentSummaryPanel
+                    result={enrichResult}
+                    onDismiss={() =>
+                      setEnrichResultByPubId((prev) => {
+                        const next = { ...prev };
+                        delete next[pub.id];
+                        return next;
+                      })
+                    }
+                  />
                 )}
 
                 {confirmUnclaimPubId === pub.id && (
@@ -521,6 +658,192 @@ export default function MyPublicationsTab() {
                       await loadAssociations();
                     }}
                   />
+                )}
+
+                {isEditing && (
+                  <form
+                    onSubmit={(e) => handleSaveMetadata(e, pub.id)}
+                    className="border-t border-slate-200 pt-4 grid grid-cols-1 md:grid-cols-2 gap-3 text-sm"
+                  >
+                    <p className="md:col-span-2 text-xs text-slate-500">
+                      Changes update the shared canonical publication record for all co-authors. Search embeddings sync automatically after saving.
+                    </p>
+                    <div className="md:col-span-2">
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Title *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        disabled={savingEdit}
+                        value={editForm.title}
+                        onChange={(e) => setEditForm((f) => ({ ...f, title: e.target.value }))}
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        DOI
+                      </label>
+                      <input
+                        type="text"
+                        disabled={savingEdit}
+                        value={editForm.doi}
+                        onChange={(e) => setEditForm((f) => ({ ...f, doi: e.target.value }))}
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Publication Year *
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        required
+                        disabled={savingEdit}
+                        value={editForm.publication_year}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, publication_year: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Venue Name
+                      </label>
+                      <input
+                        type="text"
+                        disabled={savingEdit}
+                        value={editForm.venue_name}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, venue_name: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Venue Type
+                      </label>
+                      <select
+                        disabled={savingEdit}
+                        value={editForm.venue_type}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, venue_type: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5 bg-white"
+                      >
+                        {VENUE_TYPES.map((vt) => (
+                          <option key={vt || "none"} value={vt}>
+                            {vt || "Unspecified"}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Publisher
+                      </label>
+                      <input
+                        type="text"
+                        disabled={savingEdit}
+                        value={editForm.publisher}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, publisher: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Publication Date (YYYY-MM-DD)
+                      </label>
+                      <input
+                        type="date"
+                        disabled={savingEdit}
+                        value={editForm.publication_date}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, publication_date: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Paper URL
+                      </label>
+                      <input
+                        type="url"
+                        disabled={savingEdit}
+                        value={editForm.paper_url}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, paper_url: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Source URL
+                      </label>
+                      <input
+                        type="text"
+                        disabled={savingEdit}
+                        value={editForm.source_url}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, source_url: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Keywords (comma-separated)
+                      </label>
+                      <input
+                        type="text"
+                        disabled={savingEdit}
+                        value={editForm.keywords}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, keywords: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Abstract
+                      </label>
+                      <textarea
+                        rows={3}
+                        disabled={savingEdit}
+                        value={editForm.abstract}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, abstract: e.target.value }))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
+                      />
+                    </div>
+                    <div className="md:col-span-2 flex justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={savingEdit}
+                        onClick={() => setEditingPubId(null)}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 disabled:opacity-50"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={savingEdit}
+                        className="px-4 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-700 disabled:opacity-50"
+                      >
+                        {savingEdit ? "Saving..." : "Save Shared Metadata"}
+                      </button>
+                    </div>
+                  </form>
                 )}
               </div>
             );

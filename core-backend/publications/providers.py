@@ -21,7 +21,7 @@ from rest_framework.exceptions import ValidationError as DrfValidationError
 from faculty.identifiers import normalize_openalex_id, normalize_orcid
 
 from .models import MetadataSource, VenueType
-from .services import _unescape_text_entities, normalize_doi, normalize_title
+from .services import _unescape_text_entities, normalize_abstract_text, normalize_doi, normalize_title
 
 PROVIDER_TIMEOUT_SECONDS = 8.0
 MAX_QUERY_RESULTS = 10
@@ -423,28 +423,31 @@ def _parse_iso_date(value: Any) -> str | None:
 
 
 def _clean_abstract_jats(value: Any) -> str | None:
-    if not isinstance(value, str):
-        return None
-    stripped = _JATS_TAG_RE.sub(" ", value)
-    cleaned = _WHITESPACE_RE.sub(" ", stripped).strip()
-    return cleaned or None
+    return normalize_abstract_text(value)
 
 
 def _reconstruct_openalex_abstract(inverted_index: Any) -> str | None:
     if not isinstance(inverted_index, dict) or not inverted_index:
         return None
     positions: list[tuple[int, str]] = []
+    seen_pos: set[int] = set()
     for token, indices in inverted_index.items():
         if not isinstance(token, str) or not isinstance(indices, list):
             continue
+        cleaned_token = token.strip()
+        if not cleaned_token:
+            continue
         for idx in indices:
-            if isinstance(idx, int) and idx >= 0:
-                positions.append((idx, token))
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                continue
+            if idx in seen_pos:
+                continue
+            seen_pos.add(idx)
+            positions.append((idx, cleaned_token))
     if not positions:
         return None
     positions.sort(key=lambda item: item[0])
-    text = _WHITESPACE_RE.sub(" ", " ".join(word for _, word in positions)).strip()
-    return text or None
+    return normalize_abstract_text(" ".join(word for _, word in positions))
 
 
 def _extract_crossref_date(item: dict[str, Any]) -> tuple[int | None, str | None]:

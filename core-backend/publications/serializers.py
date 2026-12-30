@@ -78,7 +78,7 @@ class PublicPublicationSerializer(serializers.ModelSerializer):
 
 
 class PublicationMetadataUpdateSerializer(serializers.ModelSerializer):
-    """Strict allowlist for admin canonical metadata edits."""
+    """Strict allowlist for shared canonical metadata edits by associated faculty and scoped admins."""
 
     source_url = serializers.CharField(
         max_length=1000,

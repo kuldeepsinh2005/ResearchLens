@@ -1,5 +1,7 @@
 """Publication repository, shared metadata update, and faculty association views."""
 
+import logging
+
 from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
@@ -11,7 +13,12 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts.models import UserRole
-from accounts.permissions import IsDeptAdminOrSuperAdmin, IsFaculty, IsSuperAdmin
+from accounts.permissions import (
+    IsAssociatedFaculty,
+    IsDeptAdminOrSuperAdmin,
+    IsFaculty,
+    IsSuperAdmin,
+)
 from faculty.models import FacultyProfile
 
 from .deduplication import merge_publications
@@ -36,6 +43,7 @@ from .discovery import (
     preview_faculty_works_discovery,
     retry_scholar_record_providers,
 )
+from .metadata_enrichment import enrich_existing_publication_metadata
 from .models import ApprovalStatus, Publication, PublicationDuplicateDecision
 from .providers import search_enrichment_candidates
 from .nlp_client import extract_topics
@@ -78,6 +86,7 @@ from .services import (
     DuplicateSubmissionError,
     _get_constraint_name,
     _lock_publication_for_admin,
+    _lock_publication_for_faculty,
     admin_add_publication_author,
     admin_assign_faculty_to_author,
     admin_delete_unclaimed_author,
@@ -139,10 +148,20 @@ class AdminPublicationListView(generics.ListAPIView):
         )
 
 
-def _save_admin_metadata_patch(*, publication_id, request_data, actor_user, partial=True):
+def _save_publication_metadata_patch(*, publication_id, request_data, actor_user, partial=True):
+    """Persist validated canonical metadata edits under lock for scoped admins or associated faculty.
+
+    Both roles share this single write path and rely on Publication post_save ->
+    transaction.on_commit() -> sync_publication_embedding() for post-commit embedding sync.
+    """
+    locker = (
+        _lock_publication_for_faculty
+        if getattr(actor_user, "role", None) == UserRole.FACULTY
+        else _lock_publication_for_admin
+    )
     try:
         with transaction.atomic():
-            locked_pub, _ = _lock_publication_for_admin(publication_id, actor_user)
+            locked_pub, _ = locker(publication_id, actor_user)
             serializer = PublicationMetadataUpdateSerializer(
                 locked_pub, data=request_data, partial=partial
             )
@@ -179,7 +198,7 @@ class AdminPublicationDetailView(generics.RetrieveUpdateAPIView):
     def update(self, request, *args, **kwargs):
         partial = kwargs.pop("partial", True)
         instance = self.get_object()
-        publication = _save_admin_metadata_patch(
+        publication = _save_publication_metadata_patch(
             publication_id=instance.pk,
             request_data=request.data,
             actor_user=request.user,
@@ -191,12 +210,14 @@ class AdminPublicationDetailView(generics.RetrieveUpdateAPIView):
 
 
 class PublicationDetailUpdateView(generics.RetrieveUpdateAPIView):
-    """Public read-only detail (GET) and admin-only shared metadata edit (PATCH)."""
+    """Public read-only detail (GET) and associated-faculty or scoped-admin metadata edit (PATCH)."""
 
     http_method_names = ["get", "patch", "head", "options"]
 
     def get_permissions(self):
         if self.request.method == "PATCH":
+            if getattr(self.request.user, "role", None) == UserRole.FACULTY:
+                return [IsAssociatedFaculty()]
             return [IsDeptAdminOrSuperAdmin()]
         return [AllowAny()]
 
@@ -216,13 +237,76 @@ class PublicationDetailUpdateView(generics.RetrieveUpdateAPIView):
     def update(self, request, *args, **kwargs):
         partial = kwargs.pop("partial", True)
         instance = self.get_object()
-        publication = _save_admin_metadata_patch(
+        publication = _save_publication_metadata_patch(
             publication_id=instance.pk,
             request_data=request.data,
             actor_user=request.user,
             partial=partial,
         )
         return Response(PublicPublicationSerializer(publication).data)
+
+
+logger = logging.getLogger(__name__)
+
+
+def _attempt_manual_submit_abstract_enrichment(*, publication_id, actor_user) -> dict:
+    """Best-effort abstract enrichment after manual submission/reuse without failing submit."""
+    try:
+        return enrich_existing_publication_metadata(
+            publication_id=publication_id,
+            actor_user=actor_user,
+            target_fields=("abstract",),
+            require_auth_check=False,
+        )
+    except Exception:
+        logger.warning(
+            "Abstract enrichment after manual submit failed for publication %s.",
+            publication_id,
+            exc_info=True,
+        )
+        return {
+            "status": "PROVIDER_ERROR",
+            "updated_fields": [],
+            "field_sources": {},
+            "preserved_fields": [],
+            "not_found_fields": ["abstract"],
+            "skipped_ambiguous_fields": [],
+            "unavailable_providers": [],
+            "warnings": [{"provider": "ENRICHMENT", "message": "Abstract enrichment failed unexpectedly."}],
+            "embedding_sync_triggered": False,
+        }
+
+
+class PublicationEnrichMissingMetadataView(APIView):
+    """On-demand missing metadata discovery for an existing canonical publication."""
+
+    def get_permissions(self):
+        if getattr(self.request.user, "role", None) == UserRole.FACULTY:
+            return [IsAssociatedFaculty()]
+        return [IsDeptAdminOrSuperAdmin()]
+
+    def post(self, request, pk):
+        publication = get_object_or_404(get_canonical_publications_queryset(), pk=pk)
+        self.check_object_permissions(request, publication)
+
+        # Do NOT wrap in transaction.atomic() — external provider HTTP calls run outside locks.
+        summary = enrich_existing_publication_metadata(
+            publication_id=publication.pk,
+            actor_user=request.user,
+            require_auth_check=True,
+        )
+        refreshed = get_canonical_publications_queryset().get(pk=publication.pk)
+        if getattr(request.user, "role", None) == UserRole.FACULTY:
+            pub_data = PublicPublicationSerializer(refreshed).data
+        else:
+            pub_data = AdminPublicationSerializer(refreshed, context={"request": request}).data
+        return Response(
+            {
+                **summary,
+                "publication": pub_data,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class _BaseAdminAuthorView(APIView):
@@ -532,6 +616,10 @@ class ManualPublicationSubmitView(APIView):
                 author_position=serializer.validated_data.get("author_position"),
                 author_name=serializer.validated_data.get("author_name"),
             )
+            abstract_enrichment = _attempt_manual_submit_abstract_enrichment(
+                publication_id=association.publication_id,
+                actor_user=request.user,
+            )
             association = (
                 get_faculty_associations_queryset(faculty_profile)
                 .filter(pk=association.pk)
@@ -539,7 +627,10 @@ class ManualPublicationSubmitView(APIView):
                 or association
             )
             return Response(
-                FacultyAssociationSerializer(association).data,
+                {
+                    **FacultyAssociationSerializer(association).data,
+                    "abstract_enrichment": abstract_enrichment,
+                },
                 status=status.HTTP_200_OK,
             )
 
@@ -556,11 +647,18 @@ class ManualPublicationSubmitView(APIView):
             )
         except DuplicateSubmissionError as exc:
             return Response(exc.payload, status=status.HTTP_400_BAD_REQUEST)
+        abstract_enrichment = _attempt_manual_submit_abstract_enrichment(
+            publication_id=publication.pk,
+            actor_user=request.user,
+        )
         association = get_faculty_associations_queryset(faculty_profile).get(
             publication=publication
         )
         return Response(
-            FacultyAssociationSerializer(association).data,
+            {
+                **FacultyAssociationSerializer(association).data,
+                "abstract_enrichment": abstract_enrichment,
+            },
             status=status.HTTP_201_CREATED,
         )
 

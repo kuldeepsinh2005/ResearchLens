@@ -111,13 +111,10 @@ class IsAssociatedFaculty(BasePermission):
 
     def has_permission(self, request, view):
         user = request.user
-        return bool(
-            user
-            and user.is_authenticated
-            and user.is_active
-            and user.role == UserRole.FACULTY
-            and hasattr(user, "faculty_profile")
-        )
+        if not (user and user.is_authenticated and user.is_active and user.role == UserRole.FACULTY):
+            return False
+        profile = getattr(user, "faculty_profile", None)
+        return bool(profile is not None and profile.is_active)
 
     def has_object_permission(self, request, view, obj):
         if not self.has_permission(request, view):

@@ -15,6 +15,15 @@ class ManualSubmitDuplicateIntegrationTests(TestCase):
     """Focused tests for duplicate preview, enrichment check, submission revalidation, and safety."""
 
     def setUp(self):
+        _enr_p = patch(
+            "publications.metadata_enrichment.search_enrichment_candidates",
+            return_value={"search_mode": "query", "candidates": [], "warnings": [], "provider_results": [
+                {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False},
+                {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+            ]},
+        )
+        _enr_p.start()
+        self.addCleanup(_enr_p.stop)
         self.dept = Department.objects.create(code="CE", name="Computer Engineering")
         self.user = User.objects.create_user(
             email="msd.fac@ddu.ac.in",

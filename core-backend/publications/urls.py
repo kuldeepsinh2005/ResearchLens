@@ -40,6 +40,7 @@ from .views import (
     PublicationAssociationRestoreView,
     PublicationAssociationUnclaimView,
     PublicationDetailUpdateView,
+    PublicationEnrichMissingMetadataView,
     PublicationListView,
     PublicationMergeView,
 )
@@ -77,6 +78,11 @@ urlpatterns = [
     path("duplicate-decisions/<uuid:pk>/reopen/", DuplicateDecisionReopenView.as_view(), name="duplicate-decision-reopen"),
     path("duplicate-decisions/<uuid:pk>/confirm-duplicate/", DuplicateDecisionConfirmDuplicateView.as_view(), name="duplicate-decision-confirm-duplicate"),
     path("<uuid:pk>/", PublicationDetailUpdateView.as_view(), name="publication-detail"),
+    path(
+        "<uuid:pk>/enrich-missing/",
+        PublicationEnrichMissingMetadataView.as_view(),
+        name="publication-enrich-missing",
+    ),
     path("<uuid:pk>/association/approve/", PublicationAssociationApproveView.as_view(), name="publication-assoc-approve"),
     path("<uuid:pk>/association/reject/", PublicationAssociationRejectView.as_view(), name="publication-assoc-reject"),
     path("<uuid:pk>/association/unclaim/", PublicationAssociationUnclaimView.as_view(), name="publication-assoc-unclaim"),

@@ -360,18 +360,11 @@ class Module4PublicationAndAssociationAPITests(TestCase):
             403,
         )
 
-        # Associated Faculty B (even while APPROVED/PENDING/REJECTED/removed) CANNOT edit shared canonical metadata -> 403
+        # Associated Faculty B (even while PENDING or REJECTED or removed) can edit shared metadata
         self.link_b.approval_status = ApprovalStatus.REJECTED
         self.link_b.is_removed = True
         self.link_b.save()
         self.client.force_authenticate(user=self.user_b)
-        self.assertEqual(
-            self.client.patch(f"/api/v1/publications/{self.pub.id}/", {"title": "Faculty Edit"}, format="json").status_code,
-            403,
-        )
-
-        # Department Admin for the publication's department CAN edit shared canonical metadata
-        self.client.force_authenticate(user=self.dept_admin)
 
         # Disallowed protected fields -> 400 with zero DB changes
         bad_patch = self.client.patch(
@@ -403,6 +396,18 @@ class Module4PublicationAndAssociationAPITests(TestCase):
         self.assertEqual(self.pub.normalized_title, "multi author systems study revised")
         self.assertEqual(self.pub.normalized_doi, "10.1109/shared.2025.99")
         self.assertEqual(self.pub.abstract, "Initial abstract")  # untouched field preserved
+        self.assertEqual(self.pub.last_updated_by_id, self.user_b.id)
+
+        # Department Admin for the publication's department can ALSO edit shared canonical metadata
+        self.client.force_authenticate(user=self.dept_admin)
+        admin_patch = self.client.patch(
+            f"/api/v1/publications/{self.pub.id}/",
+            {"publisher": "IEEE"},
+            format="json",
+        )
+        self.assertEqual(admin_patch.status_code, 200)
+        self.pub.refresh_from_db()
+        self.assertEqual(self.pub.publisher, "IEEE")
         self.assertEqual(self.pub.last_updated_by_id, self.dept_admin.id)
 
         # Reflects across co-author A's association & public profile
@@ -659,6 +664,15 @@ class MetadataEnrichmentApiTests(TestCase):
 
 class ManualPublicationSubmissionTests(TestCase):
     def setUp(self):
+        _enr_p = patch(
+            "publications.metadata_enrichment.search_enrichment_candidates",
+            return_value={"search_mode": "query", "candidates": [], "warnings": [], "provider_results": [
+                {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False},
+                {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+            ]},
+        )
+        _enr_p.start()
+        self.addCleanup(_enr_p.stop)
         self.dept = Department.objects.create(code="CE", name="Computer Engineering")
         self.user_a = User.objects.create_user(
             email="sub.a@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
@@ -1838,6 +1852,15 @@ class DiscoveryStatePreservationAndSecurityTests(TestCase):
 
 class Module6HardeningRegressionTests(TestCase):
     def setUp(self):
+        _enr_p = patch(
+            "publications.metadata_enrichment.search_enrichment_candidates",
+            return_value={"search_mode": "query", "candidates": [], "warnings": [], "provider_results": [
+                {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False},
+                {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+            ]},
+        )
+        _enr_p.start()
+        self.addCleanup(_enr_p.stop)
         self.dept = Department.objects.create(code="CE", name="Computer Engineering")
         self.user_a = User.objects.create_user(
             email="hard.a@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
@@ -2175,6 +2198,15 @@ class Module6HardeningRegressionTests(TestCase):
 
 class Module7PublicationSearchAndFilterTests(TestCase):
     def setUp(self):
+        _enr_p = patch(
+            "publications.metadata_enrichment.search_enrichment_candidates",
+            return_value={"search_mode": "query", "candidates": [], "warnings": [], "provider_results": [
+                {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False},
+                {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+            ]},
+        )
+        _enr_p.start()
+        self.addCleanup(_enr_p.stop)
         self.dept_ce = Department.objects.create(code="CE", name="Computer Engineering")
         self.dept_it = Department.objects.create(code="IT", name="Information Technology")
         self.dept_inactive = Department.objects.create(
@@ -3093,6 +3125,15 @@ class Fix2ManualReuseAuthorPositionIntegrityTests(TestCase):
     """Regression tests for Fix 2: manual reuse author-position integrity."""
 
     def setUp(self):
+        _enr_p = patch(
+            "publications.metadata_enrichment.search_enrichment_candidates",
+            return_value={"search_mode": "query", "candidates": [], "warnings": [], "provider_results": [
+                {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False},
+                {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+            ]},
+        )
+        _enr_p.start()
+        self.addCleanup(_enr_p.stop)
         self.dept = Department.objects.create(code="CE", name="Computer Engineering")
         self.user_alice = User.objects.create_user(
             email="alice.sharma@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
@@ -3261,6 +3302,15 @@ class AuthorNameMatchingForSlotLinkingTests(TestCase):
     """Regression tests for honorific, middle-initial, and punctuation handling during slot linking."""
 
     def setUp(self):
+        _enr_p = patch(
+            "publications.metadata_enrichment.search_enrichment_candidates",
+            return_value={"search_mode": "query", "candidates": [], "warnings": [], "provider_results": [
+                {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False},
+                {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+            ]},
+        )
+        _enr_p.start()
+        self.addCleanup(_enr_p.stop)
         self.dept = Department.objects.create(code="CE", name="Computer Engineering")
         self.user_bhavika = User.objects.create_user(
             email="bhavika.gambhava@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
@@ -3774,6 +3824,15 @@ class Batch1AssociationLifecycleAndSuppressionTests(TestCase):
     """Comprehensive tests for Batch 1: Unclaim, Reject-release, Hide, Restore, and Rediscovery Suppression."""
 
     def setUp(self):
+        _enr_p = patch(
+            "publications.metadata_enrichment.search_enrichment_candidates",
+            return_value={"search_mode": "query", "candidates": [], "warnings": [], "provider_results": [
+                {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False},
+                {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+            ]},
+        )
+        _enr_p.start()
+        self.addCleanup(_enr_p.stop)
         self.dept = Department.objects.create(code="CE", name="Computer Engineering")
         self.user_a = User.objects.create_user(
             email="author.a@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
@@ -4058,19 +4117,28 @@ class Batch1AssociationLifecycleAndSuppressionTests(TestCase):
         for author in item["publication"]["authors"]:
             self.assertNotIn("unclaimed_faculty_ids", author)
 
-        # Faculty cannot modify unclaimed_faculty_ids or canonical metadata via publication PATCH (20)
+        # Faculty cannot modify unclaimed_faculty_ids via publication metadata PATCH (20)
         patch_res = self.client.patch(
             f"/api/v1/publications/{self.pub.id}/",
             {"unclaimed_faculty_ids": []},
             format="json",
         )
-        self.assertEqual(patch_res.status_code, 403)
+        self.assertEqual(patch_res.status_code, 400)
 
 
 class Batch1ConcurrencyTests(TransactionTestCase):
     """Transaction-aware concurrency tests for unclaim + claim locking."""
 
     def setUp(self):
+        _enr_p = patch(
+            "publications.metadata_enrichment.search_enrichment_candidates",
+            return_value={"search_mode": "query", "candidates": [], "warnings": [], "provider_results": [
+                {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False},
+                {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+            ]},
+        )
+        _enr_p.start()
+        self.addCleanup(_enr_p.stop)
         self.dept = Department.objects.create(code="CE", name="Computer Engineering")
         self.user_x = User.objects.create_user(
             email="conc.x@ddu.ac.in", password="Password123!", role=UserRole.FACULTY
@@ -4370,6 +4438,15 @@ class Batch1FollowupConcurrencyTests(TransactionTestCase):
     """Concurrency test for simultaneous re-add and manual claim on the same slot."""
 
     def setUp(self):
+        _enr_p = patch(
+            "publications.metadata_enrichment.search_enrichment_candidates",
+            return_value={"search_mode": "query", "candidates": [], "warnings": [], "provider_results": [
+                {"provider": "CROSSREF", "outcome": "EMPTY", "retryable": False},
+                {"provider": "OPENALEX", "outcome": "EMPTY", "retryable": False},
+            ]},
+        )
+        _enr_p.start()
+        self.addCleanup(_enr_p.stop)
         self.dept = Department.objects.create(code="CE", name="Computer Engineering")
         self.user_a = User.objects.create_user(
             email="fuc.a@ddu.ac.in", password="Password123!", role=UserRole.FACULTY

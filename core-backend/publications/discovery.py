@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 from .services import (
     _get_constraint_name,
     _unescape_text_entities,
+    normalize_abstract_text,
     normalize_doi,
     normalize_title,
 )
@@ -288,7 +289,7 @@ def parse_bibtex_entries(bibtex_text: str) -> list[dict[str, Any]]:
         if raw_url and paper_url is None:
             errors.append("Invalid URL format in 'url' field.")
 
-        abstract = _clean_bibtex_text(entry.get("abstract"))
+        abstract = normalize_abstract_text(_clean_bibtex_text(entry.get("abstract")))
         keywords = _parse_keywords(entry.get("keywords"))
         author_names = _split_bibtex_authors(entry.get("author", ""))
         authors = [
@@ -415,11 +416,7 @@ def parse_structured_records(records: list[Any]) -> list[dict[str, Any]]:
             source_url = source_url.strip()
 
         abstract = raw.get("abstract")
-        abstract = (
-            _WHITESPACE_RE.sub(" ", abstract).strip() or None
-            if isinstance(abstract, str)
-            else None
-        )
+        abstract = normalize_abstract_text(raw.get("abstract"))
         keywords = _parse_keywords(raw.get("keywords"))
 
         authors: list[dict[str, Any]] = []
@@ -2394,19 +2391,59 @@ _PLAUSIBLE_ENRICHMENT_TIERS = frozenset(
 )
 
 
+def _parse_iso_date_str(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        return datetime.date.fromisoformat(raw[:10]).isoformat()
+    except ValueError:
+        return None
+
+
+def _clean_keywords_list(raw_keywords: Any) -> list[str]:
+    if not isinstance(raw_keywords, (list, tuple)):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_keywords:
+        if not isinstance(item, str):
+            continue
+        token = _WHITESPACE_RE.sub(" ", item).strip()
+        if not token:
+            continue
+        key = token.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(token)
+    return cleaned
+
+
 def _get_missing_enrichment_fields(record: dict[str, Any] | None) -> list[str]:
     """Return genuinely missing or invalid enrichable bibliographic field names."""
     if not isinstance(record, dict):
         return []
     missing: list[str] = []
+    if not normalize_abstract_text(record.get("abstract")):
+        missing.append("abstract")
     if not normalize_doi(record.get("doi")):
         missing.append("doi")
     if _parse_positive_year(record.get("publication_year")) is None:
         missing.append("publication_year")
+    if not _parse_iso_date_str(record.get("publication_date")):
+        missing.append("publication_date")
     if not (isinstance(record.get("venue_name"), str) and record["venue_name"].strip()):
         missing.append("venue_name")
+    raw_vt = record.get("venue_type")
+    if not (isinstance(raw_vt, str) and raw_vt in VenueType.values):
+        missing.append("venue_type")
     if not (isinstance(record.get("publisher"), str) and record["publisher"].strip()):
         missing.append("publisher")
+    if not _clean_keywords_list(record.get("keywords")):
+        missing.append("keywords")
     if not (isinstance(record.get("paper_url"), str) and _is_valid_url(record["paper_url"].strip())):
         missing.append("paper_url")
     if not (isinstance(record.get("source_url"), str) and _is_valid_url(record["source_url"].strip())):
@@ -2514,7 +2551,11 @@ def _extract_fillable_fields(
     fillable: dict[str, Any] = {}
     for field in missing_fields:
         raw_val = candidate.get(field)
-        if field == "doi":
+        if field == "abstract":
+            cleaned_abs = normalize_abstract_text(raw_val)
+            if cleaned_abs:
+                fillable["abstract"] = cleaned_abs
+        elif field == "doi":
             norm_doi_val = normalize_doi(raw_val)
             if norm_doi_val:
                 fillable["doi"] = norm_doi_val
@@ -2522,6 +2563,17 @@ def _extract_fillable_fields(
             yr = _parse_positive_year(raw_val)
             if yr is not None:
                 fillable["publication_year"] = yr
+        elif field == "publication_date":
+            iso_date = _parse_iso_date_str(raw_val)
+            if iso_date:
+                fillable["publication_date"] = iso_date
+        elif field == "venue_type":
+            if isinstance(raw_val, str) and raw_val in VenueType.values:
+                fillable["venue_type"] = raw_val
+        elif field == "keywords":
+            cleaned_kw = _clean_keywords_list(raw_val)
+            if cleaned_kw:
+                fillable["keywords"] = cleaned_kw
         elif field in ("venue_name", "publisher"):
             if isinstance(raw_val, str) and raw_val.strip():
                 fillable[field] = _WHITESPACE_RE.sub(" ", raw_val).strip()
@@ -2627,9 +2679,13 @@ def _evaluate_candidates_with_diagnostics(
                 "candidate": {
                     "title": cand.get("title"),
                     "doi": cand.get("doi"),
+                    "abstract": normalize_abstract_text(cand.get("abstract")),
                     "publication_year": cand.get("publication_year"),
+                    "publication_date": _parse_iso_date_str(cand.get("publication_date")),
                     "venue_name": cand.get("venue_name"),
+                    "venue_type": cand.get("venue_type"),
                     "publisher": cand.get("publisher"),
+                    "keywords": _clean_keywords_list(cand.get("keywords")),
                     "paper_url": cand.get("paper_url"),
                     "source_url": cand.get("source_url"),
                     "metadata_source": prov,

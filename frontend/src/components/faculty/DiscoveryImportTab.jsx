@@ -44,10 +44,14 @@ function computeMergedEnrichStatus(suggestions, providerResults) {
 }
 
 const ENRICHABLE_FIELD_LABELS = {
+  abstract: "Abstract",
   doi: "DOI",
   publication_year: "Year",
+  publication_date: "Publication Date",
   venue_name: "Venue",
+  venue_type: "Venue Type",
   publisher: "Publisher",
+  keywords: "Keywords",
   paper_url: "Paper URL",
   source_url: "Source URL",
 };
@@ -555,8 +559,14 @@ export default function DiscoveryImportTab({ onImported }) {
         const isMissing =
           field === "publication_year"
             ? !parseValidYear(cur)
+            : field === "keywords"
+            ? !Array.isArray(cur) || cur.length === 0
             : cur === null || cur === undefined || !String(cur).trim();
-        if (isMissing && val !== null && val !== undefined && String(val).trim() !== "") {
+        const hasValidIncoming =
+          field === "keywords"
+            ? Array.isArray(val) && val.length > 0
+            : val !== null && val !== undefined && String(val).trim() !== "";
+        if (isMissing && hasValidIncoming) {
           if (field === "publication_year") {
             if (!parseValidYear(val)) continue;
             providerYearApplied = true;
@@ -2095,7 +2105,15 @@ export default function DiscoveryImportTab({ onImported }) {
                                   Will fill:{" "}
                                   <strong>
                                     {sug.fields_to_fill
-                                      .map((f) => `${ENRICHABLE_FIELD_LABELS[f] || f}: ${sug.fillable_fields[f]}`)
+                                      .map((f) => {
+                                        const rawVal = sug.fillable_fields[f];
+                                        const formatted = Array.isArray(rawVal)
+                                          ? rawVal.join(", ")
+                                          : typeof rawVal === "string" && f === "abstract" && rawVal.length > 160
+                                          ? `${rawVal.slice(0, 160)}...`
+                                          : rawVal;
+                                        return `${ENRICHABLE_FIELD_LABELS[f] || f}: ${formatted}`;
+                                      })
                                       .join(" • ")}
                                   </strong>
                                 </div>
