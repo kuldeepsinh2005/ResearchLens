@@ -306,7 +306,6 @@ export default function MyPublicationsTab() {
             { value: "", label: "All" },
             { value: "PENDING", label: "Pending Co-author Requests" },
             { value: "APPROVED", label: "Approved" },
-            { value: "REJECTED", label: "Legacy Rejected" },
             { value: "DISMISSED", label: "Rejected & Unclaimed" },
           ].map((opt) => (
             <button
