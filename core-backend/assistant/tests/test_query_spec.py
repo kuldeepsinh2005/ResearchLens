@@ -1004,3 +1004,150 @@ class TestQuerySpecPolishDB(TestCase):
         self.assertEqual(ok_out.status, ObservationStatus.OK)
         self.assertEqual(ok_out.provenance.notes, ())
         self.assertEqual(ok_out.scalar_value, 2)
+
+    def test_p1a_coauthor_min_max_count_semantics_and_validation(self):
+        from assistant.runtime_types import ExecutionContext
+
+        scope = CallerScope(mode="PUBLIC")
+        User = get_user_model()
+        u3 = User.objects.create_user(email="p1a_c@ddu.ac.in", password="pw", role="FACULTY", is_active=True)
+        u4 = User.objects.create_user(email="p1a_d@ddu.ac.in", password="pw", role="FACULTY", is_active=True)
+        fac_c = FacultyProfile.objects.create(user=u3, department=self.dept, full_name="Prof. Carol Patel", designation="Professor", is_active=True)
+        fac_d = FacultyProfile.objects.create(user=u4, department=self.dept, full_name="Prof. Dave Shah", designation="Assistant Professor", is_active=True)
+
+        # Partners of self.fac1:
+        # - self.fac2: raw_count=3 (2 APPROVED + 1 PENDING), approved_count=2
+        # - fac_c: raw_count=3 (1 APPROVED + 2 PENDING), approved_count=1
+        # - fac_d: raw_count=2 (2 APPROVED), approved_count=2
+        # - "External Author": raw_count=2 (faculty=NULL), approved_count=0
+        # - "Solo External": raw_count=1 (faculty=NULL), approved_count=0
+        p1 = Publication.objects.create(title="P1", publication_year=2025, venue_type="JOURNAL")
+        p2 = Publication.objects.create(title="P2", publication_year=2025, venue_type="JOURNAL")
+        p3 = Publication.objects.create(title="P3", publication_year=2026, venue_type="CONFERENCE")
+        p4 = Publication.objects.create(title="P4", publication_year=2026, venue_type="CONFERENCE")
+        p5 = Publication.objects.create(title="P5", publication_year=2026, venue_type="JOURNAL")
+
+        for pub in (p1, p2, p3, p4, p5):
+            PublicationAuthor.objects.create(publication=pub, faculty=self.fac1, author_name=self.fac1.full_name, author_position=1, approval_status=ApprovalStatus.APPROVED)
+
+        # fac2: p1 APPROVED, p2 APPROVED, p3 PENDING -> raw=3, approved=2
+        PublicationAuthor.objects.create(publication=p1, faculty=self.fac2, author_name=self.fac2.full_name, author_position=2, approval_status=ApprovalStatus.APPROVED)
+        PublicationAuthor.objects.create(publication=p2, faculty=self.fac2, author_name=self.fac2.full_name, author_position=2, approval_status=ApprovalStatus.APPROVED)
+        PublicationAuthor.objects.create(publication=p3, faculty=self.fac2, author_name=self.fac2.full_name, author_position=2, approval_status=ApprovalStatus.PENDING)
+
+        # fac_c: p1 APPROVED, p2 PENDING, p4 PENDING -> raw=3, approved=1
+        PublicationAuthor.objects.create(publication=p1, faculty=fac_c, author_name=fac_c.full_name, author_position=3, approval_status=ApprovalStatus.APPROVED)
+        PublicationAuthor.objects.create(publication=p2, faculty=fac_c, author_name=fac_c.full_name, author_position=3, approval_status=ApprovalStatus.PENDING)
+        PublicationAuthor.objects.create(publication=p4, faculty=fac_c, author_name=fac_c.full_name, author_position=2, approval_status=ApprovalStatus.PENDING)
+
+        # fac_d: p3 APPROVED, p4 APPROVED -> raw=2, approved=2
+        PublicationAuthor.objects.create(publication=p3, faculty=fac_d, author_name=fac_d.full_name, author_position=3, approval_status=ApprovalStatus.APPROVED)
+        PublicationAuthor.objects.create(publication=p4, faculty=fac_d, author_name=fac_d.full_name, author_position=3, approval_status=ApprovalStatus.APPROVED)
+
+        # External authors (NULL faculty / approval_status)
+        PublicationAuthor.objects.create(publication=p1, faculty=None, author_name="External Author", author_position=4, approval_status=None)
+        PublicationAuthor.objects.create(publication=p5, faculty=None, author_name="External Author", author_position=2, approval_status=None)
+        PublicationAuthor.objects.create(publication=p5, faculty=None, author_name="Solo External", author_position=3, approval_status=None)
+
+        b_fac1 = TrustedResolutionBinding("FacultyProfile", str(self.fac1.id), ResolutionOutcome.EXACT, scope, self.fac1.full_name)
+
+        # 1. coauthored_with + min_count=2 filters strictly on approved_count >= 2
+        spec_min2 = _empty_spec(
+            intent="relationship",
+            target_entity="FacultyProfile",
+            subject_entities=[{"entity": "FacultyProfile", "query": self.fac1.full_name}],
+            relationship="coauthored_with",
+            min_count=2,
+        )
+        cp_min2 = compile_plan(compile_query_spec_to_plan(spec_min2, trusted_bindings=(b_fac1,), caller_scope=scope), caller_scope=scope)
+        obs_min2 = execute_plan(cp_min2, context=ExecutionContext(caller_scope=scope))
+        self.assertEqual(obs_min2.status, ObservationStatus.OK)
+        self.assertEqual([r["id"] for r in obs_min2.final_result.rows], [str(self.fac2.id), str(fac_d.id)])
+        self.assertEqual(obs_min2.final_result.total_count, 2)
+        self.assertFalse(obs_min2.final_result.provenance.truncated)
+        self.assertIn("count_basis=approved_count", obs_min2.final_result.provenance.notes)
+        self.assertIn("min_count=2", obs_min2.final_result.provenance.notes)
+
+        # 2. coauthored_with + max_count=1 filters strictly on approved_count <= 1 (keeps only fac_c)
+        spec_max1 = _empty_spec(
+            intent="relationship",
+            target_entity="FacultyProfile",
+            subject_entities=[{"entity": "FacultyProfile", "query": self.fac1.full_name}],
+            relationship="coauthored_with",
+            max_count=1,
+        )
+        cp_max1 = compile_plan(compile_query_spec_to_plan(spec_max1, trusted_bindings=(b_fac1,), caller_scope=scope), caller_scope=scope)
+        obs_max1 = execute_plan(cp_max1, context=ExecutionContext(caller_scope=scope))
+        self.assertEqual({r["id"] for r in obs_max1.final_result.rows}, {str(fac_c.id)})
+        self.assertIn("max_count=1", obs_max1.final_result.provenance.notes)
+
+        # 3. Truncation & lower-bound provenance preservation under bounded accumulator (max_intermediate_records=1)
+        obs_cap1 = execute_plan(cp_min2, context=ExecutionContext(caller_scope=scope, max_intermediate_records=1))
+        self.assertEqual(obs_cap1.status, ObservationStatus.PARTIAL_DATA)
+        self.assertEqual(len(obs_cap1.final_result.rows), 1)
+        self.assertEqual(obs_cap1.final_result.total_count, 1)
+        self.assertTrue(obs_cap1.final_result.provenance.truncated)
+        self.assertIn("intermediate_partner_budget_exceeded", obs_cap1.final_result.provenance.notes)
+        self.assertIn("scan_incomplete", obs_cap1.final_result.provenance.notes)
+        self.assertIn("total_count_is_lower_bound", obs_cap1.final_result.provenance.notes)
+        self.assertIn("count_basis=approved_count", obs_cap1.final_result.provenance.notes)
+        self.assertIn("min_count=2", obs_cap1.final_result.provenance.notes)
+
+        # 4. coauthored_with_listed + min_count=2 filters strictly on raw_count >= 2 (includes fac_c raw=3 & External Author raw=2, excludes Solo External raw=1)
+        spec_listed_min2 = _empty_spec(
+            intent="relationship",
+            target_entity="PublicationAuthor",
+            subject_entities=[{"entity": "FacultyProfile", "query": self.fac1.full_name}],
+            relationship="coauthored_with_listed",
+            min_count=2,
+        )
+        cp_listed = compile_plan(compile_query_spec_to_plan(spec_listed_min2, trusted_bindings=(b_fac1,), caller_scope=scope), caller_scope=scope)
+        obs_listed = execute_plan(cp_listed, context=ExecutionContext(caller_scope=scope))
+        names_listed = {r["PublicationAuthor.author_name"] for r in obs_listed.final_result.rows}
+        self.assertEqual(names_listed, {self.fac2.full_name, fac_c.full_name, fac_d.full_name, "External Author"})
+        self.assertNotIn("Solo External", names_listed)
+        self.assertIn("count_basis=raw_count", obs_listed.final_result.provenance.notes)
+
+        # 5. coauthored_with_listed + max_count=1 keeps only Solo External (raw=1)
+        spec_listed_max1 = _empty_spec(
+            intent="relationship",
+            target_entity="PublicationAuthor",
+            subject_entities=[{"entity": "FacultyProfile", "query": self.fac1.full_name}],
+            relationship="coauthored_with_listed",
+            max_count=1,
+        )
+        cp_listed_max = compile_plan(compile_query_spec_to_plan(spec_listed_max1, trusted_bindings=(b_fac1,), caller_scope=scope), caller_scope=scope)
+        obs_listed_max = execute_plan(cp_listed_max, context=ExecutionContext(caller_scope=scope))
+        self.assertEqual({r["PublicationAuthor.author_name"] for r in obs_listed_max.final_result.rows}, {"Solo External"})
+
+        # 6. Validation guards fail closed in both QuerySpec and direct QA-2 compile_plan()
+        for label, bad_spec in (
+            ("neg_min", _empty_spec(intent="relationship", target_entity="FacultyProfile", subject_entities=[{"entity": "FacultyProfile", "query": self.fac1.full_name}], relationship="coauthored_with", min_count=-1)),
+            ("neg_max", _empty_spec(intent="relationship", target_entity="FacultyProfile", subject_entities=[{"entity": "FacultyProfile", "query": self.fac1.full_name}], relationship="coauthored_with", max_count=-1)),
+            ("min_gt_max", _empty_spec(intent="relationship", target_entity="FacultyProfile", subject_entities=[{"entity": "FacultyProfile", "query": self.fac1.full_name}], relationship="coauthored_with", min_count=3, max_count=1)),
+            ("bool_min", _empty_spec(intent="relationship", target_entity="FacultyProfile", subject_entities=[{"entity": "FacultyProfile", "query": self.fac1.full_name}], relationship="coauthored_with", min_count=True)),
+            ("non_collab_rel", _empty_spec(intent="list", target_entity="Publication", subject_entities=[{"entity": "FacultyProfile", "query": self.fac1.full_name}], relationship="approved_faculty", min_count=2)),
+            ("no_rel", _empty_spec(intent="list", target_entity="Publication", min_count=2)),
+        ):
+            with self.assertRaises(QueryPlanValidationError, msg=label):
+                compile_query_spec_to_plan(bad_spec, trusted_bindings=(b_fac1,), caller_scope=scope)
+
+        for label, bad_args in (
+            ("qa2_non_collab", {"relationship": "approved_faculty", "direction": "reverse", "depth": 1, "min_count": 2}),
+            ("qa2_min_gt_max", {"relationship": "coauthored_with", "direction": "symmetric", "depth": 1, "min_count": 3, "max_count": 2}),
+            ("qa2_neg_min", {"relationship": "coauthored_with", "direction": "symmetric", "depth": 1, "min_count": -1}),
+            ("qa2_bool_max", {"relationship": "coauthored_with", "direction": "symmetric", "depth": 1, "max_count": True}),
+        ):
+            with self.assertRaises(QueryPlanValidationError, msg=label):
+                compile_plan(
+                    {
+                        "plan_id": "bad_trav",
+                        "domain_state": DomainState.IN_DOMAIN_ANSWERABLE.value,
+                        "output_node_id": "n2",
+                        "nodes": [
+                            {"id": "n1", "op": "scan", "inputs": [], "output_type": "EntitySet", "args": {"entity": "FacultyProfile"}},
+                            {"id": "n2", "op": "traverse", "inputs": ["n1"], "output_type": "RelationshipSet", "args": bad_args},
+                        ],
+                    },
+                    caller_scope=scope,
+                )

@@ -61,6 +61,8 @@ PLANNER_JSON_SCHEMA: dict[str, Any] = {
                             "relationship": {"type": ["string", "null"]},
                             "direction": {"type": ["string", "null"]},
                             "depth": {"type": ["integer", "null"]},
+                            "min_count": {"type": ["integer", "null"]},
+                            "max_count": {"type": ["integer", "null"]},
                             "author_role": {"type": ["string", "null"]},
                             "topic_match_basis": {"type": ["string", "null"]},
                             "association_scope": {"type": ["string", "null"]},

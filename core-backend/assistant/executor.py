@@ -1039,6 +1039,8 @@ def _execute_node(
         direction = args.get("direction") or rel.direction
         depth = args.get("depth") or 1
         author_role = args.get("author_role")
+        min_count = args.get("min_count")
+        max_count = args.get("max_count")
 
         expected_src = rel.target_entity if direction == "reverse" else rel.source_entity
         with read_only_timeout_block(ctx.db_statement_timeout_ms):
@@ -1049,6 +1051,8 @@ def _execute_node(
                     direction=direction,
                     depth=depth,
                     author_role=author_role,
+                    min_count=min_count,
+                    max_count=max_count,
                     max_intermediate=ctx.max_intermediate_records,
                 )
             else:
@@ -1064,6 +1068,8 @@ def _execute_node(
                     direction=direction,
                     depth=depth,
                     author_role=author_role,
+                    min_count=min_count,
+                    max_count=max_count,
                     max_intermediate=ctx.max_intermediate_records,
                 )
 

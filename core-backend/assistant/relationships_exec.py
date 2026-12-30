@@ -282,6 +282,14 @@ class TraversalOutput:
     scan_incomplete: bool = False
 
 
+def _passes_count_bounds(count_val: int, min_count: int | None, max_count: int | None) -> bool:
+    if min_count is not None and count_val < min_count:
+        return False
+    if max_count is not None and count_val > max_count:
+        return False
+    return True
+
+
 def execute_traverse_relationship(
     rel: RelationshipSpec,
     *,
@@ -290,6 +298,8 @@ def execute_traverse_relationship(
     direction: str,
     depth: int = 1,
     author_role: str | None = None,
+    min_count: int | None = None,
+    max_count: int | None = None,
     max_intermediate: int = 500,
     max_scanned_pubs: int | None = None,
 ) -> TraversalOutput:
@@ -878,11 +888,14 @@ def execute_traverse_relationship(
         # Bounded top-K final result collector (never builds an unbounded out_rows list).
         # Appending monotonic `topk.total` as the final key element preserves exact stable
         # insertion-order tie-breaking and prevents heapq from comparing row dicts.
+        # Apply min_count/max_count strictly on `approved_count` BEFORE ranking/limiting.
         topk = _BoundedTopK(max_intermediate)
         for sfid in source_fids:
             hop1 = hop1_filtered[sfid]
             unfiltered_hop1_fids = hop1_all_meta[sfid] if depth >= 2 else hop1
             for pfid, stats in sorted(hop1.items()):
+                if not _passes_count_bounds(stats["approved_count"], min_count, max_count):
+                    continue
                 prof = active_faculty_map[pfid]
                 sort_key = (
                     1,
@@ -917,6 +930,8 @@ def execute_traverse_relationship(
                         if pfid == sfid or pfid in hop1 or pfid in seen_hop2 or pfid in unfiltered_hop1_fids:
                             continue
                         seen_hop2.add(pfid)
+                        if not _passes_count_bounds(stats["approved_count"], min_count, max_count):
+                            continue
                         prof = active_faculty_map[pfid]
                         sort_key = (
                             2,
@@ -953,6 +968,12 @@ def execute_traverse_relationship(
         partner_budget_exceeded = hop1_filtered_overflow or hop1_all_overflow or hop2_overflow
         incomplete = bool(scan_state["incomplete"]) or partner_budget_exceeded
         notes = ["ddu_faculty_only", "raw_and_approved_reported_separately", "hop2_approved_edges_only"]
+        if min_count is not None or max_count is not None:
+            notes.append("count_basis=approved_count")
+            if min_count is not None:
+                notes.append(f"min_count={min_count}")
+            if max_count is not None:
+                notes.append(f"max_count={max_count}")
         if shared_ids_capped:
             notes.append("shared_pub_ids_capped")
         if hop2_skipped_incomplete_hop1:
@@ -1202,6 +1223,7 @@ def execute_traverse_relationship(
         # Bounded top-K final result collector (never builds an unbounded out_rows list).
         # Appending monotonic `topk.total` as the final key element preserves exact stable
         # insertion-order tie-breaking and prevents heapq from comparing row dicts.
+        # Apply min_count/max_count strictly on `raw_count` BEFORE ranking/limiting.
         topk = _BoundedTopK(max_intermediate)
         ambiguous_seen = False
 
@@ -1209,6 +1231,8 @@ def execute_traverse_relationship(
             hop1_partners = hop1_partners_by_seed[sfid]
             unfiltered_hop1_pkeys = unfiltered_hop1_pkeys_by_seed[sfid] if depth >= 2 else hop1_partners
             for pkey, entry in sorted(hop1_partners.items()):
+                if not _passes_count_bounds(entry["raw_count"], min_count, max_count):
+                    continue
                 if entry["is_ambiguous_external"] or entry["is_ambiguous_faculty_match"]:
                     ambiguous_seen = True
                 sort_key = (
@@ -1255,6 +1279,9 @@ def execute_traverse_relationship(
                         ):
                             continue
                         seen_hop2_pkeys.add(pkey)
+                        # Hop-2 rows expose raw_count=0 (approved-only indirect edges).
+                        if not _passes_count_bounds(0, min_count, max_count):
+                            continue
                         sort_key = (
                             2,
                             -entry["approved_count"],
@@ -1303,6 +1330,12 @@ def execute_traverse_relationship(
             "external_authors_approved_count_zero",
             "hop2_approved_edges_only",
         ]
+        if min_count is not None or max_count is not None:
+            notes.append("count_basis=raw_count")
+            if min_count is not None:
+                notes.append(f"min_count={min_count}")
+            if max_count is not None:
+                notes.append(f"max_count={max_count}")
         if ambiguous_seen:
             notes.append("ambiguous_names_kept_separate")
         if shared_ids_capped:

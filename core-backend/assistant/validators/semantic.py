@@ -757,6 +757,22 @@ def validate_semantic(
                 arole = args.get("author_role")
                 if arole is not None and arole not in _AUTHOR_ROLES:
                     errors.append(f"Node '{nid}' (traverse): invalid author_role {arole!r}.")
+                min_c = args.get("min_count")
+                max_c = args.get("max_count")
+                if min_c is not None or max_c is not None:
+                    if rel.name not in {"coauthored_with", "coauthored_with_listed"}:
+                        errors.append(
+                            f"Node '{nid}' (traverse): min_count/max_count are only allowed on "
+                            "'coauthored_with' or 'coauthored_with_listed'."
+                        )
+                    if min_c is not None and min_c < 0:
+                        errors.append(f"Node '{nid}' (traverse): min_count must be >= 0 (got {min_c}).")
+                    if max_c is not None and max_c < 0:
+                        errors.append(f"Node '{nid}' (traverse): max_count must be >= 0 (got {max_c}).")
+                    if min_c is not None and max_c is not None and min_c > max_c:
+                        errors.append(
+                            f"Node '{nid}' (traverse): min_count ({min_c}) cannot exceed max_count ({max_c})."
+                        )
 
         elif op == OperationType.JOIN:
             rel_name = args.get("relationship")

@@ -25,7 +25,7 @@ OP_ALLOWED_ARG_KEYS: dict[OperationType, frozenset[str]] = {
     OperationType.RESOLVE_ENTITY: frozenset({"entity", "query"}),
     OperationType.SEARCH: frozenset({"entity", "query", "search_mode", "topic_match_basis", "match_quality"}),
     OperationType.FILTER: frozenset({"field", "predicate_op", "value", "relative_amount", "relative_unit", "relative_direction"}),
-    OperationType.TRAVERSE: frozenset({"relationship", "direction", "depth", "author_role"}),
+    OperationType.TRAVERSE: frozenset({"relationship", "direction", "depth", "author_role", "min_count", "max_count"}),
     OperationType.JOIN: frozenset({"relationship", "join_mode", "direction"}),
     OperationType.PROJECT: frozenset({"fields"}),
     OperationType.DISTINCT: frozenset({"fields"}),
@@ -42,7 +42,7 @@ OP_ALLOWED_ARG_KEYS: dict[OperationType, frozenset[str]] = {
     OperationType.EXPLAIN_RESULT: frozenset({"explain_target"}),
 }
 
-_INT_ARGS = frozenset({"depth", "requested_k", "limit", "relative_amount"})
+_INT_ARGS = frozenset({"depth", "requested_k", "limit", "relative_amount", "min_count", "max_count"})
 _BOOL_ARGS = frozenset({"include_zero_entities", "include_ties", "descending"})
 _NUM_ARGS = frozenset({"constant"})
 _STR_LIST_ARGS = frozenset({"group_by", "fields"})

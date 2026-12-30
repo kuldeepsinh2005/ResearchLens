@@ -898,6 +898,20 @@ def compile_query_spec_to_plan(
     if rel_name and rel_spec is None:
         raise QueryPlanValidationError([f"Unregistered relationship {rel_name!r}."])
 
+    raw_min_count = spec.get("min_count")
+    raw_max_count = spec.get("max_count")
+    if raw_min_count is not None or raw_max_count is not None:
+        if raw_min_count is not None and (not isinstance(raw_min_count, int) or isinstance(raw_min_count, bool) or raw_min_count < 0):
+            raise QueryPlanValidationError([f"min_count must be a non-negative integer, got {raw_min_count!r}."])
+        if raw_max_count is not None and (not isinstance(raw_max_count, int) or isinstance(raw_max_count, bool) or raw_max_count < 0):
+            raise QueryPlanValidationError([f"max_count must be a non-negative integer, got {raw_max_count!r}."])
+        if raw_min_count is not None and raw_max_count is not None and raw_min_count > raw_max_count:
+            raise QueryPlanValidationError([f"min_count ({raw_min_count}) cannot exceed max_count ({raw_max_count})."])
+        if rel_spec is None or rel_spec.name not in {"coauthored_with", "coauthored_with_listed"}:
+            raise QueryPlanValidationError(
+                ["min_count/max_count thresholds are only supported with 'coauthored_with' or 'coauthored_with_listed' relationships."]
+            )
+
     if target_entity is not None and not get_entity(target_entity):
         raise QueryPlanValidationError([f"Disallowed target_entity {target_entity!r}."])
 
@@ -1352,9 +1366,11 @@ def compile_query_spec_to_plan(
             }
             if spec.get("author_role") in {r.value for r in AuthorRole}:
                 trav_kwargs["author_role"] = spec["author_role"]
+            if raw_min_count is not None:
+                trav_kwargs["min_count"] = raw_min_count
+            if raw_max_count is not None:
+                trav_kwargs["max_count"] = raw_max_count
             nodes.append(_make_node(n_trav, OperationType.TRAVERSE, [n_flt], "RelationshipSet", **trav_kwargs))
-            # Note: RelationshipSet rows carry raw_count / approved_count which are NOT FIELD_REGISTRY fields,
-            # so QA-2 forbids filter/having on them directly; evidence_builder exposes both counts cleanly.
             _validate_dag_budget(nodes)
             return {"plan_id": "qs_rel", "domain_state": ds_raw, "output_node_id": n_trav, "nodes": nodes}
 
