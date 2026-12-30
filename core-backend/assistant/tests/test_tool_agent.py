@@ -59,6 +59,8 @@ class TestNativeReActUnits(SimpleTestCase):
         self.assertNotIn("compare_year_a", by_name["search_publications"])
         self.assertNotIn("has_doi", by_name["find_collaborations"])
         self.assertNotIn("designation", by_name["search_publications"])
+        for tname, props in by_name.items():
+            self.assertIn("reason", props, msg=f"{tname} missing 1-line reason field")
 
     def test_followup_detection_and_anti_poisoning(self):
         self.assertFalse(_looks_like_followup("Which faculty member published the most papers in 2026?"))
@@ -157,6 +159,42 @@ class TestNativeReActUnits(SimpleTestCase):
             question="How many papers in 2026?",
         )
         self.assertEqual(st_bad, "fallback_deterministic")
+
+        # Row-attribution check catches blaming [P1] on a non-author (both direct and pronoun sentence).
+        p_book = _CitationBook()
+        p_book.add(entity_name="Publication", record_id="p1", label="Vision Diagnostics")
+        p_facts = {
+            "tool": "search_publications",
+            "subject_faculty": [],
+            "publications": [{"ref": "P1", "title": "Vision Diagnostics", "year": 2026, "approved_ddu_faculty": ["Prof. Beta K. Joshi"], "listed_authors": ["Beta Joshi"]}],
+        }
+        _, st_row, iss_row = _verify_tool_answer(
+            raw_answer="Dr. C. K. Bhensdadia heads CE. In 2026, they published [P1].",
+            all_facts=[p_facts], book=p_book, subject_faculty=[],
+            all_active_faculty_names=["Dr. C. K. Bhensdadia", "Prof. Beta K. Joshi"],
+            question="Who heads CE and what did they publish in 2026?",
+        )
+        self.assertEqual(st_row, "fallback_deterministic")
+        self.assertTrue(any(i["code"] == "row_attribution_mismatch" for i in iss_row))
+
+        # Metadata-polarity check catches denying missing DOIs when missing_doi > 0.
+        _, st_pol, iss_pol = _verify_tool_answer(
+            raw_answer="No — all papers from 2024 have a DOI; none are missing a DOI.",
+            all_facts=[{"tool": "get_stats_and_rankings", "metric": "missing_metadata", "total_publications": 11, "missing_doi": 3, "with_doi": 8}],
+            book=_CitationBook(), subject_faculty=[], all_active_faculty_names=all_facs,
+            question="Are there papers missing a DOI?",
+        )
+        self.assertEqual(st_pol, "fallback_deterministic")
+        self.assertTrue(any(i["code"] == "metadata_polarity_mismatch" for i in iss_pol))
+
+        # Pairwise year differences from pubs_by_year pass verified (e.g. 11 - 7 = 4, 11 - 2 = 9).
+        _, st_diff, iss_diff = _verify_tool_answer(
+            raw_answer="2024 had 11 papers, which is 4 more than 2025 (7) and 9 more than 2023 (2).",
+            all_facts=[{"tool": "get_stats_and_rankings", "metric": "pubs_by_year", "total_count": 20, "rows": [{"year": 2025, "count": 7}, {"year": 2024, "count": 11}, {"year": 2023, "count": 2}]}],
+            book=_CitationBook(), subject_faculty=[], all_active_faculty_names=all_facs,
+            question="Between 2023 and 2025, which year had more?",
+        )
+        self.assertEqual(st_diff, "verified", msg=iss_diff)
 
         # UI evidence unwraps multi-step ReAct payloads cleanly
         ev_multi = _build_ui_evidence({"steps": [{"metric": "pub_count", "unique_publication_count": 15}]}, "AggregateResult")
@@ -345,3 +383,34 @@ class TestNativeReActDBAndAPI(TestCase):
         self.assertEqual(d["verification_status"], "verified")
         self.assertEqual(len(d["data"]["rows"]), 2)
         self.assertEqual(d["evidence"]["result_type"], "RankedResult")
+
+    def test_similarity_uses_publication_embedding_centroids_and_summary_scope(self):
+        from publications.models import PublicationEmbedding
+        # Clear lexical overlap for fac_c's paper vs fac_a's paper, then give identical embeddings.
+        p_c_sem = Publication.objects.create(title="Neural Networks Research", publication_year=2025, venue_type="JOURNAL")
+        PublicationAuthor.objects.create(publication=p_c_sem, faculty=self.fac_c, author_name=self.fac_c.full_name, author_position=1, approval_status=ApprovalStatus.APPROVED)
+        vec = [1.0] + [0.0] * 383
+        PublicationEmbedding.objects.create(publication=self.p_ab_2025, embedding=vec, model_name="BAAI/bge-small-en-v1.5")
+        PublicationEmbedding.objects.create(publication=p_c_sem, embedding=vec, model_name="BAAI/bge-small-en-v1.5")
+
+        res = self._run_react(
+            "Find faculty similar to Gamma",
+            [
+                {"tool_calls": [_tc("find_similar_faculty", {"reason": "semantic peer search", "faculty_name": "Gamma"})]},
+                {"content": "Dr. Gamma P. Mehta [F1] shares high semantic similarity with Dr. Alpha M. Rao [F2] (1.0)."},
+            ],
+        )
+        self.assertEqual(res["body"]["status"], "ok")
+        self.assertIn("publication-embedding centroid similarity", res["body"]["data"]["basis"])
+        self.assertGreaterEqual(len(res["body"]["data"]["pairs"]), 1)
+        self.assertEqual(res["body"]["data"]["pairs"][0]["semantic_similarity"], 1.0)
+
+        res_pub = self._run_react(
+            "Papers in 2026?",
+            [
+                {"tool_calls": [_tc("search_publications", {"reason": "list 2026 papers", "year_from": 2026, "year_to": 2026})]},
+                {"content": "Found 3 publications in 2026 [P1] [P2] [P3]."},
+            ],
+        )
+        self.assertEqual(res_pub["body"]["data"]["scope_applied"]["years"], "2026..2026")
+        self.assertIn("Found 3 publication(s)", res_pub["body"]["data"]["summary"])
