@@ -38,6 +38,8 @@ services:
       NLP_SERVICE_URL: ${NLP_SERVICE_URL:-http://nlp:8001}
     volumes:
       - ./core-backend:/app
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "8000:8000"
     depends_on:
@@ -45,6 +47,12 @@ services:
         condition: service_healthy
       nlp:
         condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import json, sys, urllib.request; data = json.loads(urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/', timeout=3).read()); sys.exit(0 if data.get('status') == 'ok' else 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
 
   nlp:
     build: ./nlp-service
@@ -54,16 +62,17 @@ services:
       EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-384}
       MODEL_CACHE_DIR: ${MODEL_CACHE_DIR:-/models}
       EMBEDDING_LOAD_ON_STARTUP: ${EMBEDDING_LOAD_ON_STARTUP:-true}
-    ports:
-      - "8001:8001"
+    expose:
+      - "8001"
     volumes:
       - ./nlp-service:/app
       - nlp_model_cache:/models
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health/', timeout=2)\""]
-      interval: 10s
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health/ready/', timeout=3)\""]
+      interval: 15s
       timeout: 5s
       retries: 5
+      start_period: 60s
 
   frontend:
     build: ./frontend
@@ -76,7 +85,8 @@ services:
     ports:
       - "5173:5173"
     depends_on:
-      - backend
+      backend:
+        condition: service_started
 
 volumes:
   pgdata:
