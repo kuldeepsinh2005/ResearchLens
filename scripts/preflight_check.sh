@@ -17,6 +17,8 @@ COMPOSE_FILE="${COMPOSE_FILE:-${PROJECT_DIR}/docker-compose.prod.yml}"
 TLS_COMPOSE_FILE="${TLS_COMPOSE_FILE:-${PROJECT_DIR}/docker-compose.tls.yml}"
 CHECK_TLS=0
 CHECK_OLLAMA=0
+OLLAMA_HOST_URL="http://127.0.0.1:11434"
+OLLAMA_URL_EXPLICIT=0
 
 usage() {
     cat <<'EOF'
@@ -25,8 +27,10 @@ Usage: preflight_check.sh [options]
 Options:
   --env-file <PATH>   Path to production env file (default: <PROJECT_DIR>/.env.prod).
   --tls               Validate TLS overlay Compose config and cert/key files.
-  --check-ollama      Query GET $OLLAMA_BASE_URL/api/tags and verify configured models exist
+  --check-ollama      Query host-side GET <OLLAMA_URL>/api/tags and verify configured models exist
                       (never pulls models; omit for portal-only checks).
+  --ollama-url <URL>  Host-side URL for --check-ollama only (default: http://127.0.0.1:11434).
+                      Does not alter container-side OLLAMA_BASE_URL in ENV_FILE.
   -h, --help          Show this help text.
 EOF
 }
@@ -50,6 +54,18 @@ while [[ $# -gt 0 ]]; do
             CHECK_OLLAMA=1
             shift
             ;;
+        --ollama-url)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --ollama-url requires a non-empty URL." >&2; exit 2; }
+            OLLAMA_HOST_URL="$2"
+            OLLAMA_URL_EXPLICIT=1
+            shift 2
+            ;;
+        --ollama-url=*)
+            OLLAMA_HOST_URL="${1#--ollama-url=}"
+            [[ -n "$OLLAMA_HOST_URL" ]] || { echo "ERROR: --ollama-url requires a non-empty URL." >&2; exit 2; }
+            OLLAMA_URL_EXPLICIT=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -69,9 +85,34 @@ if [[ "$CHECK_TLS" -eq 1 ]]; then
     [[ -f "$TLS_COMPOSE_FILE" ]] || { echo "ERROR: TLS_COMPOSE_FILE not found: ${TLS_COMPOSE_FILE}" >&2; exit 2; }
 fi
 
+if [[ "$OLLAMA_URL_EXPLICIT" -eq 1 ]]; then
+    RL_OLLAMA_HOST_URL="$OLLAMA_HOST_URL" python3 - <<'PY' || exit 2
+import os, sys
+from urllib.parse import urlparse
+
+raw = os.environ["RL_OLLAMA_HOST_URL"].strip()
+if not raw or any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
+    print("ERROR: --ollama-url must be a valid HTTP(S) URL.", file=sys.stderr)
+    raise SystemExit(2)
+p = urlparse(raw)
+if p.scheme.lower() not in {"http", "https"} or not p.hostname:
+    print("ERROR: --ollama-url must use http:// or https:// with a valid hostname.", file=sys.stderr)
+    raise SystemExit(2)
+if p.username or p.password:
+    print("ERROR: --ollama-url must not contain embedded credentials.", file=sys.stderr)
+    raise SystemExit(2)
+try:
+    _ = p.port
+except ValueError:
+    print("ERROR: --ollama-url contains an invalid port.", file=sys.stderr)
+    raise SystemExit(2)
+PY
+fi
+
 RL_ENV_FILE="$ENV_FILE" \
 RL_CHECK_TLS="$CHECK_TLS" \
 RL_CHECK_OLLAMA="$CHECK_OLLAMA" \
+RL_OLLAMA_HOST_URL="$OLLAMA_HOST_URL" \
 python3 - <<'PY'
 import json
 import math
@@ -169,6 +210,9 @@ def check_url(name: str, raw: str, errors: list[str]) -> str | None:
     if p.scheme.lower() not in {"http", "https"} or not p.hostname:
         errors.append(f"{name} must use http:// or https:// with a valid hostname.")
         return None
+    if p.username or p.password:
+        errors.append(f"{name} must not contain embedded credentials.")
+        return None
     try:
         _ = p.port
     except ValueError:
@@ -252,9 +296,12 @@ if qa_threads < qa_conc + qa_wait + 2:
         f"QA_GUNICORN_THREADS ({qa_threads}) must be >= QA_MAX_CONCURRENT + QA_MAX_WAITING + 2 ({qa_conc + qa_wait + 2})."
     )
 
-# URL and explicit model configuration.
-ollama_url = check_url("OLLAMA_BASE_URL", env.get("OLLAMA_BASE_URL", "http://host.docker.internal:11434"), errors)
+# Container-side URL validation (always checked independently of --ollama-url).
+check_url("OLLAMA_BASE_URL", env.get("OLLAMA_BASE_URL", "http://host.docker.internal:11434"), errors)
 check_url("NLP_SERVICE_URL", env.get("NLP_SERVICE_URL", "http://nlp:8001"), errors)
+
+# Host-side Ollama URL used strictly by --check-ollama (defaults to http://127.0.0.1:11434).
+host_ollama_url = check_url("--ollama-url", os.environ["RL_OLLAMA_HOST_URL"], errors)
 
 answer_model = env.get("OLLAMA_ANSWER_MODEL", "qwen3:4b-instruct-2507-q4_K_M").strip()
 planner_model = env.get("QUERY_PLANNER_OLLAMA_MODEL", "qwen3:4b-instruct-2507-q4_K_M").strip()
@@ -271,14 +318,29 @@ if check_tls:
             errors.append(f"{var_name} must be set when running with --tls.")
             continue
         p = Path(p_raw)
-        if not p.is_file():
-            errors.append(f"{var_name} does not exist or is not a regular file: {p_raw}")
-        elif p.stat().st_size == 0:
+        try:
+            if not p.is_file():
+                errors.append(f"{var_name} does not exist or is not a regular file: {p_raw}")
+                continue
+            size = p.stat().st_size
+        except PermissionError:
+            errors.append(
+                f"{var_name} is inaccessible due to permissions: {p_raw}. "
+                "Run with sudo or as a user in the authorized group (e.g. root:101)."
+            )
+            continue
+        except OSError as exc:
+            errors.append(
+                f"{var_name} could not be inspected ({exc.strerror or type(exc).__name__}): {p_raw}. "
+                "Verify the path and permissions; sudo or authorized group access may be required."
+            )
+            continue
+        if size == 0:
             errors.append(f"{var_name} is empty: {p_raw}")
 
-# Optional read-only Ollama /api/tags verification (only when --check-ollama is passed).
-if check_ollama and ollama_url:
-    tags_url = f"{ollama_url}/api/tags"
+# Optional read-only host-side Ollama /api/tags verification (only when --check-ollama is passed).
+if check_ollama and host_ollama_url:
+    tags_url = f"{host_ollama_url}/api/tags"
     configured_models = list(dict.fromkeys([m for m in (answer_model, planner_model) if m]))
     try:
         req = urllib.request.Request(tags_url, method="GET", headers={"Accept": "application/json"})
@@ -289,7 +351,7 @@ if check_ollama and ollama_url:
                 data = json.loads(resp.read().decode("utf-8"))
                 models_raw = data.get("models")
                 if not isinstance(models_raw, list):
-                    errors.append("Ollama /api/tags returned an unexpected JSON shape (missing 'models' list).")
+                    errors.append(f"Ollama /api/tags at {tags_url} returned an unexpected JSON shape (missing 'models' list).")
                 else:
                     available = {
                         normalize_ollama_model(str(item.get("name") or item.get("model") or ""))
@@ -300,11 +362,11 @@ if check_ollama and ollama_url:
                     for model_name in configured_models:
                         if normalize_ollama_model(model_name) not in available:
                             errors.append(
-                                f"Configured Ollama model '{model_name}' is not installed at {ollama_url}. "
+                                f"Configured Ollama model '{model_name}' is not installed at {host_ollama_url}. "
                                 f"Pull it manually on the host with: ollama pull {model_name}"
                             )
                         else:
-                            print(f"OLLAMA_MODEL_OK: {model_name}")
+                            print(f"OLLAMA_MODEL_OK: {model_name} (checked at {host_ollama_url})")
     except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
         errors.append(
             f"Ollama is unreachable at {tags_url} ({type(exc).__name__}). "

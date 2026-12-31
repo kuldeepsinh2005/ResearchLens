@@ -24,11 +24,11 @@ The base `docker-compose.prod.yml` intentionally remains usable over HTTP withou
 cp .env.prod.example .env.prod
 ```
 
-2. Run the read-only preflight check before deploying (add `--tls` for LAN HTTPS and `--check-ollama` when verifying host Ollama models; never pulls models):
+2. Run the read-only preflight check before deploying (add `--tls` for LAN HTTPS and `--check-ollama` when verifying host Ollama models; never pulls models). On bare-metal Linux, `--check-ollama` defaults to `http://127.0.0.1:11434` (override via `--ollama-url URL`) without altering container-side `OLLAMA_BASE_URL`:
 
 ```bash
 ./scripts/preflight_check.sh --env-file .env.prod --tls
-./scripts/preflight_check.sh --env-file .env.prod --tls --check-ollama
+./scripts/preflight_check.sh --env-file .env.prod --tls --check-ollama --ollama-url http://127.0.0.1:11434
 ```
 
 3. Validate the resolved configuration:
@@ -165,7 +165,7 @@ openssl x509 -req -in /etc/researchlens/tls/server.csr \
 
 ### 5.2 Non-Root Nginx Certificate Permissions
 
-`nginxinc/nginx-unprivileged:1.27-alpine` runs as **`uid=101(nginx) gid=101(nginx)`** and binds unprivileged container ports `8080` (HTTP redirect + `/healthz`) and `8443` (HTTPS):
+`nginxinc/nginx-unprivileged:1.27-alpine` runs as **`uid=101(nginx) gid=101(nginx)`** and binds unprivileged container ports `8080` (HTTP redirect + `/healthz`) and `8443` (HTTPS, with `http2 off;` mitigating CVE-2026-123007 and CVE-2026-123633 until a patched `>= 1.30.7` stable or `>= 1.31.9` mainline unprivileged tag is published and verified):
 
 ```bash
 sudo chown root:101 /etc/researchlens/tls /etc/researchlens/tls/server.crt /etc/researchlens/tls/server.key
@@ -174,6 +174,25 @@ sudo chmod 0644 /etc/researchlens/tls/server.crt
 sudo chmod 0640 /etc/researchlens/tls/server.key
 sudo chmod 0600 /etc/researchlens/tls/ca.key
 ```
+
+Because `/etc/researchlens/tls` uses mode `0750` (`root:101`) and `server.key` uses mode `0640` (`root:101`), running `./scripts/preflight_check.sh --tls` as an ordinary user reports a clean permission error without a traceback; run it with `sudo` or as a user authorized to traverse/read those paths.
+
+### 5.2.1 Offline Image Transfer (No Internet on Target College PC)
+
+If the deployment PC has no internet access, pull/build the verified images on a connected machine and transfer them via archive files (do not introduce a new image registry or modify backup scripts):
+
+```bash
+# On a connected machine after building production images
+docker save -o researchlens-prod-images.tar \
+  researchlens-backend:prod \
+  pgvector/pgvector:pg16 \
+  nginxinc/nginx-unprivileged:1.27-alpine
+
+# Copy researchlens-prod-images.tar securely to the department PC, then load:
+docker load -i researchlens-prod-images.tar
+```
+
+Once a patched `nginxinc/nginx-unprivileged` tag (`>= 1.30.7` stable or `>= 1.31.9` mainline) is published, update `frontend/Dockerfile.prod`, rebuild with `docker compose build --pull frontend`, verify `nginx -v`, transfer the updated image if offline, and consider re-enabling `http2 on;`.
 
 ### 5.3 Install Internal CA Trust on Department Computers
 
