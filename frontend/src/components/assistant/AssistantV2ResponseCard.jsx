@@ -28,7 +28,7 @@ const V2_STATUS_STYLES = {
 const VERIFICATION_STYLES = {
   verified: "bg-emerald-50 text-emerald-700 border-emerald-200",
   partially_verified: "bg-amber-50 text-amber-800 border-amber-200",
-  fallback_deterministic: "bg-sky-50 text-sky-800 border-sky-200",
+  fallback_deterministic: "bg-rl-info-soft text-rl-info border-rl-info-border",
   not_applicable: "bg-slate-100 text-slate-600 border-slate-200",
 };
 
@@ -194,7 +194,7 @@ export default function AssistantV2ResponseCard({
   }
 
   return (
-    <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
+    <div className="rl-card border-l-4 border-l-rl-teal p-5 sm:p-6 space-y-4 min-w-0">
       <div>
         <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">Question</div>
         <div className="text-slate-900 font-medium mt-0.5">{question}</div>
@@ -267,8 +267,8 @@ export default function AssistantV2ResponseCard({
       )}
 
       {notices.length > 0 && (
-        <div className="rounded-md bg-sky-50 border border-sky-200 px-3 py-2 text-xs text-sky-900 space-y-1">
-          <div className="font-semibold uppercase tracking-wide text-[11px] text-sky-700">
+        <div className="rounded-md bg-rl-info-soft border border-rl-info-border px-3 py-2 text-xs text-rl-info space-y-1">
+          <div className="font-semibold uppercase tracking-wide text-[11px] text-rl-info">
             Completeness & Scope Notices
           </div>
           {notices.map((n, i) => (
@@ -457,7 +457,7 @@ export default function AssistantV2ResponseCard({
 
       {suggestions.length > 0 && (
         <div className="space-y-2 border-t border-slate-100 pt-3">
-          <div className="text-xs font-semibold text-sky-700 uppercase tracking-wide">
+          <div className="text-xs font-semibold text-rl-info uppercase tracking-wide">
             Optional semantic suggestions — not factual evidence
           </div>
           <p className="text-xs text-slate-500">
@@ -490,7 +490,7 @@ export default function AssistantV2ResponseCard({
               return (
                 <li
                   key={sug.id || sIdx}
-                  className="text-xs rounded-md border border-sky-200 bg-sky-50/50 px-3 py-2 flex items-center justify-between gap-2"
+                  className="text-xs rounded-md border border-rl-info-border bg-rl-info-soft/70 px-3 py-2 flex items-center justify-between gap-2"
                 >
                   <div>
                     {safeLink ? (
@@ -512,7 +512,7 @@ export default function AssistantV2ResponseCard({
                       Source
                     </a>
                   ) : (
-                    <span className="text-[11px] text-sky-700 shrink-0">Optional</span>
+                    <span className="text-[11px] text-rl-info shrink-0">Optional</span>
                   )}
                 </li>
               );

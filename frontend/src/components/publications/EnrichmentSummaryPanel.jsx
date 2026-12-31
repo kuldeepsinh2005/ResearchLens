@@ -36,8 +36,8 @@ const STATUS_META = {
   },
   AMBIGUOUS: {
     label: "Review Required — Ambiguous Match",
-    container: "border-orange-200 bg-orange-50 text-orange-900",
-    badge: "bg-orange-600 text-white",
+    container: "border-rl-amber-border bg-rl-amber-soft text-rl-amber-ink",
+    badge: "bg-rl-amber text-white",
   },
   PARTIAL_ERROR: {
     label: "Partial Provider Failure",
@@ -97,7 +97,7 @@ function ReviewCandidateCard({ candidateItem, onApproveFields, approving }) {
   };
 
   return (
-    <div className="rounded-md border border-orange-200 bg-white p-3 space-y-2.5 text-slate-800">
+    <div className="rounded-md border border-rl-amber-border bg-white p-3 space-y-2.5 text-slate-800">
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 font-semibold">
           {candidateItem.provider}

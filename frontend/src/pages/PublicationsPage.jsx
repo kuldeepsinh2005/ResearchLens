@@ -400,16 +400,16 @@ export default function PublicationsPage() {
           {pubData.results.map((pub) => (
             <article
               key={pub.id}
-              className="bg-white rounded-xl border border-slate-200 p-5 space-y-2 hover:border-indigo-300 transition-colors"
+              className="rl-card border-l-4 border-l-rl-teal/25 hover:border-l-rl-teal p-5 space-y-2 hover:border-rl-teal-border transition-all min-w-0"
             >
               <div className="flex items-start justify-between gap-3">
                 <Link
                   to={`/publications/${pub.id}`}
-                  className="text-base font-semibold text-slate-900 hover:text-indigo-600"
+                  className="font-display text-lg font-semibold text-rl-navy hover:text-rl-teal transition-colors break-words min-w-0"
                 >
                   {pub.title}
                 </Link>
-                <span className="shrink-0 px-2.5 py-0.5 rounded text-xs font-semibold bg-slate-100 text-slate-700">
+                <span className="shrink-0 px-2.5 py-0.5 rounded text-xs font-semibold bg-rl-surface-muted border border-rl-border text-rl-navy rl-tabular">
                   {pub.publication_year}
                 </span>
               </div>
@@ -424,7 +424,7 @@ export default function PublicationsPage() {
                   </span>
                 )}
                 {pub.publisher && <span>Publisher: {pub.publisher}</span>}
-                {pub.doi && <span>DOI: {pub.doi}</span>}
+                {pub.doi && <span className="break-all">DOI: {pub.doi}</span>}
                 {pub.paper_url && (
                   <a
                     href={pub.paper_url}

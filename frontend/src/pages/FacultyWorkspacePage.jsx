@@ -117,16 +117,16 @@ export default function FacultyWorkspacePage() {
         )}
       </div>
 
-      <div className="border-b border-slate-200 flex flex-wrap gap-2">
+      <div className="border-b border-rl-border flex flex-wrap gap-1.5">
         {tabs.map((tab) => (
           <button
             key={tab.id}
             type="button"
             onClick={() => setActiveTab(tab.id)}
-            className={`px-4 py-2.5 text-sm font-medium border-b-2 transition-colors ${
+            className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors rounded-t-md ${
               activeTab === tab.id
-                ? "border-indigo-600 text-indigo-600"
-                : "border-transparent text-slate-600 hover:text-slate-900"
+                ? "border-rl-teal text-rl-teal bg-rl-teal-soft/50"
+                : "border-transparent text-rl-ink-secondary hover:text-rl-navy hover:bg-rl-surface-muted/60"
             }`}
           >
             {tab.label}
@@ -143,7 +143,7 @@ export default function FacultyWorkspacePage() {
       )}
       {activeTab === "duplicates" && <FacultyDuplicateReviewTab />}
       {activeTab === "profile" && (
-        <div className="max-w-2xl bg-white rounded-xl border border-slate-200 p-6 space-y-5">
+        <div className="max-w-2xl rl-card p-6 space-y-5">
           <AlertBanner message={profileErr} onDismiss={() => setProfileErr("")} />
           <AlertBanner
             type="success"

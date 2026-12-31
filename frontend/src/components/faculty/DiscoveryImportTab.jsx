@@ -1461,7 +1461,7 @@ export default function DiscoveryImportTab({ onImported }) {
                 <span className="px-2.5 py-1 rounded bg-indigo-50 text-indigo-800">
                   Scholar Only: {coverageData.summary?.scholar_only ?? 0}
                 </span>
-                <span className="px-2.5 py-1 rounded bg-sky-50 text-sky-800">
+                <span className="px-2.5 py-1 rounded bg-rl-info-soft border border-rl-info-border text-rl-info">
                   OpenAlex Only: {coverageData.summary?.openalex_only ?? 0}
                 </span>
               </>
@@ -1485,7 +1485,7 @@ export default function DiscoveryImportTab({ onImported }) {
               </span>
             )}
             {(coverageData.summary?.scholar_invalid ?? 0) > 0 && (
-              <span className="px-2.5 py-1 rounded bg-red-100 text-red-800">
+              <span className="px-2.5 py-1 rounded bg-rl-crimson-soft border border-rl-crimson-border text-rl-crimson">
                 Invalid Scholar Entries: {coverageData.summary.scholar_invalid}
               </span>
             )}

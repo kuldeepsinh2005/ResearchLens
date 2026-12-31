@@ -346,7 +346,7 @@ export default function AssistantPage() {
           const showFallbackEvidence = res.status === "error" && (pubEvidence.length > 0 || facEvidence.length > 0);
 
           return (
-            <div key={idx} className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
+            <div key={idx} className="rl-card border-l-4 border-l-rl-navy p-5 sm:p-6 space-y-4">
               <div>
                 <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">
                   Question
@@ -671,7 +671,7 @@ export default function AssistantPage() {
                               <span className="text-emerald-700 ml-2">[Direct match]</span>
                             )}
                             {p.retrieval?.match_tier === "related" && (
-                              <span className="text-sky-700 ml-2">[Related (semantic)]</span>
+                              <span className="text-rl-info ml-2">[Related (semantic)]</span>
                             )}
                             {!p.abstract_available && (
                               <span className="text-amber-700 ml-2">[abstract unavailable]</span>
@@ -707,7 +707,7 @@ export default function AssistantPage() {
 
               {relatedSuggestions.length > 0 && (
                 <div className="space-y-2 border-t border-slate-100 pt-3">
-                  <div className="text-xs font-semibold text-sky-700 uppercase tracking-wide">
+                  <div className="text-xs font-semibold text-rl-info uppercase tracking-wide">
                     Related suggestions — not direct evidence
                   </div>
                   <p className="text-xs text-slate-500">
@@ -717,14 +717,14 @@ export default function AssistantPage() {
                     {relatedSuggestions.map((p) => (
                       <li
                         key={p.id}
-                        className="text-xs rounded-md border border-sky-200 bg-sky-50/50 px-3 py-2"
+                        className="text-xs rounded-md border border-rl-info-border bg-rl-info-soft/70 px-3 py-2"
                       >
                         <Link to={`/publications/${p.id}`} className="text-indigo-700 hover:underline font-medium">
                           {p.title}
                         </Link>
                         {p.publication_year && <span className="text-slate-500 ml-1">({p.publication_year})</span>}
                         {p.venue_name && <span className="text-slate-500 ml-1">· {p.venue_name}</span>}
-                        <span className="text-sky-700 ml-2">[Related suggestion]</span>
+                        <span className="text-rl-info ml-2">[Related suggestion]</span>
                       </li>
                     ))}
                   </ul>

@@ -145,25 +145,25 @@ export default function FacultyDirectoryPage() {
             <Link
               key={faculty.id}
               to={`/faculty/${faculty.id}`}
-              className="bg-white rounded-xl border border-slate-200 p-5 hover:border-indigo-300 hover:shadow-sm transition-all flex flex-col justify-between gap-3"
+              className="rl-card border-t-2 border-t-rl-navy/20 hover:border-t-rl-teal p-5 hover:border-rl-teal-border hover:shadow-rl-elevated transition-all flex flex-col justify-between gap-3 min-w-0"
             >
-              <div className="space-y-1.5">
+              <div className="space-y-1.5 min-w-0">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-indigo-50 text-indigo-700">
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded text-[11px] font-semibold tracking-wide bg-rl-teal-soft border border-rl-teal-border text-rl-teal-ink">
                     {faculty.department?.code}
                   </span>
                 </div>
-                <h2 className="text-base font-semibold text-slate-900">
+                <h2 className="text-base font-semibold text-rl-navy break-words">
                   {faculty.full_name}
                 </h2>
-                <p className="text-sm text-slate-600">{faculty.designation}</p>
+                <p className="text-sm text-rl-ink-secondary">{faculty.designation}</p>
                 {faculty.research_interests && (
-                  <p className="text-xs text-slate-500 line-clamp-2 pt-1">
+                  <p className="text-xs text-rl-ink-muted line-clamp-2 pt-1 leading-relaxed">
                     {faculty.research_interests}
                   </p>
                 )}
               </div>
-              <div className="text-xs font-medium text-indigo-600">
+              <div className="text-xs font-semibold text-rl-teal pt-2 border-t border-rl-border/60">
                 View profile &amp; publications &rarr;
               </div>
             </Link>

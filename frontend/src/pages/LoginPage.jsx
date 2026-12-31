@@ -42,63 +42,66 @@ export default function LoginPage() {
   };
 
   return (
-    <div className="max-w-md mx-auto bg-white rounded-xl border border-slate-200 p-6 sm:p-8 shadow-sm space-y-5">
-      <div>
-        <h1 className="text-xl font-bold text-slate-900">Sign in to ResearchLens</h1>
-        <p className="text-sm text-slate-600 mt-1">
-          Use your institutional ResearchLens email and password.
-        </p>
-      </div>
-
-      <AlertBanner message={error} onDismiss={() => setError("")} />
-
-      <form onSubmit={handleSubmit} className="space-y-4">
-        <div>
-          <label className="block text-sm font-medium text-slate-700 mb-1">
-            Email address
-          </label>
-          <input
-            type="email"
-            required
-            autoComplete="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="name@ddu.ac.in"
-            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-          />
+    <div className="max-w-md mx-auto my-6 sm:my-10 rl-auth-shell">
+      <div className="rl-auth-accent" />
+      <div className="p-6 sm:p-8 space-y-5">
+        <div className="space-y-1.5">
+          <h1 className="text-2xl font-bold text-rl-navy">Sign in to ResearchLens</h1>
+          <p className="text-sm text-rl-ink-secondary">
+            Use your institutional ResearchLens email and password.
+          </p>
         </div>
 
-        <div>
-          <label className="block text-sm font-medium text-slate-700 mb-1">
-            Password
-          </label>
-          <input
-            type="password"
-            required
-            autoComplete="current-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-          />
-        </div>
+        <AlertBanner message={error} onDismiss={() => setError("")} />
 
-        <button
-          type="submit"
-          disabled={submitting}
-          className="w-full rounded-lg bg-indigo-600 text-white py-2.5 text-sm font-medium hover:bg-indigo-700 disabled:opacity-60"
-        >
-          {submitting ? "Signing in..." : "Sign in"}
-        </button>
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <label className="block text-xs font-semibold uppercase tracking-wide text-rl-ink-secondary mb-1.5">
+              Email address
+            </label>
+            <input
+              type="email"
+              required
+              autoComplete="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="name@ddu.ac.in"
+              className="w-full rounded-lg border border-rl-border-strong bg-rl-surface px-3.5 py-2.5 text-sm text-rl-ink focus:outline-none focus:ring-2 focus:ring-rl-teal focus:border-rl-teal transition-shadow"
+            />
+          </div>
 
-        <div className="text-center">
-          <Link
-            to="/forgot-password"
-            className="text-xs font-medium text-indigo-600 hover:text-indigo-700 hover:underline"
+          <div>
+            <label className="block text-xs font-semibold uppercase tracking-wide text-rl-ink-secondary mb-1.5">
+              Password
+            </label>
+            <input
+              type="password"
+              required
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className="w-full rounded-lg border border-rl-border-strong bg-rl-surface px-3.5 py-2.5 text-sm text-rl-ink focus:outline-none focus:ring-2 focus:ring-rl-teal focus:border-rl-teal transition-shadow"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={submitting}
+            className="w-full rounded-lg bg-rl-teal text-white py-2.5 text-sm font-semibold hover:bg-rl-teal-hover disabled:opacity-60 transition-colors shadow-sm"
           >
-            Forgot Password?
-          </Link>
-        </div>
-      </form>
+            {submitting ? "Signing in..." : "Sign in"}
+          </button>
+
+          <div className="text-center pt-1">
+            <Link
+              to="/forgot-password"
+              className="text-xs font-semibold text-rl-teal hover:text-rl-teal-hover hover:underline underline-offset-2"
+            >
+              Forgot Password?
+            </Link>
+          </div>
+        </form>
+      </div>
     </div>
   );
 }

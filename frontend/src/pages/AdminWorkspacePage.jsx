@@ -351,8 +351,8 @@ export default function AdminWorkspacePage() {
       <AlertBanner message={error} onDismiss={() => setError("")} />
       <AlertBanner type="success" message={success} onDismiss={() => setSuccess("")} />
 
-      <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-        <h2 className="text-base font-semibold text-slate-900">
+      <section className="rl-card p-5 sm:p-6 space-y-4 min-w-0">
+        <h2 className="text-lg font-semibold text-rl-navy">
           {isSuperAdmin ? "Departments" : "Your Department"}
         </h2>
 
@@ -480,8 +480,8 @@ export default function AdminWorkspacePage() {
         />
       </section>
 
-      <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-        <h2 className="text-base font-semibold text-slate-900">Onboard Faculty</h2>
+      <section className="rl-card p-5 sm:p-6 space-y-4 min-w-0">
+        <h2 className="text-lg font-semibold text-rl-navy">Onboard Faculty</h2>
         <form onSubmit={handleOnboardFaculty} className="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
           <div>
             <label className="block text-xs font-medium text-slate-600 mb-1">Login Email *</label>
@@ -608,9 +608,9 @@ export default function AdminWorkspacePage() {
         </form>
       </section>
 
-      <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+      <section className="rl-card p-5 sm:p-6 space-y-4 min-w-0">
         <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold text-slate-900">
+          <h2 className="text-lg font-semibold text-rl-navy">
             Faculty Accounts ({facultyData.count})
           </h2>
         </div>

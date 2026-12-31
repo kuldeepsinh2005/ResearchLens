@@ -1,3 +1,205 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+:root {
+  /* Structural colors */
+  --rl-navy: #122033;
+  --rl-navy-soft: #1c304a;
+  --rl-navy-muted: #2e435c;
+
+  /* Primary accent (Academic Teal) */
+  --rl-teal: #0f6a6e;
+  --rl-teal-hover: #0b5357;
+  --rl-teal-soft: #e8f3f3;
+  --rl-teal-border: #b5d6d7;
+  --rl-teal-ink: #0b4b4e;
+
+  /* Canvas & surfaces */
+  --rl-canvas: #f6f4ef;
+  --rl-surface: #ffffff;
+  --rl-surface-subtle: #faf9f6;
+  --rl-surface-muted: #efece4;
+  --rl-border: #ddd8cc;
+  --rl-border-strong: #c7c0b1;
+
+  /* Ink & neutrals */
+  --rl-ink: #182230;
+  --rl-ink-secondary: #4a5058;
+  --rl-ink-muted: #635e54;
+  --rl-ink-subtle: #7d776c;
+
+  /* Secondary accents & semantic statuses */
+  --rl-sage: #4c7560;
+  --rl-sage-soft: #ecf4ef;
+  --rl-sage-border: #b8d6c5;
+  --rl-sage-ink: #2f684e;
+
+  --rl-amber: #9f6b19;
+  --rl-amber-soft: #fbf3e3;
+  --rl-amber-border: #e6ce9b;
+  --rl-amber-ink: #85550d;
+
+  --rl-crimson: #9a2c2c;
+  --rl-crimson-soft: #fbeeee;
+  --rl-crimson-border: #e5baba;
+
+  --rl-info: #1e4f6e;
+  --rl-info-soft: #eaf2f7;
+  --rl-info-border: #bad1e0;
+
+  --rl-removed-ink: #4f4b43;
+  --rl-removed-bg: #f1eee8;
+  --rl-removed-border: #d5cfc3;
+
+  /* Coordinated 6-color academic chart palette */
+  --rl-chart-journal: #0f6a6e;
+  --rl-chart-conference: #2e5375;
+  --rl-chart-book: #557d63;
+  --rl-chart-patent: #b67b24;
+  --rl-chart-other: #7b5b6e;
+  --rl-chart-unspecified: #8e8a80;
+
+  /* Typography */
+  --rl-font-display: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, Cambria, "Times New Roman", serif;
+  --rl-font-sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --rl-font-mono: "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Layering */
+  --rl-z-header: 30;
+  --rl-z-dropdown: 40;
+  --rl-z-modal: 50;
+}
+
+@layer base {
+  html {
+    background-color: var(--rl-canvas);
+    color: var(--rl-ink);
+    font-family: var(--rl-font-sans);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    background-color: var(--rl-canvas);
+    background-image: radial-gradient(circle at 12% 0%, rgba(15, 106, 110, 0.035), transparent 42%),
+      radial-gradient(circle at 88% 4%, rgba(18, 32, 51, 0.03), transparent 38%);
+    background-attachment: fixed;
+    color: var(--rl-ink);
+    overflow-x: clip;
+  }
+
+  h1,
+  h2 {
+    font-family: var(--rl-font-display);
+    letter-spacing: -0.015em;
+  }
+
+  /* Explicit native form control colors for Windows Chromium readability */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  select,
+  textarea {
+    color: var(--rl-ink);
+    background-color: var(--rl-surface);
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--rl-ink-subtle);
+  }
+
+  select option {
+    background-color: #ffffff;
+    color: #182230;
+  }
+
+  select option:disabled {
+    color: #7d776c;
+  }
+
+  input:disabled,
+  select:disabled,
+  textarea:disabled {
+    background-color: var(--rl-surface-muted);
+    color: var(--rl-ink-muted);
+    cursor: not-allowed;
+  }
+
+  /* Clearly visible accessible keyboard focus rings */
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  summary:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--rl-teal);
+    outline-offset: 2px;
+  }
+
+  /* Keep numeric data aligned cleanly */
+  table td,
+  table th {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer components {
+  .rl-card {
+    background-color: var(--rl-surface);
+    border: 1px solid var(--rl-border);
+    border-radius: 0.75rem;
+    box-shadow: 0 1px 2px rgba(18, 32, 51, 0.04), 0 4px 14px -4px rgba(18, 32, 51, 0.05);
+  }
+
+  .rl-card-subtle {
+    background-color: var(--rl-surface-subtle);
+    border: 1px solid var(--rl-border);
+    border-radius: 0.625rem;
+  }
+
+  .rl-tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .rl-kicker {
+    font-size: 0.6875rem;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--rl-teal);
+  }
+
+  .rl-masthead {
+    background-color: var(--rl-navy);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 2px 12px rgba(11, 21, 34, 0.16);
+  }
+
+  .rl-masthead::after {
+    content: "";
+    display: block;
+    height: 2px;
+    background: linear-gradient(90deg, #0f6a6e 0%, #4c7560 45%, #b67b24 100%);
+  }
+
+  .rl-auth-shell {
+    position: relative;
+    background-color: var(--rl-surface);
+    border: 1px solid var(--rl-border);
+    border-radius: 0.875rem;
+    box-shadow: 0 10px 30px -10px rgba(18, 32, 51, 0.12), 0 2px 6px rgba(18, 32, 51, 0.04);
+  }
+
+  .rl-auth-accent {
+    height: 4px;
+    background: linear-gradient(90deg, #122033 0%, #0f6a6e 65%, #b67b24 100%);
+    border-top-left-radius: 0.875rem;
+    border-top-right-radius: 0.875rem;
+  }
+
+  .rl-scroll-table {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+}

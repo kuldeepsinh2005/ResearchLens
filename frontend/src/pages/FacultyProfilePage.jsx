@@ -52,7 +52,7 @@ export default function FacultyProfilePage() {
         &larr; Back to Faculty Directory
       </Link>
 
-      <section className="bg-white rounded-xl border border-slate-200 p-6 space-y-4">
+      <section className="rl-card border-t-4 border-t-rl-navy p-6 sm:p-7 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
           <div className="space-y-1">
             <span className="inline-flex items-center px-2.5 py-0.5 rounded text-xs font-semibold bg-indigo-50 text-indigo-700">

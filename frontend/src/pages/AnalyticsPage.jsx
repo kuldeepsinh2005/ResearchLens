@@ -27,15 +27,36 @@ const EMPTY_FILTERS = {
 };
 
 const VENUE_COLORS = {
-  JOURNAL: "#4f46e5",
-  CONFERENCE: "#0ea5e9",
-  BOOK_CHAPTER: "#10b981",
-  PATENT: "#f59e0b",
-  OTHER: "#8b5cf6",
-  UNSPECIFIED: "#94a3b8",
+  JOURNAL: "#0F6A6E",
+  CONFERENCE: "#2E5375",
+  BOOK_CHAPTER: "#557D63",
+  PATENT: "#B67B24",
+  OTHER: "#7B5B6E",
+  UNSPECIFIED: "#8E8A80",
 };
 
-const FALLBACK_COLORS = ["#4f46e5", "#0ea5e9", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899"];
+const FALLBACK_COLORS = ["#0F6A6E", "#2E5375", "#557D63", "#B67B24", "#7B5B6E", "#8E8A80"];
+
+const TOOLTIP_STYLE = {
+  backgroundColor: "#FFFFFF",
+  border: "1px solid #C7C0B1",
+  borderRadius: "8px",
+  boxShadow: "0 8px 20px -6px rgba(18, 32, 51, 0.14)",
+  fontSize: "12px",
+  color: "#182230",
+};
+
+const TOOLTIP_LABEL_STYLE = {
+  color: "#122033",
+  fontWeight: 600,
+  marginBottom: "4px",
+};
+
+const TOOLTIP_ITEM_STYLE = {
+  color: "#2F3A47",
+  paddingTop: "1px",
+  paddingBottom: "1px",
+};
 
 function getVenueColor(venueKey, index = 0) {
   return VENUE_COLORS[venueKey] || FALLBACK_COLORS[index % FALLBACK_COLORS.length];
@@ -357,7 +378,7 @@ export default function AnalyticsPage() {
         )}
       </div>
 
-      <div className="bg-indigo-50 border border-indigo-200 rounded-xl px-4 py-3 text-xs text-indigo-900">
+      <div className="bg-rl-info-soft border border-rl-info-border border-l-4 border-l-rl-info rounded-xl px-4 py-3 text-xs text-rl-info leading-relaxed">
         <strong>Counting rules:</strong> Only approved, non-removed associations for active, publicly
         visible faculty are included. Overall totals count distinct publications once. Each participating
         faculty member receives 1 publication credit, and cross-department co-authored papers count once
@@ -485,44 +506,44 @@ export default function AnalyticsPage() {
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
-          <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
+        <div className="rl-card border-t-4 border-t-rl-navy p-5 min-w-0">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-rl-ink-muted">
             Total Unique Publications
           </div>
-          <div className="text-3xl font-bold text-slate-900 mt-2">
+          <div className="font-display rl-tabular text-3xl font-bold text-rl-navy mt-2">
             {summaryLoading ? "…" : formatNumber(kpis.total_publications)}
           </div>
-          <div className="text-xs text-slate-500 mt-1">Distinct canonical records</div>
+          <div className="text-xs text-rl-ink-muted mt-1">Distinct canonical records</div>
         </div>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
-          <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
+        <div className="rl-card border-t-4 border-t-rl-teal p-5 min-w-0">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-rl-ink-muted">
             Active Publishing Faculty
           </div>
-          <div className="text-3xl font-bold text-slate-900 mt-2">
+          <div className="font-display rl-tabular text-3xl font-bold text-rl-navy mt-2">
             {summaryLoading ? "…" : formatNumber(kpis.active_publishing_faculty)}
           </div>
-          <div className="text-xs text-slate-500 mt-1">With ≥ 1 qualifying publication</div>
+          <div className="text-xs text-rl-ink-muted mt-1">With ≥ 1 qualifying publication</div>
         </div>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
-          <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
+        <div className="rl-card border-t-4 border-t-rl-amber p-5 min-w-0">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-rl-ink-muted">
             Papers per Active Faculty
           </div>
-          <div className="text-3xl font-bold text-indigo-700 mt-2">
+          <div className="font-display rl-tabular text-3xl font-bold text-rl-teal mt-2">
             {summaryLoading ? "…" : formatRatio(kpis.papers_per_active_faculty)}
           </div>
-          <div className="text-xs text-slate-500 mt-1">Unique papers ÷ active faculty</div>
+          <div className="text-xs text-rl-ink-muted mt-1">Unique papers ÷ active faculty</div>
         </div>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
-          <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
+        <div className="rl-card border-t-4 border-t-rl-sage p-5 min-w-0">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-rl-ink-muted">
             Publications with DOI
           </div>
-          <div className="text-3xl font-bold text-emerald-700 mt-2">
+          <div className="font-display rl-tabular text-3xl font-bold text-rl-sage-ink mt-2">
             {summaryLoading ? "…" : formatPercent(kpis.doi_percentage)}
           </div>
-          <div className="text-xs text-slate-500 mt-1">
+          <div className="text-xs text-rl-ink-muted mt-1 rl-tabular">
             {summaryLoading
               ? "Loading..."
               : `${formatNumber(kpis.doi_count)} of ${formatNumber(kpis.total_publications)} records`}
@@ -532,28 +553,33 @@ export default function AnalyticsPage() {
 
       {/* Charts */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
-          <h2 className="text-base font-semibold text-slate-900 mb-1">Year-wise Publications</h2>
-          <p className="text-xs text-slate-500 mb-4">
+        <div className="lg:col-span-2 rl-card p-5 min-w-0">
+          <h2 className="text-lg font-semibold text-rl-navy mb-1">Year-wise Publications</h2>
+          <p className="text-xs text-rl-ink-muted mb-4">
             Stacked by publication type; records without a valid year are grouped as Unspecified.
           </p>
           {summaryLoading ? (
-            <div className="h-[300px] flex items-center justify-center text-sm text-slate-500">
+            <div className="h-[300px] flex items-center justify-center text-sm text-rl-ink-muted">
               Loading chart...
             </div>
           ) : yearChartData.length === 0 ? (
-            <div className="h-[300px] flex items-center justify-center text-sm text-slate-500">
+            <div className="h-[300px] flex items-center justify-center text-sm text-rl-ink-muted">
               No publications match the current filters.
             </div>
           ) : (
-            <div className="h-[300px] w-full">
+            <div className="h-[300px] w-full min-w-0">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={yearChartData} margin={{ top: 8, right: 12, left: 0, bottom: 8 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                  <XAxis dataKey="label" tick={{ fontSize: 12, fill: "#475569" }} />
-                  <YAxis allowDecimals={false} tick={{ fontSize: 12, fill: "#475569" }} />
-                  <Tooltip />
-                  <Legend wrapperStyle={{ fontSize: "12px" }} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#DDD8CC" />
+                  <XAxis dataKey="label" tick={{ fontSize: 12, fill: "#4A5058" }} stroke="#C7C0B1" />
+                  <YAxis allowDecimals={false} tick={{ fontSize: 12, fill: "#4A5058" }} stroke="#C7C0B1" />
+                  <Tooltip
+                    contentStyle={TOOLTIP_STYLE}
+                    labelStyle={TOOLTIP_LABEL_STYLE}
+                    itemStyle={TOOLTIP_ITEM_STYLE}
+                    cursor={{ fill: "rgba(15, 106, 110, 0.06)" }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: "12px", color: "#4A5058" }} />
                   {venueTypes.map((vt, idx) => (
                     <Bar
                       key={vt.value}
@@ -561,6 +587,7 @@ export default function AnalyticsPage() {
                       name={vt.label}
                       stackId="publications"
                       fill={getVenueColor(vt.value, idx)}
+                      radius={idx === venueTypes.length - 1 ? [3, 3, 0, 0] : [0, 0, 0, 0]}
                     />
                   ))}
                 </BarChart>
@@ -569,21 +596,21 @@ export default function AnalyticsPage() {
           )}
         </div>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
-          <h2 className="text-base font-semibold text-slate-900 mb-1">Publication Types</h2>
-          <p className="text-xs text-slate-500 mb-4">
+        <div className="rl-card p-5 min-w-0">
+          <h2 className="text-lg font-semibold text-rl-navy mb-1">Publication Types</h2>
+          <p className="text-xs text-rl-ink-muted mb-4">
             Distribution of unique publications across venue types.
           </p>
           {summaryLoading ? (
-            <div className="h-[300px] flex items-center justify-center text-sm text-slate-500">
+            <div className="h-[300px] flex items-center justify-center text-sm text-rl-ink-muted">
               Loading chart...
             </div>
           ) : donutData.length === 0 ? (
-            <div className="h-[300px] flex items-center justify-center text-sm text-slate-500">
+            <div className="h-[300px] flex items-center justify-center text-sm text-rl-ink-muted">
               No publications match the current filters.
             </div>
           ) : (
-            <div className="h-[300px] w-full">
+            <div className="h-[300px] w-full min-w-0">
               <ResponsiveContainer width="100%" height="100%">
                 <PieChart>
                   <Pie
@@ -592,16 +619,23 @@ export default function AnalyticsPage() {
                     nameKey="label"
                     cx="50%"
                     cy="48%"
-                    innerRadius={56}
+                    innerRadius={58}
                     outerRadius={92}
                     paddingAngle={2}
+                    stroke="#FFFFFF"
+                    strokeWidth={2}
                   >
                     {donutData.map((entry, idx) => (
                       <Cell key={entry.venue_type} fill={getVenueColor(entry.venue_type, idx)} />
                     ))}
                   </Pie>
-                  <Tooltip formatter={(value, name) => [formatNumber(value), name]} />
-                  <Legend wrapperStyle={{ fontSize: "12px" }} />
+                  <Tooltip
+                    contentStyle={TOOLTIP_STYLE}
+                    labelStyle={TOOLTIP_LABEL_STYLE}
+                    itemStyle={TOOLTIP_ITEM_STYLE}
+                    formatter={(value, name) => [formatNumber(value), name]}
+                  />
+                  <Legend wrapperStyle={{ fontSize: "12px", color: "#4A5058" }} />
                 </PieChart>
               </ResponsiveContainer>
             </div>
@@ -610,45 +644,50 @@ export default function AnalyticsPage() {
       </div>
 
       {/* Top 10 Faculty Chart */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
-        <h2 className="text-base font-semibold text-slate-900 mb-1">
+      <div className="rl-card p-5 min-w-0">
+        <h2 className="text-lg font-semibold text-rl-navy mb-1">
           Top 10 Faculty by Publication Count
         </h2>
-        <p className="text-xs text-slate-500 mb-4">
+        <p className="text-xs text-rl-ink-muted mb-4">
           Each qualifying co-authored publication awards one credit per participating faculty member.
         </p>
         {summaryLoading ? (
-          <div className="h-[240px] flex items-center justify-center text-sm text-slate-500">
+          <div className="h-[240px] flex items-center justify-center text-sm text-rl-ink-muted">
             Loading chart...
           </div>
         ) : topFacultyData.length === 0 ? (
-          <div className="h-[200px] flex items-center justify-center text-sm text-slate-500">
+          <div className="h-[200px] flex items-center justify-center text-sm text-rl-ink-muted">
             No faculty publications match the current filters.
           </div>
         ) : (
-          <div style={{ height: facultyChartHeight }} className="w-full">
+          <div style={{ height: facultyChartHeight }} className="w-full min-w-0">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart
                 data={topFacultyData}
                 layout="vertical"
                 margin={{ top: 4, right: 24, left: 16, bottom: 4 }}
               >
-                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" horizontal={false} />
-                <XAxis type="number" allowDecimals={false} tick={{ fontSize: 12, fill: "#475569" }} />
+                <CartesianGrid strokeDasharray="3 3" stroke="#DDD8CC" horizontal={false} />
+                <XAxis type="number" allowDecimals={false} tick={{ fontSize: 12, fill: "#4A5058" }} stroke="#C7C0B1" />
                 <YAxis
                   type="category"
                   dataKey="name"
                   width={180}
-                  tick={{ fontSize: 12, fill: "#334155" }}
+                  tick={{ fontSize: 12, fill: "#182230" }}
+                  stroke="#C7C0B1"
                 />
                 <Tooltip
+                  contentStyle={TOOLTIP_STYLE}
+                  labelStyle={TOOLTIP_LABEL_STYLE}
+                  itemStyle={TOOLTIP_ITEM_STYLE}
+                  cursor={{ fill: "rgba(15, 106, 110, 0.06)" }}
                   formatter={(value) => [formatNumber(value), "Publications"]}
                   labelFormatter={(label, payload) => {
                     const dept = payload?.[0]?.payload?.department_code;
                     return dept ? `${label} (${dept})` : label;
                   }}
                 />
-                <Bar dataKey="total" name="Publications" fill="#4f46e5" radius={[0, 4, 4, 0]} />
+                <Bar dataKey="total" name="Publications" fill="#0F6A6E" radius={[0, 4, 4, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -893,9 +932,9 @@ export default function AnalyticsPage() {
 
       {/* Publication Drill-down */}
       <div className="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div className="px-5 py-4 border-b border-rl-border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">Publication Drill-down</h2>
+            <h2 className="text-lg font-semibold text-rl-navy">Publication Drill-down</h2>
             <p className="text-xs text-slate-500">
               Searchable, paginated list matching the shared filters ({formatNumber(drillData.count)} records).
             </p>
@@ -907,7 +946,7 @@ export default function AnalyticsPage() {
                 placeholder="Search title, DOI, venue, author..."
                 value={drillSearchDraft}
                 onChange={(e) => setDrillSearchDraft(e.target.value)}
-                className="w-56 sm:w-64 rounded-md border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                className="w-full sm:w-64 min-w-0 rounded-md border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
               <button
                 type="submit"

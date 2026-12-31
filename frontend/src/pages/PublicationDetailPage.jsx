@@ -120,7 +120,7 @@ export default function PublicationDetailPage() {
         &larr; Back to Publications Repository
       </Link>
 
-      <article className="bg-white rounded-xl border border-slate-200 p-6 space-y-5">
+      <article className="rl-card border-t-4 border-t-rl-navy p-6 sm:p-8 space-y-5 min-w-0">
         <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-2">
             <span className="px-2.5 py-0.5 rounded text-xs font-semibold bg-slate-100 text-slate-800">
@@ -137,7 +137,7 @@ export default function PublicationDetailPage() {
               </span>
             )}
           </div>
-          <h1 className="text-2xl font-bold text-slate-900">{publication.title}</h1>
+          <h1 className="text-2xl sm:text-3xl font-bold text-rl-navy break-words leading-snug">{publication.title}</h1>
         </div>
 
         {missingFields.length > 0 && (
@@ -366,7 +366,7 @@ export default function PublicationDetailPage() {
           </div>
           <div>
             <span className="text-slate-500">DOI:</span>{" "}
-            <span className="font-medium text-slate-900">
+            <span className="font-medium text-slate-900 break-all">
               {publication.doi || "Not specified"}
             </span>
           </div>

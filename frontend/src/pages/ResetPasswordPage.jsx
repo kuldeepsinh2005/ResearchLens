@@ -96,91 +96,94 @@ export default function ResetPasswordPage() {
   };
 
   return (
-    <div className="max-w-md mx-auto bg-white rounded-xl border border-slate-200 p-6 sm:p-8 shadow-sm space-y-5">
-      <div>
-        <h1 className="text-xl font-bold text-slate-900">Set a new password</h1>
-        <p className="text-sm text-slate-600 mt-1">
-          Choose a strong password for your ResearchLens account.
-        </p>
-      </div>
+    <div className="max-w-md mx-auto my-6 sm:my-10 rl-auth-shell">
+      <div className="rl-auth-accent" />
+      <div className="p-6 sm:p-8 space-y-5">
+        <div className="space-y-1.5">
+          <h1 className="text-2xl font-bold text-rl-navy">Set a new password</h1>
+          <p className="text-sm text-rl-ink-secondary">
+            Choose a strong password for your ResearchLens account.
+          </p>
+        </div>
 
-      {checking && (
-        <p className="text-sm text-slate-600">Validating your password-reset link...</p>
-      )}
+        {checking && (
+          <p className="text-sm text-rl-ink-muted">Validating your password-reset link...</p>
+        )}
 
-      {!checking && successMsg && (
-        <div className="space-y-4">
-          <AlertBanner type="success" message={successMsg} />
-          <div className="text-center">
-            <Link
-              to="/login"
-              className="inline-block rounded-lg bg-indigo-600 text-white px-5 py-2 text-sm font-medium hover:bg-indigo-700"
+        {!checking && successMsg && (
+          <div className="space-y-4">
+            <AlertBanner type="success" message={successMsg} />
+            <div className="text-center">
+              <Link
+                to="/login"
+                className="inline-block rounded-lg bg-rl-teal text-white px-5 py-2.5 text-sm font-semibold hover:bg-rl-teal-hover transition-colors shadow-sm"
+              >
+                Sign in with new password
+              </Link>
+            </div>
+          </div>
+        )}
+
+        {!checking && !successMsg && !tokenValid && (
+          <div className="space-y-4">
+            <AlertBanner type="error" message={tokenError} />
+            <div className="flex items-center justify-center gap-4 text-xs font-semibold">
+              <Link to="/forgot-password" className="text-rl-teal hover:underline underline-offset-2">
+                Request a new reset link
+              </Link>
+              <Link to="/login" className="text-rl-ink-secondary hover:underline underline-offset-2">
+                Back to Sign in
+              </Link>
+            </div>
+          </div>
+        )}
+
+        {!checking && !successMsg && tokenValid && (
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <AlertBanner type="error" message={formError} onDismiss={() => setFormError("")} />
+
+            <div>
+              <label htmlFor="new-password" className="block text-xs font-semibold uppercase tracking-wide text-rl-ink-secondary mb-1.5">
+                New password
+              </label>
+              <input
+                id="new-password"
+                type="password"
+                required
+                autoComplete="new-password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                disabled={submitting}
+                className="w-full rounded-lg border border-rl-border-strong bg-rl-surface px-3.5 py-2.5 text-sm text-rl-ink focus:outline-none focus:ring-2 focus:ring-rl-teal focus:border-rl-teal transition-shadow"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="confirm-password" className="block text-xs font-semibold uppercase tracking-wide text-rl-ink-secondary mb-1.5">
+                Confirm new password
+              </label>
+              <input
+                id="confirm-password"
+                type="password"
+                required
+                autoComplete="new-password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                disabled={submitting}
+                className="w-full rounded-lg border border-rl-border-strong bg-rl-surface px-3.5 py-2.5 text-sm text-rl-ink focus:outline-none focus:ring-2 focus:ring-rl-teal focus:border-rl-teal transition-shadow"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full rounded-lg bg-rl-teal text-white py-2.5 text-sm font-semibold hover:bg-rl-teal-hover disabled:opacity-60 transition-colors shadow-sm"
             >
-              Sign in with new password
-            </Link>
-          </div>
-        </div>
-      )}
-
-      {!checking && !successMsg && !tokenValid && (
-        <div className="space-y-4">
-          <AlertBanner type="error" message={tokenError} />
-          <div className="flex items-center justify-center gap-4 text-xs font-medium">
-            <Link to="/forgot-password" className="text-indigo-600 hover:underline">
-              Request a new reset link
-            </Link>
-            <Link to="/login" className="text-slate-600 hover:underline">
-              Back to Sign in
-            </Link>
-          </div>
-        </div>
-      )}
-
-      {!checking && !successMsg && tokenValid && (
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <AlertBanner type="error" message={formError} onDismiss={() => setFormError("")} />
-
-          <div>
-            <label htmlFor="new-password" className="block text-sm font-medium text-slate-700 mb-1">
-              New password
-            </label>
-            <input
-              id="new-password"
-              type="password"
-              required
-              autoComplete="new-password"
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              disabled={submitting}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="confirm-password" className="block text-sm font-medium text-slate-700 mb-1">
-              Confirm new password
-            </label>
-            <input
-              id="confirm-password"
-              type="password"
-              required
-              autoComplete="new-password"
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              disabled={submitting}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            />
-          </div>
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="w-full rounded-lg bg-indigo-600 text-white py-2.5 text-sm font-medium hover:bg-indigo-700 disabled:opacity-60"
-          >
-            {submitting ? "Updating password..." : "Reset password"}
-          </button>
-        </form>
-      )}
+              {submitting ? "Updating password..." : "Reset password"}
+            </button>
+          </form>
+        )}
+      </div>
     </div>
   );
 }
