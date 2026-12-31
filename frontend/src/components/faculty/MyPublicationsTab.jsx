@@ -457,52 +457,64 @@ export default function MyPublicationsTab() {
   return (
               <div
                 key={assoc.id}
-                className="bg-white rounded-xl border border-slate-200 p-5 space-y-3"
+                className="rl-card p-5 sm:p-6 space-y-3"
               >
-                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <StatusBadge
-                        status={assoc.approval_status}
-                        isRemoved={assoc.is_removed}
-                      />
-                      <span className="text-xs text-slate-500">
-                        Position #{assoc.author_position} ({assoc.author_name})
-                      </span>
-                      {assoc.is_publicly_visible && (
-                        <span className="text-xs text-emerald-700 font-medium">
-                          Publicly Visible
+                <div className="flex flex-col lg:flex-row lg:items-stretch lg:justify-between gap-4 lg:gap-6">
+                  <div className="min-w-0 flex-1 flex flex-col justify-between gap-2">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <StatusBadge
+                          status={assoc.approval_status}
+                          isRemoved={assoc.is_removed}
+                        />
+                        <span className="text-xs text-rl-ink-muted">
+                          Position #{assoc.author_position} ({assoc.author_name})
                         </span>
+                        {assoc.is_publicly_visible && (
+                          <span className="text-xs text-rl-sage-ink font-semibold">
+                            Publicly Visible
+                          </span>
+                        )}
+                      </div>
+                      <Link
+                        to={`/publications/${pub.id}`}
+                        className="block font-display text-lg leading-snug font-semibold text-rl-navy hover:text-rl-teal transition-colors break-words"
+                      >
+                        {pub.title}
+                      </Link>
+                      <div className="text-xs text-rl-ink-muted leading-relaxed break-words rl-tabular">
+                        {pub.publication_year}
+                        {pub.venue_name ? ` • ${pub.venue_name}` : ""}
+                        {pub.doi ? ` • DOI: ${pub.doi}` : ""}
+                      </div>
+                      {Array.isArray(pub.authors) && pub.authors.length > 0 && (
+                        <div className="text-xs text-rl-ink-secondary leading-relaxed">
+                          Authors:{" "}
+                          {pub.authors
+                            .map((a) => `${a.author_position}. ${a.author_name}`)
+                            .join(", ")}
+                        </div>
+                      )}
+                      {pub.abstract && (
+                        <p className="text-xs text-rl-ink-secondary leading-relaxed line-clamp-3 pt-0.5">
+                          <span className="font-semibold text-rl-navy">Abstract:</span>{" "}
+                          {pub.abstract}
+                        </p>
                       )}
                     </div>
-                    <Link
-                      to={`/publications/${pub.id}`}
-                      className="block text-base font-semibold text-slate-900 hover:text-indigo-600"
-                    >
-                      {pub.title}
-                    </Link>
-                    <div className="text-xs text-slate-500">
-                      {pub.publication_year}
-                      {pub.venue_name ? ` • ${pub.venue_name}` : ""}
-                      {pub.doi ? ` • DOI: ${pub.doi}` : ""}
-                    </div>
-                    {Array.isArray(pub.authors) && pub.authors.length > 0 && (
-                      <div className="text-xs text-slate-600">
-                        Authors:{" "}
-                        {pub.authors
-                          .map((a) => `${a.author_position}. ${a.author_name}`)
-                          .join(", ")}
-                      </div>
-                    )}
-                    {pub.abstract && (
-                      <p className="text-xs text-slate-600 line-clamp-3 pt-0.5">
-                        <span className="font-medium text-slate-700">Abstract:</span>{" "}
-                        {pub.abstract}
+
+                    {!assoc.is_removed ? (
+                      <p className="text-xs text-rl-ink-muted pt-1">
+                        Hide keeps your author position assigned to you while removing it from your public profile.
+                      </p>
+                    ) : (
+                      <p className="text-xs text-rl-ink-muted pt-1">
+                        This publication will no longer appear on your public profile. Your author position remains assigned to you.
                       </p>
                     )}
                   </div>
 
-                  <div className="flex flex-wrap gap-2 shrink-0">
+                  <div className="shrink-0 w-full lg:w-60 pt-3 lg:pt-0 lg:pl-6 border-t lg:border-t-0 lg:border-l border-rl-border grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:flex lg:flex-col lg:justify-center gap-2">
                     {(assoc.approval_status === "PENDING" ||
                       assoc.approval_status === "REJECTED") &&
                       !assoc.is_removed && (
@@ -512,7 +524,7 @@ export default function MyPublicationsTab() {
                         onClick={() =>
                           handleAction(pub.id, publicationsApi.approveAssociation, "approved")
                         }
-                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+                        className="w-full min-h-[34px] px-3 py-1.5 rounded-md text-xs font-semibold text-center bg-rl-sage-ink text-white hover:bg-emerald-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-rl-teal focus-visible:outline-offset-2 disabled:opacity-50 transition-colors"
                       >
                         Approve
                       </button>
@@ -524,7 +536,7 @@ export default function MyPublicationsTab() {
                         onClick={() =>
                           handleAction(pub.id, publicationsApi.rejectAssociation, "rejected")
                         }
-                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50"
+                        className="w-full min-h-[34px] px-3 py-1.5 rounded-md text-xs font-semibold text-center bg-rl-crimson text-white hover:bg-rose-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-rl-teal focus-visible:outline-offset-2 disabled:opacity-50 transition-colors"
                       >
                         Reject
                       </button>
@@ -537,7 +549,7 @@ export default function MyPublicationsTab() {
                         onClick={() =>
                           handleAction(pub.id, publicationsApi.removeAssociation, "hidden from your profile")
                         }
-                        className="px-3 py-1.5 rounded-md text-xs font-medium border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                        className="w-full min-h-[34px] px-3 py-1.5 rounded-md text-xs font-medium text-center border border-rl-border-strong bg-rl-surface text-rl-ink hover:bg-rl-surface-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-rl-teal focus-visible:outline-offset-2 disabled:opacity-50 transition-colors"
                       >
                         Hide from Profile
                       </button>
@@ -548,7 +560,7 @@ export default function MyPublicationsTab() {
                         onClick={() =>
                           handleAction(pub.id, publicationsApi.restoreAssociation, "restored to your profile")
                         }
-                        className="px-3 py-1.5 rounded-md text-xs font-medium border border-indigo-300 text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+                        className="w-full min-h-[34px] px-3 py-1.5 rounded-md text-xs font-medium text-center border border-rl-teal-border bg-rl-surface text-rl-teal-ink hover:bg-rl-teal-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-rl-teal focus-visible:outline-offset-2 disabled:opacity-50 transition-colors"
                       >
                         Restore to Profile
                       </button>
@@ -561,7 +573,7 @@ export default function MyPublicationsTab() {
                         setCorrectingPubId(null);
                         setConfirmUnclaimPubId(confirmUnclaimPubId === pub.id ? null : pub.id);
                       }}
-                      className="px-3 py-1.5 rounded-md text-xs font-medium border border-rose-300 text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                      className="w-full min-h-[34px] px-3 py-1.5 rounded-md text-xs font-medium text-center border border-rl-crimson-border bg-rl-surface text-rl-crimson hover:bg-rl-crimson-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-rl-teal focus-visible:outline-offset-2 disabled:opacity-50 transition-colors"
                     >
                       Unclaim — This is not my paper
                     </button>
@@ -572,7 +584,7 @@ export default function MyPublicationsTab() {
                         setConfirmUnclaimPubId(null);
                         setCorrectingPubId(correctingPubId === pub.id ? null : pub.id);
                       }}
-                      className="px-3 py-1.5 rounded-md text-xs font-medium border border-slate-300 text-slate-700 hover:bg-slate-50"
+                      className="w-full min-h-[34px] px-3 py-1.5 rounded-md text-xs font-medium text-center border border-rl-border-strong bg-rl-surface text-rl-ink hover:bg-rl-surface-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-rl-teal focus-visible:outline-offset-2 transition-colors"
                     >
                       {correctingPubId === pub.id ? "Close Position" : "Correct Position"}
                     </button>
@@ -580,7 +592,7 @@ export default function MyPublicationsTab() {
                       type="button"
                       disabled={isBusy || isEnriching}
                       onClick={() => handleFindMissingMetadata(pub)}
-                      className="px-3 py-1.5 rounded-md text-xs font-medium border border-indigo-300 text-indigo-700 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50"
+                      className="w-full min-h-[34px] px-3 py-1.5 rounded-md text-xs font-semibold text-center border border-rl-teal-border bg-rl-teal-soft text-rl-teal-ink hover:bg-indigo-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-rl-teal focus-visible:outline-offset-2 disabled:opacity-50 transition-colors"
                     >
                       {isEnriching ? "Finding Metadata..." : "Find Missing Metadata"}
                     </button>
@@ -592,22 +604,12 @@ export default function MyPublicationsTab() {
                         if (isEditing) setEditingPubId(null);
                         else openEditor(pub);
                       }}
-                      className="px-3 py-1.5 rounded-md text-xs font-medium border border-slate-300 text-slate-700 hover:bg-slate-50"
+                      className="w-full min-h-[34px] px-3 py-1.5 rounded-md text-xs font-medium text-center border border-rl-border-strong bg-rl-surface text-rl-ink hover:bg-rl-surface-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-rl-teal focus-visible:outline-offset-2 transition-colors"
                     >
                       {isEditing ? "Cancel Edit" : "Edit Metadata"}
                     </button>
                   </div>
                 </div>
-
-                {!assoc.is_removed ? (
-                  <p className="text-xs text-slate-500">
-                    Hide keeps your author position assigned to you while removing it from your public profile.
-                  </p>
-                ) : (
-                  <p className="text-xs text-slate-500">
-                    This publication will no longer appear on your public profile. Your author position remains assigned to you.
-                  </p>
-                )}
 
                 {enrichResult && (
                   <EnrichmentSummaryPanel
