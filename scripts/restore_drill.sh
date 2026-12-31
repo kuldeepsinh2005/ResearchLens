@@ -3,9 +3,11 @@
 #
 # NEVER restores onto the live production database or touches production volumes.
 # Spins up a disposable pgvector/pgvector:pg16 container (--pull=never) with
-# unique container/volume/network names, verifies checksum, pg_restore --list,
-# full restore, vector extension + cosine-distance query, and exact table counts,
-# then cleans up ONLY the resources it created via EXIT trap.
+# unique container/volume/network names, selects the newest backup by actual
+# embedded UTC timestamp (deterministic tie-break: label > weekly > daily),
+# strictly validates its checksum and pg_restore --list, restores, checks
+# vector extension + cosine-distance query and exact table counts, and cleans
+# up ONLY the resources it created via EXIT trap.
 
 set -Eeuo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -37,8 +39,10 @@ usage() {
     cat <<'EOF'
 Usage: restore_drill.sh [BACKUP_FILE]
 
-If BACKUP_FILE is omitted, selects the newest researchlens_*.dump in BACKUP_DIR.
-Requires a matching .sha256 file alongside the backup archive.
+If BACKUP_FILE is omitted, selects the newest researchlens_*.dump in BACKUP_DIR
+by embedded UTC timestamp (tie-break: label > weekly > daily, then filename).
+Fails loudly if the newest backup is invalid instead of skipping to an older one.
+Requires a matching valid .sha256 file alongside the backup archive.
 EOF
 }
 
@@ -57,6 +61,98 @@ detect_pg_image() {
         in_db && /^  [A-Za-z0-9_-]+:/ { in_db=0 }
         in_db && $1 == "image:" { print $2; exit }
     ' "$COMPOSE_FILE"
+}
+
+select_newest_backup() {
+    BACKUP_DIR="$BACKUP_DIR" python3 - <<'PY'
+import datetime
+import os
+import re
+import sys
+from pathlib import Path
+
+backup_dir = Path(os.environ["BACKUP_DIR"])
+DAILY_RE = re.compile(r"^researchlens_daily_(\d{8}T\d{6}Z)(?:_[A-Za-z0-9]+)?\.dump$")
+WEEKLY_RE = re.compile(r"^researchlens_weekly_(\d{4}W\d{2})_(\d{8}T\d{6}Z)(?:_[A-Za-z0-9]+)?\.dump$")
+LABEL_RE = re.compile(r"^researchlens_label_([A-Za-z0-9][A-Za-z0-9_-]{0,47})_(\d{8}T\d{6}Z)(?:_[A-Za-z0-9]+)?\.dump$")
+
+# Consistent deterministic tie-breaking when two archives share the same UTC second.
+TYPE_RANK = {"daily": 1, "weekly": 2, "label": 3}
+
+def parse_ts(raw: str):
+    try:
+        return datetime.datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+candidates = []
+for entry in backup_dir.iterdir():
+    name = entry.name
+    if name.startswith(".") or name == "last_backup_status.json":
+        continue
+    if entry.is_symlink() or not entry.is_file():
+        continue
+    m = DAILY_RE.match(name)
+    if m:
+        ts = parse_ts(m.group(1))
+        if ts is not None:
+            candidates.append((ts, TYPE_RANK["daily"], name))
+        continue
+    m = WEEKLY_RE.match(name)
+    if m:
+        ts = parse_ts(m.group(2))
+        if ts is not None:
+            candidates.append((ts, TYPE_RANK["weekly"], name))
+        continue
+    m = LABEL_RE.match(name)
+    if m:
+        ts = parse_ts(m.group(2))
+        if ts is not None:
+            candidates.append((ts, TYPE_RANK["label"], name))
+
+if not candidates:
+    raise SystemExit(1)
+
+# Pick single newest matching backup by (UTC timestamp, type_rank, filename).
+# Never silently skip an invalid newest backup in favor of an older one.
+candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+print(backup_dir / candidates[0][2])
+PY
+}
+
+validate_checksum_strict() {
+    local abs_dir="$1"
+    local base_name="$2"
+    local sha_name="$3"
+    local sha_path="${abs_dir}/${sha_name}"
+
+    [[ -e "$sha_path" ]] || die "Matching checksum file is missing: ${sha_path}" 2
+    [[ ! -L "$sha_path" ]] || die "Refusing symlinked checksum file: ${sha_path}" 2
+    [[ -f "$sha_path" && -r "$sha_path" ]] || die "Checksum file is not a readable regular file: ${sha_path}" 2
+
+    BACKUP_SHA_PATH="$sha_path" EXPECTED_BASENAME="$base_name" python3 - <<'PY' \
+        || die "Malformed checksum file for ${base_name}: ${sha_path}" 2
+import os, re, sys
+from pathlib import Path
+
+sha_path = Path(os.environ["BACKUP_SHA_PATH"])
+expected = os.environ["EXPECTED_BASENAME"]
+raw = sha_path.read_text(encoding="utf-8")
+lines = [ln.rstrip("\r\n") for ln in raw.splitlines() if ln.strip() != ""]
+if len(lines) != 1:
+    print(f"Expected 1 non-empty line, got {len(lines)}", file=sys.stderr)
+    raise SystemExit(1)
+m = re.match(r"^([0-9a-f]{64})  (.+)$", lines[0])
+if not m:
+    print("Checksum line does not match '<64-hex>  <basename>'", file=sys.stderr)
+    raise SystemExit(1)
+target = m.group(2)
+if "/" in target or "\\" in target or ".." in target.split("/") or target != expected:
+    print(f"Checksum target mismatch or unsafe path: {target!r} != {expected!r}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+
+    (cd "$abs_dir" && sha256sum -c "$sha_name") || die "SHA-256 checksum verification failed for ${base_name}."
 }
 
 cleanup_on_exit() {
@@ -103,7 +199,7 @@ main() {
         exit 0
     fi
 
-    for cmd in docker sha256sum awk grep date head; do
+    for cmd in docker sha256sum python3 awk grep date; do
         require_cmd "$cmd"
     done
 
@@ -118,26 +214,22 @@ main() {
         BACKUP_FILE="$1"
     else
         [[ -d "$BACKUP_DIR" ]] || die "BACKUP_DIR does not exist: ${BACKUP_DIR}" 2
-        BACKUP_FILE="$(
-            find "$BACKUP_DIR" -maxdepth 1 -type f -name 'researchlens_*.dump' -printf '%f\n' \
-                | sort -r \
-                | head -n 1
-        )"
-        [[ -n "$BACKUP_FILE" ]] || die "No researchlens_*.dump backup found in ${BACKUP_DIR}." 2
-        BACKUP_FILE="${BACKUP_DIR}/${BACKUP_FILE}"
+        BACKUP_FILE="$(select_newest_backup)" \
+            || die "No matching researchlens_*.dump backup found in ${BACKUP_DIR}." 2
+        printf 'SELECTED_NEWEST: %s\n' "$(basename "$BACKUP_FILE")"
     fi
 
-    [[ -f "$BACKUP_FILE" && -r "$BACKUP_FILE" ]] || die "Backup file not found or unreadable: ${BACKUP_FILE}" 2
+    [[ -e "$BACKUP_FILE" ]] || die "Backup file not found: ${BACKUP_FILE}" 2
+    [[ ! -L "$BACKUP_FILE" ]] || die "Refusing symlinked backup file: ${BACKUP_FILE}" 2
+    [[ -f "$BACKUP_FILE" && -r "$BACKUP_FILE" ]] || die "Backup file is not a readable regular file: ${BACKUP_FILE}" 2
 
-    local abs_dir base_name sha_name sha_path
+    local abs_dir base_name sha_name
     abs_dir="$(cd "$(dirname "$BACKUP_FILE")" && pwd)"
     base_name="$(basename "$BACKUP_FILE")"
     [[ "$base_name" == *.dump ]] || die "Backup file must end with .dump: ${base_name}" 2
     sha_name="${base_name%.dump}.sha256"
-    sha_path="${abs_dir}/${sha_name}"
 
-    [[ -f "$sha_path" && -r "$sha_path" ]] || die "Matching checksum file is missing: ${sha_path}" 2
-    (cd "$abs_dir" && sha256sum -c "$sha_name") || die "SHA-256 checksum verification failed for ${base_name}."
+    validate_checksum_strict "$abs_dir" "$base_name" "$sha_name"
 
     PG_IMAGE="$(detect_pg_image)"
     [[ -n "$PG_IMAGE" ]] || die "Could not determine PostgreSQL image from ${COMPOSE_FILE}." 2

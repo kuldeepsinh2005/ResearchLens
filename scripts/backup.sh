@@ -3,7 +3,7 @@
 #
 # Creates a custom-format pg_dump (-Fc) archive including pgvector embeddings,
 # verifies it with pg_restore --list, writes a final-basename SHA-256 checksum,
-# promotes weekly archives, enforces deterministic retention, and atomically
+# performs integrity-aware weekly promotion and retention, and atomically
 # records machine-readable status in last_backup_status.json.
 #
 # Never sources ENV_FILE on the host, never falls back to development Compose,
@@ -22,11 +22,12 @@ COMPOSE_FILE="${COMPOSE_FILE:-${PROJECT_DIR}/docker-compose.prod.yml}"
 ENV_FILE="${ENV_FILE:-${PROJECT_DIR}/.env.prod}"
 DB_SERVICE="${DB_SERVICE:-db}"
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/researchlens}"
-LOCK_DIR="${LOCK_DIR:-/tmp}"
+LOCK_DIR="${LOCK_DIR:-/run/lock/researchlens}"
 RETENTION_DAYS="${RETENTION_DAYS:-14}"
 WEEKLY_RETENTION="${WEEKLY_RETENTION:-4}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-2}"
 MIN_CONTAINER_FREE_MIB="${MIN_CONTAINER_FREE_MIB:-512}"
+PG_IMAGE="${PG_IMAGE:-}"
 
 BACKUP_LABEL=""
 BACKUP_TYPE="daily"
@@ -45,6 +46,7 @@ SHA256_HEX=""
 BACKUP_SIZE_BYTES=""
 AVAILABLE_KIB=""
 LAST_ERROR=""
+WARNINGS_FILE=""
 
 die() {
     LAST_ERROR="$1"
@@ -114,6 +116,19 @@ compose_cmd() {
         "$@"
 }
 
+detect_pg_image() {
+    if [[ -n "$PG_IMAGE" ]]; then
+        printf '%s\n' "$PG_IMAGE"
+        return 0
+    fi
+    [[ -f "$COMPOSE_FILE" ]] || die "COMPOSE_FILE not found: ${COMPOSE_FILE}" 2
+    awk -v svc="$DB_SERVICE" '
+        $0 == "  " svc ":" { in_db=1; next }
+        in_db && /^  [A-Za-z0-9_-]+:/ { in_db=0 }
+        in_db && $1 == "image:" { print $2; exit }
+    ' "$COMPOSE_FILE"
+}
+
 nearest_existing_parent() {
     local p="$1"
     while [[ ! -e "$p" ]]; do
@@ -128,6 +143,23 @@ nearest_existing_parent() {
 get_free_kib() {
     local target="$1"
     df -Pk "$target" | awk 'NR==2 {print $4}'
+}
+
+validate_lock_dir() {
+    [[ -e "$LOCK_DIR" ]] || die "LOCK_DIR does not exist: ${LOCK_DIR}. Install tmpfiles config or create it with mode 0700." 2
+    [[ ! -L "$LOCK_DIR" ]] || die "Refusing symlinked LOCK_DIR: ${LOCK_DIR}" 2
+    [[ -d "$LOCK_DIR" ]] || die "LOCK_DIR is not a directory: ${LOCK_DIR}" 2
+    [[ -w "$LOCK_DIR" ]] || die "LOCK_DIR is not writable by invoking user ($(id -un)): ${LOCK_DIR}" 2
+
+    local owner_uid dir_mode
+    owner_uid="$(stat -c '%u' "$LOCK_DIR")"
+    dir_mode="$(stat -c '%a' "$LOCK_DIR")"
+    if [[ "$owner_uid" != "$(id -u)" ]]; then
+        die "LOCK_DIR (${LOCK_DIR}) is owned by uid ${owner_uid}, expected uid $(id -u)." 2
+    fi
+    if (( (8#${dir_mode} & 8#0022) != 0 )); then
+        die "LOCK_DIR (${LOCK_DIR}) has unsafe group/other write permissions (${dir_mode}); expected 0700." 2
+    fi
 }
 
 write_status_file() {
@@ -153,6 +185,7 @@ write_status_file() {
     RL_SHA256="$SHA256_HEX" \
     RL_AVAIL_KIB="$AVAILABLE_KIB" \
     RL_ERROR="$err_msg" \
+    RL_WARNINGS_FILE="$WARNINGS_FILE" \
     python3 - "$status_tmp" <<'PY' || { rm -f "$status_tmp"; return 0; }
 import json, os, sys
 
@@ -163,6 +196,12 @@ def opt_str(k):
 def opt_int(k):
     v = os.environ.get(k, "")
     return int(v) if v.isdigit() else None
+
+warnings = []
+wf = os.environ.get("RL_WARNINGS_FILE", "")
+if wf and os.path.isfile(wf):
+    with open(wf, "r", encoding="utf-8") as fh:
+        warnings = list(dict.fromkeys(line.rstrip("\n") for line in fh if line.strip()))
 
 payload = {
     "timestamp_utc": os.environ["RL_TS_ISO"],
@@ -176,6 +215,7 @@ payload = {
     "backup_size_bytes": opt_int("RL_SIZE"),
     "sha256": opt_str("RL_SHA256"),
     "available_kib": opt_int("RL_AVAIL_KIB"),
+    "integrity_warnings": warnings,
     "error": opt_str("RL_ERROR"),
 }
 
@@ -209,62 +249,261 @@ cleanup_on_exit() {
         fi
     fi
 
+    [[ -n "$WARNINGS_FILE" ]] && rm -f "$WARNINGS_FILE"
     exit "$rc"
 }
 
-prune_backups() {
-    BACKUP_DIR="$BACKUP_DIR" \
-    RETENTION_DAYS="$RETENTION_DAYS" \
-    WEEKLY_RETENTION="$WEEKLY_RETENTION" \
-    CURRENT_FINAL="$FINAL_NAME" \
-    CURRENT_WEEKLY="$WEEKLY_NAME" \
-    python3 - <<'PY'
+run_maintenance_after_backup() {
+    # Performs integrity-aware weekly promotion check and retention pruning.
+    # Exits non-zero ONLY on infrastructure/tooling errors (e.g. Docker/image missing),
+    # never deleting any archive when validity cannot be established.
+    # Older corrupt archives are preserved and recorded in WARNINGS_FILE without
+    # turning a successful new backup into status=failed.
+    local iso_week="$1"
+    local weekly_out
+
+    weekly_out="$(
+        BACKUP_DIR="$BACKUP_DIR" \
+        PG_IMAGE="$PG_IMAGE" \
+        ISO_WEEK="$iso_week" \
+        RETENTION_DAYS="$RETENTION_DAYS" \
+        WEEKLY_RETENTION="$WEEKLY_RETENTION" \
+        CURRENT_FINAL="$FINAL_NAME" \
+        WARNINGS_FILE="$WARNINGS_FILE" \
+        UTC_STAMP="$UTC_STAMP" \
+        python3 - <<'PY'
 import datetime
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 backup_dir = Path(os.environ["BACKUP_DIR"])
+pg_image = os.environ["PG_IMAGE"]
+iso_week = os.environ["ISO_WEEK"]
 retention_days = int(os.environ["RETENTION_DAYS"])
 weekly_retention = int(os.environ["WEEKLY_RETENTION"])
-current_final = os.environ.get("CURRENT_FINAL", "")
-current_weekly = os.environ.get("CURRENT_WEEKLY", "")
+current_final = os.environ["CURRENT_FINAL"]
+warnings_path = Path(os.environ["WARNINGS_FILE"])
 
 DAILY_RE = re.compile(r"^researchlens_daily_(\d{8}T\d{6}Z)(?:_[A-Za-z0-9]+)?\.dump$")
 WEEKLY_RE = re.compile(r"^researchlens_weekly_(\d{4}W\d{2})_(\d{8}T\d{6}Z)(?:_[A-Za-z0-9]+)?\.dump$")
 LABEL_RE = re.compile(r"^researchlens_label_([A-Za-z0-9][A-Za-z0-9_-]{0,47})_(\d{8}T\d{6}Z)(?:_[A-Za-z0-9]+)?\.dump$")
+SHA_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 
-def parse_ts(raw: str) -> datetime.datetime:
-    return datetime.datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+TYPE_RANK = {"daily": 1, "weekly": 2, "label": 3}
 
-dailies = []
-weeklies = []
-labels = []
+warnings = []
+def warn(msg: str) -> None:
+    warnings.append(msg)
+    print(f"WARN: {msg}", file=sys.stderr)
 
-for entry in backup_dir.iterdir():
-    if not entry.is_file() or entry.is_symlink():
-        continue
-    name = entry.name
-    m = DAILY_RE.match(name)
-    if m:
-        dailies.append((parse_ts(m.group(1)), name, entry))
-        continue
-    m = WEEKLY_RE.match(name)
-    if m:
-        weeklies.append((parse_ts(m.group(2)), name, entry))
-        continue
-    m = LABEL_RE.match(name)
-    if m:
-        labels.append((parse_ts(m.group(2)), name, entry))
+def flush_warnings() -> None:
+    if warnings:
+        with warnings_path.open("a", encoding="utf-8") as fh:
+            for msg in warnings:
+                fh.write(msg + "\n")
 
-all_valid = sorted(dailies + weeklies + labels, key=lambda x: (x[0], x[1]), reverse=True)
-if not all_valid:
+def parse_ts(raw: str):
+    try:
+        return datetime.datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+def check_infra_ready() -> None:
+    try:
+        r = subprocess.run(
+            ["docker", "image", "inspect", pg_image],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+    except Exception as exc:
+        print(f"ERROR: Docker image check failed for {pg_image}: {exc}", file=sys.stderr)
+        flush_warnings()
+        raise SystemExit(20)
+    if r.returncode != 0:
+        print(
+            f"ERROR: PostgreSQL image '{pg_image}' is not available locally; "
+            "skipping promotion/pruning without deleting backups.",
+            file=sys.stderr,
+        )
+        flush_warnings()
+        raise SystemExit(20)
+
+def validate_checksum_strict(dump_path: Path):
+    sha_path = dump_path.with_name(dump_path.name[:-5] + ".sha256")
+    if sha_path.is_symlink() or not sha_path.is_file():
+        return False, "missing or non-regular checksum file"
+    try:
+        raw = sha_path.read_text(encoding="utf-8")
+    except Exception as exc:
+        return False, f"unreadable checksum file ({exc})"
+    lines = [ln.rstrip("\r\n") for ln in raw.splitlines() if ln.strip() != ""]
+    if len(lines) != 1:
+        return False, f"malformed checksum file (expected 1 non-empty line, got {len(lines)})"
+    m = SHA_LINE_RE.match(lines[0])
+    if not m:
+        return False, "malformed checksum line format"
+    target_name = m.group(2)
+    if "/" in target_name or "\\" in target_name or ".." in target_name.split("/") or target_name != dump_path.name:
+        return False, f"checksum target mismatch or unsafe path ({target_name!r})"
+    try:
+        proc = subprocess.run(
+            ["sha256sum", "-c", sha_path.name],
+            cwd=str(backup_dir),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+        )
+    except Exception as exc:
+        return False, f"sha256sum execution failed ({exc})"
+    if proc.returncode != 0:
+        return False, "SHA-256 checksum mismatch"
+    return True, ""
+
+validation_cache: dict[str, tuple[str, str]] = {}
+if current_final:
+    validation_cache[current_final] = ("valid", "")
+
+def validate_archive(dump_path: Path) -> tuple[str, str]:
+    """Return ('valid'|'invalid'|'infra_error', reason)."""
+    name = dump_path.name
+    if name in validation_cache:
+        return validation_cache[name]
+
+    if dump_path.is_symlink() or not dump_path.is_file():
+        res = ("invalid", "not a regular non-symlink file")
+        validation_cache[name] = res
+        return res
+
+    ok_sha, reason = validate_checksum_strict(dump_path)
+    if not ok_sha:
+        res = ("invalid", reason)
+        validation_cache[name] = res
+        return res
+
+    try:
+        proc = subprocess.run(
+            [
+                "docker", "run", "--rm", "--pull=never", "--network=none",
+                "-v", f"{dump_path}:/backup/target.dump:ro",
+                pg_image,
+                "pg_restore", "--list", "/backup/target.dump",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+        )
+    except Exception as exc:
+        res = ("infra_error", f"docker pg_restore execution failed ({exc})")
+        validation_cache[name] = res
+        return res
+
+    if proc.returncode == 0:
+        res = ("valid", "")
+        validation_cache[name] = res
+        return res
+
+    err_txt = (proc.stderr or "").strip()
+    infra_markers = ("docker:", "Cannot connect to the Docker daemon", "Unable to find image", "permission denied")
+    if proc.returncode in (125, 126, 127) or any(mk in err_txt for mk in infra_markers):
+        res = ("infra_error", err_txt or f"docker exited {proc.returncode}")
+    elif "pg_restore:" in err_txt or proc.returncode == 1:
+        res = ("invalid", f"pg_restore --list failed: {err_txt or 'exit 1'}")
+    else:
+        res = ("infra_error", err_txt or f"unexpected exit {proc.returncode}")
+    validation_cache[name] = res
+    return res
+
+def scan_candidates():
+    dailies, weeklies, labels = [], [], []
+    for entry in backup_dir.iterdir():
+        name = entry.name
+        if name.startswith(".") or name == "last_backup_status.json":
+            continue
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        m = DAILY_RE.match(name)
+        if m:
+            ts = parse_ts(m.group(1))
+            if ts is None:
+                warn(f"Ignoring daily backup with invalid UTC timestamp: {name}")
+                continue
+            dailies.append((ts, TYPE_RANK["daily"], name, entry, None))
+            continue
+        m = WEEKLY_RE.match(name)
+        if m:
+            ts = parse_ts(m.group(2))
+            if ts is None:
+                warn(f"Ignoring weekly backup with invalid UTC timestamp: {name}")
+                continue
+            weeklies.append((ts, TYPE_RANK["weekly"], name, entry, m.group(1)))
+            continue
+        m = LABEL_RE.match(name)
+        if m:
+            ts = parse_ts(m.group(2))
+            if ts is None:
+                warn(f"Ignoring labelled backup with invalid UTC timestamp: {name}")
+                continue
+            labels.append((ts, TYPE_RANK["label"], name, entry, m.group(1)))
+    return dailies, weeklies, labels
+
+def abort_infra(reason: str) -> None:
+    print(f"ERROR: Validation infrastructure failure (no backups deleted): {reason}", file=sys.stderr)
+    flush_warnings()
+    raise SystemExit(20)
+
+check_infra_ready()
+
+mode = os.environ.get("PHASE", "all")
+dailies, weeklies, labels = scan_candidates()
+
+if mode == "check_weekly":
+    # Inspect ALL weekly candidates for current ISO week.
+    matches = sorted(
+        [item for item in weeklies if item[4] == iso_week],
+        key=lambda x: (x[0], x[1], x[2]),
+        reverse=True,
+    )
+    for _ts, _rank, name, path, _wk in matches:
+        status, reason = validate_archive(path)
+        if status == "infra_error":
+            abort_infra(reason)
+        if status == "valid":
+            flush_warnings()
+            print(f"VALID_WEEKLY_EXISTS:{name}")
+            raise SystemExit(0)
+        warn(f"Preserving invalid weekly candidate for {iso_week}: {name} ({reason})")
+    flush_warnings()
+    print("WEEKLY_NEEDED")
     raise SystemExit(0)
-newest_overall = all_valid[0][1]
 
-protected = {newest_overall}
+# Phase: prune
+all_candidates = sorted(dailies + weeklies + labels, key=lambda x: (x[0], x[1], x[2]), reverse=True)
+newest_valid_overall = None
+for _ts, _rank, name, path, _meta in all_candidates:
+    status, reason = validate_archive(path)
+    if status == "infra_error":
+        abort_infra(reason)
+    if status == "valid":
+        newest_valid_overall = name
+        break
+    warn(f"Preserving invalid backup candidate: {name} ({reason})")
+
+if newest_valid_overall is None:
+    warn("No valid backup anchor found; skipping retention pruning to protect existing files.")
+    flush_warnings()
+    raise SystemExit(0)
+
+protected = {newest_valid_overall}
 if current_final:
     protected.add(current_final)
+current_weekly = os.environ.get("CURRENT_WEEKLY", "")
 if current_weekly:
     protected.add(current_weekly)
 
@@ -273,36 +512,63 @@ cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=
 def remove_pair(dump_path: Path) -> None:
     sha_path = dump_path.with_name(dump_path.name[:-5] + ".sha256")
     dump_path.unlink(missing_ok=True)
-    sha_path.unlink(missing_ok=True)
+    if sha_path.exists() and not sha_path.is_symlink():
+        sha_path.unlink(missing_ok=True)
     print(f"PRUNED: {dump_path.name}")
 
-# Daily retention: strictly older than RETENTION_DAYS, never newest overall or current.
-for ts, name, path in sorted(dailies, key=lambda x: (x[0], x[1])):
+# Daily retention: preserve newest valid overall, current, and any invalid archive.
+for ts, _rank, name, path, _meta in sorted(dailies, key=lambda x: (x[0], x[2])):
     if name in protected:
         continue
     if ts < cutoff:
+        status, reason = validate_archive(path)
+        if status == "infra_error":
+            abort_infra(reason)
+        if status == "invalid":
+            warn(f"Preserving invalid daily backup past retention: {name} ({reason})")
+            continue
         remove_pair(path)
 
-# Weekly retention: keep newest WEEKLY_RETENTION weekly archives (never newest overall or current).
-weeklies_sorted = sorted(weeklies, key=lambda x: (x[0], x[1]), reverse=True)
-for ts, name, path in weeklies_sorted[weekly_retention:]:
-    if name in protected:
+# Weekly retention: count ONLY valid weekly archives; preserve invalid archives without consuming slots.
+valid_weeklies_kept = 0
+for ts, _rank, name, path, _wk in sorted(weeklies, key=lambda x: (x[0], x[2]), reverse=True):
+    status, reason = validate_archive(path)
+    if status == "infra_error":
+        abort_infra(reason)
+    if status == "invalid":
+        warn(f"Preserving invalid weekly backup: {name} ({reason})")
+        continue
+    if valid_weeklies_kept < weekly_retention or name in protected:
+        valid_weeklies_kept += 1
         continue
     remove_pair(path)
+
+flush_warnings()
 PY
+    )" || return $?
+
+    printf '%s\n' "$weekly_out"
 }
 
 promote_weekly_if_needed() {
-    local iso_week existing weekly_final weekly_sha_final weekly_sha_hex
+    local iso_week check_out weekly_base weekly_final weekly_sha_final weekly_sha_hex suffix=0
     iso_week="$(date -u +%GW%V)"
-    existing="$(find "$BACKUP_DIR" -maxdepth 1 -type f -name "researchlens_weekly_${iso_week}_*.dump" | head -n 1 || true)"
-    if [[ -n "$existing" ]]; then
+
+    check_out="$(PHASE=check_weekly run_maintenance_after_backup "$iso_week")" \
+        || die "Integrity check for weekly promotion failed; no existing backups were deleted."
+    if grep -q '^VALID_WEEKLY_EXISTS:' <<<"$check_out"; then
         return 0
     fi
 
-    WEEKLY_NAME="researchlens_weekly_${iso_week}_${UTC_STAMP}.dump"
+    weekly_base="researchlens_weekly_${iso_week}_${UTC_STAMP}"
+    while [[ -e "${BACKUP_DIR}/${weekly_base}.dump" || -e "${BACKUP_DIR}/${weekly_base}.sha256" ]]; do
+        suffix=$((suffix + 1))
+        weekly_base="researchlens_weekly_${iso_week}_${UTC_STAMP}r${suffix}"
+    done
+
+    WEEKLY_NAME="${weekly_base}.dump"
     weekly_final="${BACKUP_DIR}/${WEEKLY_NAME}"
-    weekly_sha_final="${BACKUP_DIR}/researchlens_weekly_${iso_week}_${UTC_STAMP}.sha256"
+    weekly_sha_final="${BACKUP_DIR}/${weekly_base}.sha256"
     WEEKLY_TMP_DUMP="$(mktemp "${BACKUP_DIR}/.weekly_tmp.XXXXXX.dump")"
     WEEKLY_TMP_SHA="$(mktemp "${BACKUP_DIR}/.weekly_tmp.XXXXXX.sha256")"
     rm -f "$WEEKLY_TMP_DUMP"
@@ -320,15 +586,22 @@ promote_weekly_if_needed() {
     mv -f "$WEEKLY_TMP_SHA" "$weekly_sha_final"
     WEEKLY_TMP_SHA=""
 
-    (cd "$BACKUP_DIR" && sha256sum -c "researchlens_weekly_${iso_week}_${UTC_STAMP}.sha256" >/dev/null) \
+    (cd "$BACKUP_DIR" && sha256sum -c "${weekly_base}.sha256" >/dev/null) \
         || die "Weekly backup checksum verification failed."
     printf 'WEEKLY_CREATED: %s\n' "$WEEKLY_NAME"
+}
+
+prune_backups() {
+    local iso_week
+    iso_week="$(date -u +%GW%V)"
+    PHASE=prune CURRENT_WEEKLY="$WEEKLY_NAME" run_maintenance_after_backup "$iso_week" \
+        || die "Integrity-aware retention failed due to validation infrastructure error; no additional backups were deleted."
 }
 
 main() {
     parse_args "$@"
 
-    for cmd in docker flock sha256sum df awk python3 date mktemp ln cp chmod mv rm find head; do
+    for cmd in docker flock sha256sum df awk python3 date mktemp ln cp chmod mv rm stat id grep wc tr; do
         require_cmd "$cmd"
     done
 
@@ -346,22 +619,30 @@ main() {
     [[ "$(basename "$COMPOSE_FILE")" != "docker-compose.yml" ]] \
         || die "Refusing to use development Compose file: ${COMPOSE_FILE}" 2
     [[ -f "$ENV_FILE" && -r "$ENV_FILE" ]] || die "ENV_FILE is missing or unreadable: ${ENV_FILE}" 2
-    [[ -d "$LOCK_DIR" ]] || die "LOCK_DIR does not exist: ${LOCK_DIR}" 2
+
+    # Persistent lock directory check (must exist, not be a symlink, owned by invoking user, no g+w/o+w).
+    validate_lock_dir
+    LOCK_FILE="${LOCK_DIR}/researchlens-backup-${COMPOSE_PROJECT}.lock"
+    [[ ! -L "$LOCK_FILE" ]] || die "Refusing symlinked lock file: ${LOCK_FILE}" 2
 
     # Acquire project-scoped non-blocking lock BEFORE registering failure status trap.
     # Lock contention exits cleanly without touching an active backup's status file.
-    LOCK_FILE="${LOCK_DIR}/researchlens-backup-${COMPOSE_PROJECT}.lock"
-    exec 9>"$LOCK_FILE"
+    exec 9>>"$LOCK_FILE"
+    chmod 600 "$LOCK_FILE" || true
     if ! flock -n 9; then
         printf 'INFO: Another backup is already running for project %s; exiting without changing status.\n' "$COMPOSE_PROJECT" >&2
         exit 75
     fi
     LOCK_ACQUIRED=1
+    WARNINGS_FILE="$(mktemp)"
     trap cleanup_on_exit EXIT
 
     # Validate production Compose file and target DB service.
     compose_cmd config --services | grep -Fxq "$DB_SERVICE" \
         || die "Service '${DB_SERVICE}' not found in ${COMPOSE_FILE}." 2
+
+    PG_IMAGE="$(detect_pg_image)"
+    [[ -n "$PG_IMAGE" ]] || die "Could not determine PostgreSQL image from ${COMPOSE_FILE}." 2
 
     # Check host destination free space using POSIX df -Pk on nearest existing parent.
     local check_path min_free_kib
@@ -446,7 +727,7 @@ main() {
     (cd "$BACKUP_DIR" && sha256sum -c "$final_sha_name" >/dev/null) \
         || die "Final SHA-256 verification failed for ${FINAL_NAME}."
 
-    # Weekly promotion & retention run ONLY after successful verified backup.
+    # Integrity-aware weekly promotion & retention run ONLY after new backup passes verification.
     if [[ "$BACKUP_TYPE" == "daily" ]]; then
         promote_weekly_if_needed
         prune_backups

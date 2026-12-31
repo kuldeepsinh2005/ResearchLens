@@ -2,3 +2,4 @@
 *.service text eol=lf
 *.timer text eol=lf
 scripts/systemd/*.env.example text eol=lf
+scripts/systemd/*.conf text eol=lf
