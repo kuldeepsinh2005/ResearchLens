@@ -2,6 +2,11 @@
 
 from django.urls import path
 
+from .analytics_views import (
+    PublicationAnalyticsExportView,
+    PublicationAnalyticsPublicationsView,
+    PublicationAnalyticsSummaryView,
+)
 from .retrieval_views import (
     PublicationFTSSearchView,
     PublicationHybridSearchView,
@@ -49,6 +54,17 @@ app_name = "publications"
 
 urlpatterns = [
     path("", PublicationListView.as_view(), name="publication-list"),
+    path("analytics/", PublicationAnalyticsSummaryView.as_view(), name="publication-analytics-summary"),
+    path(
+        "analytics/publications/",
+        PublicationAnalyticsPublicationsView.as_view(),
+        name="publication-analytics-publications",
+    ),
+    path(
+        "analytics/export/",
+        PublicationAnalyticsExportView.as_view(),
+        name="publication-analytics-export",
+    ),
     path("search/fts/", PublicationFTSSearchView.as_view(), name="publication-search-fts"),
     path("search/vector/", PublicationVectorSearchView.as_view(), name="publication-search-vector"),
     path("search/hybrid/", PublicationHybridSearchView.as_view(), name="publication-search-hybrid"),

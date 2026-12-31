@@ -39,6 +39,11 @@ export default function Layout() {
             <NavLink to="/publications" className={navLinkClass}>
               Publications
             </NavLink>
+            {isAuthenticated && (
+              <NavLink to="/analytics" className={navLinkClass}>
+                Analytics
+              </NavLink>
+            )}
             <NavLink to="/assistant" className={navLinkClass}>
               Assistant
             </NavLink>

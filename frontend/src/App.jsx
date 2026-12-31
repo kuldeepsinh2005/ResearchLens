@@ -4,6 +4,7 @@ import ProtectedRoute from "./components/ProtectedRoute.jsx";
 import { AssistantProvider } from "./context/AssistantContext.jsx";
 import { AuthProvider } from "./context/AuthContext.jsx";
 import AdminWorkspacePage from "./pages/AdminWorkspacePage.jsx";
+import AnalyticsPage from "./pages/AnalyticsPage.jsx";
 import AssistantPage from "./pages/AssistantPage.jsx";
 import FacultyDirectoryPage from "./pages/FacultyDirectoryPage.jsx";
 import FacultyProfilePage from "./pages/FacultyProfilePage.jsx";
@@ -25,6 +26,14 @@ export default function App() {
               <Route path="/faculty/:id" element={<FacultyProfilePage />} />
               <Route path="/publications" element={<PublicationsPage />} />
               <Route path="/publications/:id" element={<PublicationDetailPage />} />
+              <Route
+                path="/analytics"
+                element={
+                  <ProtectedRoute>
+                    <AnalyticsPage />
+                  </ProtectedRoute>
+                }
+              />
               <Route path="/assistant" element={<AssistantPage />} />
               <Route path="/login" element={<LoginPage />} />
               <Route path="/forgot-password" element={<ForgotPasswordPage />} />

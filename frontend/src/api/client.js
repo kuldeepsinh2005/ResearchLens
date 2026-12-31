@@ -146,6 +146,73 @@ export async function apiRequest(
   return data;
 }
 
+function extractFilenameFromDisposition(headerValue, fallback = "export.csv") {
+  if (!headerValue || typeof headerValue !== "string") return fallback;
+  const utf8Match = headerValue.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (utf8Match && utf8Match[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, "")) || fallback;
+    } catch {
+      return utf8Match[1].trim().replace(/^["']|["']$/g, "") || fallback;
+    }
+  }
+  const basicMatch = headerValue.match(/filename\s*=\s*("?)([^";]+)\1/i);
+  if (basicMatch && basicMatch[2]) {
+    return basicMatch[2].trim() || fallback;
+  }
+  return fallback;
+}
+
+export async function apiDownloadBlob(
+  path,
+  { auth = true, signal = undefined, fallbackFilename = "export.csv", _retry = false } = {}
+) {
+  const headers = { Accept: "text/csv, application/json" };
+  if (auth) {
+    const token = getAccessToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
+
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    method: "GET",
+    headers,
+    signal,
+  });
+
+  if (response.status === 401 && auth && !_retry && getRefreshToken()) {
+    await getValidRefreshedToken();
+    return apiDownloadBlob(path, { auth, signal, fallbackFilename, _retry: true });
+  }
+
+  if (!response.ok) {
+    let data = null;
+    const text = await response.text();
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = text;
+      }
+    }
+    const err = new ApiError(
+      `Download failed (${response.status})`,
+      response.status,
+      data
+    );
+    err.message = formatApiError(err, `Download failed (${response.status})`);
+    throw err;
+  }
+
+  const blob = await response.blob();
+  const filename = extractFilenameFromDisposition(
+    response.headers.get("Content-Disposition"),
+    fallbackFilename
+  );
+  return { blob, filename };
+}
+
 function toQueryString(params = {}) {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -394,4 +461,23 @@ export const assistantV2Api = {
     apiRequest("/assistant/v2/plan/", { method: "POST", body: payload, signal }),
   ask: (payload, { signal } = {}) =>
     apiRequest("/assistant/v2/ask/", { method: "POST", body: payload, signal }),
+};
+
+export const analyticsApi = {
+  getSummary: (params = {}, { signal } = {}) =>
+    apiRequest(`/publications/analytics/${toQueryString(params)}`, { auth: true, signal }),
+  listPublications: (params = {}, { signal } = {}) =>
+    apiRequest(`/publications/analytics/publications/${toQueryString(params)}`, {
+      auth: true,
+      signal,
+    }),
+  exportCsv: (table, params = {}, { signal } = {}) =>
+    apiDownloadBlob(
+      `/publications/analytics/export/${toQueryString({ ...params, table })}`,
+      {
+        auth: true,
+        signal,
+        fallbackFilename: `researchlens-analytics-${table}.csv`,
+      }
+    ),
 };
