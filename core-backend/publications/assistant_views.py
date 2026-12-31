@@ -8,9 +8,15 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from assistant.admission import (
+    QAOverloadedError,
+    build_qa_overloaded_v1_response,
+    qa_admission_slot,
+)
+
 from .answer_generator import generate_grounded_answer
 from .context_builder import execute_plan_and_build_context, validate_context_limits
-from .query_planner import plan_query, validate_conversation_context
+from .query_planner import plan_query, validate_conversation_context, validate_question
 
 
 class AssistantPlanView(APIView):
@@ -28,10 +34,14 @@ class AssistantPlanView(APIView):
             data.get("max_faculty"),
         )
         conversation_context = validate_conversation_context(data.get("conversation_context"))
-        plan = plan_query(
-            data.get("question"),
-            conversation_context=conversation_context,
-        )
+        question = validate_question(data.get("question"))
+        try:
+            plan = plan_query(
+                question,
+                conversation_context=conversation_context,
+            )
+        except QAOverloadedError as exc:
+            return build_qa_overloaded_v1_response(exc)
         context = execute_plan_and_build_context(
             plan,
             max_publications=max_pubs,
@@ -64,20 +74,25 @@ class AssistantAskView(APIView):
             data.get("max_faculty"),
         )
         conversation_context = validate_conversation_context(data.get("conversation_context"))
-        plan = plan_query(
-            data.get("question"),
-            conversation_context=conversation_context,
-        )
-        context = execute_plan_and_build_context(
-            plan,
-            max_publications=max_pubs,
-            max_faculty=max_faculty,
-        )
-        generated = generate_grounded_answer(
-            plan,
-            context,
-            recent_messages=conversation_context["recent_messages"],
-        )
+        question = validate_question(data.get("question"))
+        try:
+            with qa_admission_slot():
+                plan = plan_query(
+                    question,
+                    conversation_context=conversation_context,
+                )
+                context = execute_plan_and_build_context(
+                    plan,
+                    max_publications=max_pubs,
+                    max_faculty=max_faculty,
+                )
+                generated = generate_grounded_answer(
+                    plan,
+                    context,
+                    recent_messages=conversation_context["recent_messages"],
+                )
+        except QAOverloadedError as exc:
+            return build_qa_overloaded_v1_response(exc)
 
         http_status = (
             status.HTTP_503_SERVICE_UNAVAILABLE

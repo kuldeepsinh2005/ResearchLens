@@ -548,8 +548,12 @@ def generate_grounded_answer(
         f"{json.dumps(user_payload, ensure_ascii=False)}"
     )
 
+    from assistant.admission import build_ollama_httpx_timeout, release_idle_db_connections
+
+    release_idle_db_connections()
+    client_timeout = build_ollama_httpx_timeout(timeout)
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with httpx.Client(timeout=client_timeout) as client:
             response = client.post(
                 f"{base_url}/api/generate",
                 json={

@@ -22,10 +22,19 @@ from faculty.identifiers import normalize_openalex_id, normalize_orcid
 from .models import MetadataSource, VenueType
 from .services import _unescape_text_entities, normalize_abstract_text, normalize_doi, normalize_title
 
+PROVIDER_CONNECT_TIMEOUT_SECONDS = 3.0
 PROVIDER_TIMEOUT_SECONDS = 8.0
 MAX_QUERY_RESULTS = 10
 MAX_RETRY_AFTER_WAIT_SECONDS = 3.0
 SUPPORTED_ENRICHMENT_PROVIDERS = (MetadataSource.CROSSREF, MetadataSource.OPENALEX)
+
+
+def _build_provider_timeout(timeout: float | httpx.Timeout) -> httpx.Timeout:
+    if isinstance(timeout, httpx.Timeout):
+        return timeout
+    read_s = max(0.5, float(timeout))
+    connect_s = min(PROVIDER_CONNECT_TIMEOUT_SECONDS, read_s)
+    return httpx.Timeout(connect=connect_s, read=read_s, write=connect_s, pool=connect_s)
 
 logger = logging.getLogger(__name__)
 
@@ -45,13 +54,14 @@ _active_http_clients: contextvars.ContextVar[dict[str, httpx.Client] | None] = (
 @contextlib.contextmanager
 def enrichment_http_client(timeout: float = PROVIDER_TIMEOUT_SECONDS):
     """Provide request-scoped httpx.Client instances reused per provider and always closed."""
+    client_timeout = _build_provider_timeout(timeout)
     with contextlib.ExitStack() as stack:
         clients = {
             MetadataSource.CROSSREF: stack.enter_context(
-                httpx.Client(timeout=timeout, headers=CrossrefClient(timeout=timeout)._headers())
+                httpx.Client(timeout=client_timeout, headers=CrossrefClient(timeout=timeout)._headers())
             ),
             MetadataSource.OPENALEX: stack.enter_context(
-                httpx.Client(timeout=timeout, headers=OpenAlexClient(timeout=timeout)._headers())
+                httpx.Client(timeout=client_timeout, headers=OpenAlexClient(timeout=timeout)._headers())
             ),
         }
         token = _active_http_clients.set(clients)
@@ -521,7 +531,7 @@ class CrossrefClient:
             if shared_client is not None:
                 response = shared_client.get(url, params=params)
             else:
-                with httpx.Client(timeout=self.timeout, headers=self._headers()) as client:
+                with httpx.Client(timeout=_build_provider_timeout(self.timeout), headers=self._headers()) as client:
                     response = client.get(url, params=params)
         except httpx.TimeoutException as exc:
             _record_provider_event(
@@ -787,7 +797,7 @@ class OpenAlexClient:
             if shared_client is not None:
                 response = shared_client.get(url, params=params)
             else:
-                with httpx.Client(timeout=self.timeout, headers=self._headers()) as client:
+                with httpx.Client(timeout=_build_provider_timeout(self.timeout), headers=self._headers()) as client:
                     response = client.get(url, params=params)
         except httpx.TimeoutException as exc:
             _record_provider_event(
@@ -1085,7 +1095,7 @@ class OpenAlexClient:
 
                 requests_made += 1
                 try:
-                    with httpx.Client(timeout=self.timeout, headers=self._headers()) as client:
+                    with httpx.Client(timeout=_build_provider_timeout(self.timeout), headers=self._headers()) as client:
                         response = client.get(self.BASE_URL, params=params)
                 except httpx.TimeoutException:
                     warnings.append("OpenAlex author works request timed out.")

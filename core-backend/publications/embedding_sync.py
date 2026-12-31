@@ -13,9 +13,12 @@ from typing import Any, Callable
 from django.conf import settings
 from django.db import transaction
 
+from config.env_validation import validate_float_value
 from faculty.models import FacultyProfile
 
 from .embedding_client import (
+    DEFAULT_EMBEDDING_CONNECT_TIMEOUT,
+    DEFAULT_SYNC_EMBEDDING_READ_TIMEOUT,
     EXPECTED_EMBEDDING_DIMENSIONS,
     EmbeddingClientError,
     generate_embeddings,
@@ -54,6 +57,15 @@ def _get_configured_dimensions() -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value != EMBEDDING_DIMENSIONS:
         return EMBEDDING_DIMENSIONS
     return value
+
+
+def _get_configured_sync_read_timeout() -> float:
+    return validate_float_value(
+        "EMBEDDING_SYNC_READ_TIMEOUT_SECONDS",
+        getattr(settings, "EMBEDDING_SYNC_READ_TIMEOUT_SECONDS", DEFAULT_SYNC_EMBEDDING_READ_TIMEOUT),
+        min_value=1.0,
+        max_value=30.0,
+    )
 
 
 def _sync_record_embedding(
@@ -117,6 +129,8 @@ def _sync_record_embedding(
             [text],
             expected_dimensions=dimensions,
             expected_model=model_name,
+            connect_timeout=DEFAULT_EMBEDDING_CONNECT_TIMEOUT,
+            read_timeout=_get_configured_sync_read_timeout(),
         )
         vector = response["embeddings"][0]
         actual_model = response["model"]

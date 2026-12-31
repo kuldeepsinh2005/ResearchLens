@@ -139,6 +139,8 @@ def _embed_query_outside_tx(query: str) -> tuple[list[float], str]:
         expected_dimensions=dimensions,
         expected_model=model_name,
         is_query=True,
+        connect_timeout=2.0,
+        read_timeout=5.0,
     )
     return payload["embeddings"][0], payload["model"]
 

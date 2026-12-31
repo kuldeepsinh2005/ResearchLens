@@ -18,6 +18,7 @@ from typing import Any
 from django.conf import settings
 import httpx
 
+from assistant.admission import build_ollama_httpx_timeout, release_idle_db_connections
 from assistant.planner_schema import PLANNER_JSON_SCHEMA
 
 logger = logging.getLogger(__name__)
@@ -179,8 +180,10 @@ def call_ollama_chat_json(
     if getattr(settings, "OLLAMA_DISABLE_THINKING", False):
         body["think"] = False
 
+    release_idle_db_connections()
+    client_timeout = build_ollama_httpx_timeout(effective_timeout)
     try:
-        with httpx.Client(timeout=effective_timeout, follow_redirects=False) as client:
+        with httpx.Client(timeout=client_timeout, follow_redirects=False) as client:
             response = client.post(f"{base_url}/api/chat", json=body)
     except httpx.TimeoutException as exc:
         logger.warning("%s timed out (timeout=%.2fs).", label_prefix, effective_timeout)

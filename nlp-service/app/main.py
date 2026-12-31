@@ -24,6 +24,7 @@ from .embeddings import (
     EmbeddingInferenceError,
     EmbeddingModelUnavailableError,
     embedding_service,
+    inference_limiter,
 )
 
 
@@ -216,12 +217,12 @@ def _score_candidate(
 
 
 @app.get("/health/")
-def health() -> dict[str, str]:
+async def health() -> dict[str, str]:
     return {"service": "nlp", "status": "ok"}
 
 
 @app.get("/health/ready/")
-def health_ready():
+async def health_ready():
     status = embedding_service.status()
     if not status["ready"]:
         return JSONResponse(
@@ -260,13 +261,27 @@ class GenerateEmbeddingsResponse(BaseModel):
 
 
 @app.post("/nlp/embeddings/generate/", response_model=GenerateEmbeddingsResponse)
-def generate_embeddings(payload: GenerateEmbeddingsRequest) -> GenerateEmbeddingsResponse:
+def generate_embeddings(payload: GenerateEmbeddingsRequest):
+    permit = inference_limiter.try_acquire()
+    if permit is None:
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": "1"},
+            content={
+                "detail": "NLP inference service is currently busy. Please retry shortly.",
+                "code": "nlp_overloaded",
+            },
+        )
     try:
         vectors = embedding_service.embed_texts(payload.texts, is_query=payload.is_query)
     except EmbeddingModelUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except EmbeddingInferenceError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        # Hold the permit until synchronous model.encode() returns or raises;
+        # HTTP coroutine cancellation never frees capacity prematurely.
+        permit.release()
 
     return GenerateEmbeddingsResponse(
         model=embedding_service.model_name,

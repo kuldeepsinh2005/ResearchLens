@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import threading
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -16,11 +17,108 @@ logger = logging.getLogger(__name__)
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 DEFAULT_EMBEDDING_DIMENSIONS = 384
 DEFAULT_MODEL_CACHE_DIR = "/models"
+DEFAULT_NLP_MAX_CONCURRENT_REQUESTS = 2
+MIN_NLP_MAX_CONCURRENT_REQUESTS = 1
+MAX_NLP_MAX_CONCURRENT_REQUESTS = 16
 # Recommended BGE instruction prefix for short queries when encoding queries in later steps.
 BGE_QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: "
 
 MAX_BATCH_SIZE = 64
 MAX_TEXT_LENGTH = 8192
+
+
+def parse_nlp_max_concurrent_requests(raw: object | None = None) -> int:
+    """Validate NLP_MAX_CONCURRENT_REQUESTS as an integer within [1, 16]."""
+    value = os.getenv("NLP_MAX_CONCURRENT_REQUESTS") if raw is None else raw
+    if value is None:
+        return DEFAULT_NLP_MAX_CONCURRENT_REQUESTS
+    if isinstance(value, bool):
+        raise ValueError(
+            f"NLP_MAX_CONCURRENT_REQUESTS must be an integer between "
+            f"{MIN_NLP_MAX_CONCURRENT_REQUESTS} and {MAX_NLP_MAX_CONCURRENT_REQUESTS}, got {value!r}."
+        )
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or stripped.lower() in {"true", "false"}:
+            raise ValueError(
+                f"NLP_MAX_CONCURRENT_REQUESTS must be an integer between "
+                f"{MIN_NLP_MAX_CONCURRENT_REQUESTS} and {MAX_NLP_MAX_CONCURRENT_REQUESTS}, got {value!r}."
+            )
+        try:
+            parsed = int(stripped, 10)
+        except ValueError as exc:
+            raise ValueError(
+                f"NLP_MAX_CONCURRENT_REQUESTS must be an integer between "
+                f"{MIN_NLP_MAX_CONCURRENT_REQUESTS} and {MAX_NLP_MAX_CONCURRENT_REQUESTS}, got {value!r}."
+            ) from exc
+    else:
+        raise ValueError(
+            f"NLP_MAX_CONCURRENT_REQUESTS must be an integer between "
+            f"{MIN_NLP_MAX_CONCURRENT_REQUESTS} and {MAX_NLP_MAX_CONCURRENT_REQUESTS}, got {value!r}."
+        )
+
+    if parsed < MIN_NLP_MAX_CONCURRENT_REQUESTS or parsed > MAX_NLP_MAX_CONCURRENT_REQUESTS:
+        raise ValueError(
+            f"NLP_MAX_CONCURRENT_REQUESTS must be between "
+            f"{MIN_NLP_MAX_CONCURRENT_REQUESTS} and {MAX_NLP_MAX_CONCURRENT_REQUESTS}, got {parsed}."
+        )
+    return parsed
+
+
+class InferencePermit:
+    """Idempotent single-release permit bound to the semaphore that issued it."""
+
+    def __init__(self, limiter: InferenceConcurrencyLimiter) -> None:
+        self._limiter = limiter
+        self._lock = threading.Lock()
+        self._released = False
+
+    def release(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+        with self._limiter._state_lock:
+            if self._limiter._active > 0:
+                self._limiter._active -= 1
+        self._limiter._semaphore.release()
+
+
+class InferenceConcurrencyLimiter:
+    """Non-blocking, thread-safe concurrency gate for synchronous PyTorch inference.
+
+    Permits are acquired non-blockingly and released in a synchronous `finally`
+    block inside the worker thread executing `model.encode()`. Coroutine
+    cancellation therefore never frees a slot while inference is still running.
+    """
+
+    def __init__(self, max_concurrent: int | None = None) -> None:
+        limit = (
+            parse_nlp_max_concurrent_requests()
+            if max_concurrent is None
+            else parse_nlp_max_concurrent_requests(max_concurrent)
+        )
+        self._max_concurrent = limit
+        self._semaphore = threading.BoundedSemaphore(value=limit)
+        self._state_lock = threading.Lock()
+        self._active = 0
+
+    @property
+    def max_concurrent(self) -> int:
+        return self._max_concurrent
+
+    def active_count(self) -> int:
+        with self._state_lock:
+            return self._active
+
+    def try_acquire(self) -> InferencePermit | None:
+        if not self._semaphore.acquire(blocking=False):
+            return None
+        with self._state_lock:
+            self._active += 1
+        return InferencePermit(self)
 
 
 class EmbeddingModelUnavailableError(RuntimeError):
@@ -191,3 +289,4 @@ class EmbeddingService:
 
 
 embedding_service = EmbeddingService()
+inference_limiter = InferenceConcurrencyLimiter()

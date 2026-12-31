@@ -35,6 +35,7 @@ from assistant.config import DB_STATEMENT_TIMEOUT_MS, OVERALL_REQUEST_TIMEOUT_S
 from assistant.domain_gate import check_stage1_hard_block
 from assistant.entity_resolver import normalize_faculty_query, resolve_entity
 from assistant.evidence_builder import validate_external_url
+from assistant.admission import build_ollama_httpx_timeout, release_idle_db_connections
 from assistant.executor import read_only_timeout_block
 from assistant.ollama_client import (
     DEFAULT_OLLAMA_BASE_URL,
@@ -347,8 +348,10 @@ def call_ollama_tools_chat(
             "num_predict": num_predict,
         },
     }
+    release_idle_db_connections()
+    client_timeout = build_ollama_httpx_timeout(eff_timeout)
     try:
-        with httpx.Client(follow_redirects=False, timeout=eff_timeout) as client:
+        with httpx.Client(follow_redirects=False, timeout=client_timeout) as client:
             resp = client.post(url, json=payload)
     except httpx.TimeoutException as exc:
         logger.warning("Plan B Ollama tool chat timed out (timeout=%.2fs).", eff_timeout)

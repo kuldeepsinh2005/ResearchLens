@@ -268,6 +268,8 @@ def _embed_query(query: str) -> tuple[list[float], str]:
         expected_dimensions=dimensions,
         expected_model=model_name,
         is_query=True,
+        connect_timeout=2.0,
+        read_timeout=5.0,
     )
     return result["embeddings"][0], result["model"]
 

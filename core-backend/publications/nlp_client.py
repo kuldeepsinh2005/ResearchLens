@@ -11,7 +11,14 @@ from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_NLP_CONNECT_TIMEOUT_SECONDS = 2.0
 DEFAULT_NLP_TIMEOUT_SECONDS = 3.0
+
+
+def _build_nlp_timeout(read_timeout: float) -> httpx.Timeout:
+    read_s = max(0.5, float(read_timeout))
+    connect_s = min(DEFAULT_NLP_CONNECT_TIMEOUT_SECONDS, read_s)
+    return httpx.Timeout(connect=connect_s, read=read_s, write=connect_s, pool=connect_s)
 
 
 def _get_nlp_base_url() -> str:
@@ -72,7 +79,7 @@ def suggest_author_matches(
     }
 
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with httpx.Client(timeout=_build_nlp_timeout(timeout)) as client:
             resp = client.post(url, json=payload)
             resp.raise_for_status()
             data = resp.json()
@@ -150,7 +157,7 @@ def extract_topics(
     }
 
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with httpx.Client(timeout=_build_nlp_timeout(timeout)) as client:
             resp = client.post(url, json=payload)
             resp.raise_for_status()
             data = resp.json()

@@ -21,6 +21,12 @@ from assistant.compiler import compile_plan
 from assistant.config import OVERALL_REQUEST_TIMEOUT_S
 from assistant.types import CallerScope, DomainState
 
+from .admission import (
+    QAOverloadedError,
+    build_qa_overloaded_v2_ask_response,
+    build_qa_overloaded_v2_plan_response,
+    qa_admission_slot,
+)
 from .agent import run_agent_ask
 from .answer_generator import synthesize_and_verify_answer
 from .domain_gate import check_stage1_hard_block
@@ -168,13 +174,16 @@ class AssistantV2PlanView(APIView):
             )
 
         try:
-            outcome = plan_with_llm(
-                question=question,
-                context=reverified_ctx,
-                caller_scope=caller_scope,
-                trusted_uuids=trusted_uuids,
-                deadline_monotonic=deadline,
-            )
+            with qa_admission_slot():
+                outcome = plan_with_llm(
+                    question=question,
+                    context=reverified_ctx,
+                    caller_scope=caller_scope,
+                    trusted_uuids=trusted_uuids,
+                    deadline_monotonic=deadline,
+                )
+        except QAOverloadedError as exc:
+            return build_qa_overloaded_v2_plan_response(exc, duration_ms=_elapsed_ms(started))
         except OllamaPlannerError as exc:
             append_trace_entry(
                 safe_trace,
@@ -280,41 +289,45 @@ class AssistantV2AskView(APIView):
             )
 
         planner_mode = str(getattr(settings, "ASSISTANT_V2_PLANNER_MODE", "query_spec") or "query_spec").strip().lower()
-        if planner_mode == "tools":
-            from .tool_agent import run_tools_ask
+        try:
+            with qa_admission_slot():
+                if planner_mode == "tools":
+                    from .tool_agent import run_tools_ask
 
-            tools_result = run_tools_ask(question=question, validated_context=validated_ctx)
-            return Response(tools_result["body"], status=tools_result["http_status"])
+                    tools_result = run_tools_ask(question=question, validated_context=validated_ctx)
+                    return Response(tools_result["body"], status=tools_result["http_status"])
 
-        result = run_agent_ask(question=question, validated_context=validated_ctx)
-        body = dict(result["body"])
-        deadline_mono = result.get("_deadline_monotonic")
-        remaining_deadline_s = (
-            max(0.0, float(deadline_mono) - time.monotonic())
-            if isinstance(deadline_mono, (int, float))
-            else 0.0
-        )
+                result = run_agent_ask(question=question, validated_context=validated_ctx)
+                body = dict(result["body"])
+                deadline_mono = result.get("_deadline_monotonic")
+                remaining_deadline_s = (
+                    max(0.0, float(deadline_mono) - time.monotonic())
+                    if isinstance(deadline_mono, (int, float))
+                    else 0.0
+                )
 
-        # QA-5: Evidence construction, bounded synthesis (when factual data exists),
-        # and deterministic claim-to-evidence verification — strictly outside DB timeouts.
-        include_related_faculty = bool(result.get("_include_related_faculty"))
-        context_entities = tuple(result.get("_context_entities") or ())
-        recent_context = result.get("_recent_context")
-        bundle = build_evidence_bundle(body, include_related_faculty=include_related_faculty)
-        plan_summary = enrich_plan_summary_with_execution(
-            result.get("_plan_execution_summary"),
-            ask_body=body,
-            bundle=bundle,
-        )
-        verified, extra_warnings = synthesize_and_verify_answer(
-            question=question,
-            ask_body=body,
-            bundle=bundle,
-            remaining_deadline_s=remaining_deadline_s,
-            plan_summary=plan_summary,
-            context_entities=context_entities,
-            recent_context=recent_context,
-        )
+                # QA-5: Evidence construction, bounded synthesis (when factual data exists),
+                # and deterministic claim-to-evidence verification — strictly outside DB timeouts.
+                include_related_faculty = bool(result.get("_include_related_faculty"))
+                context_entities = tuple(result.get("_context_entities") or ())
+                recent_context = result.get("_recent_context")
+                bundle = build_evidence_bundle(body, include_related_faculty=include_related_faculty)
+                plan_summary = enrich_plan_summary_with_execution(
+                    result.get("_plan_execution_summary"),
+                    ask_body=body,
+                    bundle=bundle,
+                )
+                verified, extra_warnings = synthesize_and_verify_answer(
+                    question=question,
+                    ask_body=body,
+                    bundle=bundle,
+                    remaining_deadline_s=remaining_deadline_s,
+                    plan_summary=plan_summary,
+                    context_entities=context_entities,
+                    recent_context=recent_context,
+                )
+        except QAOverloadedError as exc:
+            return build_qa_overloaded_v2_ask_response(exc, duration_ms=_elapsed_ms(started))
 
         warnings = list(body.get("warnings") or [])
         for ew in extra_warnings:

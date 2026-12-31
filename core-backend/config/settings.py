@@ -7,6 +7,8 @@ from urllib.parse import unquote, urlparse
 
 from dotenv import load_dotenv
 
+from .env_validation import parse_float_env, parse_int_env
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR.parent / ".env")
 load_dotenv(BASE_DIR / ".env")
@@ -94,8 +96,14 @@ TEMPLATES = [
 WSGI_APPLICATION = "config.wsgi.application"
 ASGI_APPLICATION = "config.asgi.application"
 
+DB_CONN_MAX_AGE = parse_int_env("DB_CONN_MAX_AGE", 0, min_value=0, max_value=600)
+
 DATABASES = {
-    "default": _build_database_config(),
+    "default": {
+        **_build_database_config(),
+        "CONN_MAX_AGE": DB_CONN_MAX_AGE,
+        "CONN_HEALTH_CHECKS": DB_CONN_MAX_AGE > 0,
+    },
 }
 
 AUTH_PASSWORD_VALIDATORS = [
@@ -182,6 +190,15 @@ QUERY_PLANNER_TIMEOUT_SECONDS = float(os.getenv("QUERY_PLANNER_TIMEOUT_SECONDS",
 ASSISTANT_V2_PLANNER_TIMEOUT_SECONDS = float(os.getenv("ASSISTANT_V2_PLANNER_TIMEOUT_SECONDS", "25.0"))
 ASSISTANT_V2_ANSWER_TIMEOUT_SECONDS = float(os.getenv("ASSISTANT_V2_ANSWER_TIMEOUT_SECONDS", "25.0"))
 ASSISTANT_V2_REACT_THINKING = os.getenv("ASSISTANT_V2_REACT_THINKING", "true").strip().lower() in {"1", "true", "yes"}
+QA_MAX_CONCURRENT = parse_int_env("QA_MAX_CONCURRENT", 2, min_value=1, max_value=8)
+QA_MAX_WAITING = parse_int_env("QA_MAX_WAITING", 2, min_value=0, max_value=8)
+QA_QUEUE_WAIT_SECONDS = parse_float_env("QA_QUEUE_WAIT_SECONDS", 2.0, min_value=0.5, max_value=30.0)
+OLLAMA_CONNECT_TIMEOUT_SECONDS = parse_float_env(
+    "OLLAMA_CONNECT_TIMEOUT_SECONDS", 5.0, min_value=1.0, max_value=15.0
+)
+EMBEDDING_SYNC_READ_TIMEOUT_SECONDS = parse_float_env(
+    "EMBEDDING_SYNC_READ_TIMEOUT_SECONDS", 5.0, min_value=1.0, max_value=30.0
+)
 PUBLICATION_VECTOR_MIN_SIMILARITY = float(os.getenv("PUBLICATION_VECTOR_MIN_SIMILARITY", "0.62"))
 FACULTY_VECTOR_MIN_SIMILARITY = float(os.getenv("FACULTY_VECTOR_MIN_SIMILARITY", "0.60"))
 

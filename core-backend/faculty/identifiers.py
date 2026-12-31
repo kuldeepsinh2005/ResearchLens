@@ -11,7 +11,18 @@ import httpx
 from django.conf import settings
 from rest_framework.exceptions import ValidationError
 
+PROVIDER_CONNECT_TIMEOUT_SECONDS = 3.0
 PROVIDER_TIMEOUT_SECONDS = 8.0
+
+
+def _build_provider_timeout() -> httpx.Timeout:
+    connect_s = min(PROVIDER_CONNECT_TIMEOUT_SECONDS, PROVIDER_TIMEOUT_SECONDS)
+    return httpx.Timeout(
+        connect=connect_s,
+        read=PROVIDER_TIMEOUT_SECONDS,
+        write=connect_s,
+        pool=connect_s,
+    )
 
 _ORCID_RAW_RE = re.compile(r"^(?:https?://orcid\.org/)?(\d{4}-\d{4}-\d{4}-\d{3}[\dX])$", re.I)
 _ORCID_COMPACT_RE = re.compile(r"^(\d{15}[\dX])$", re.I)
@@ -198,7 +209,7 @@ def lookup_openalex_author(openalex_id: str) -> tuple[dict[str, Any] | None, str
     url = f"https://api.openalex.org/authors/{openalex_id}"
 
     try:
-        with httpx.Client(timeout=PROVIDER_TIMEOUT_SECONDS, headers=headers) as client:
+        with httpx.Client(timeout=_build_provider_timeout(), headers=headers) as client:
             resp = client.get(url, params=params)
     except httpx.TimeoutException:
         return None, "OpenAlex author lookup timed out."
@@ -238,7 +249,7 @@ def lookup_orcid_person(orcid: str) -> tuple[dict[str, Any] | None, str | None]:
     url = f"https://pub.orcid.org/v3.0/{orcid}/record"
 
     try:
-        with httpx.Client(timeout=PROVIDER_TIMEOUT_SECONDS, headers=headers) as client:
+        with httpx.Client(timeout=_build_provider_timeout(), headers=headers) as client:
             resp = client.get(url)
     except httpx.TimeoutException:
         return None, "ORCID lookup timed out."
@@ -399,7 +410,7 @@ def search_openalex_authors(
         params["mailto"] = mailto
 
     try:
-        with httpx.Client(timeout=PROVIDER_TIMEOUT_SECONDS, headers=_openalex_headers()) as client:
+        with httpx.Client(timeout=_build_provider_timeout(), headers=_openalex_headers()) as client:
             resp = client.get("https://api.openalex.org/authors", params=params)
     except httpx.TimeoutException:
         return [], "OpenAlex author search timed out."
@@ -475,7 +486,7 @@ def search_orcid_authors(
     params = {"q": query_name, "rows": rows}
 
     try:
-        with httpx.Client(timeout=PROVIDER_TIMEOUT_SECONDS, headers=headers) as client:
+        with httpx.Client(timeout=_build_provider_timeout(), headers=headers) as client:
             resp = client.get("https://pub.orcid.org/v3.0/expanded-search/", params=params)
     except httpx.TimeoutException:
         return [], "ORCID author search timed out."
@@ -634,7 +645,7 @@ def _fetch_openalex_candidate_works_evidence(openalex_id: str) -> dict[str, set[
         params["mailto"] = mailto
 
     try:
-        with httpx.Client(timeout=PROVIDER_TIMEOUT_SECONDS, headers=_openalex_headers()) as client:
+        with httpx.Client(timeout=_build_provider_timeout(), headers=_openalex_headers()) as client:
             resp = client.get("https://api.openalex.org/works", params=params)
         if resp.status_code != 200:
             return {"dois": set(), "titles": set(), "coauthors": set()}

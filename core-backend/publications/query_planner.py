@@ -1349,14 +1349,23 @@ def _ollama_intent_fallback(question: str) -> dict[str, Any]:
         f"Question: {question}"
     )
 
+    from assistant.admission import (
+        build_ollama_httpx_timeout,
+        qa_admission_slot,
+        release_idle_db_connections,
+    )
+
+    client_timeout = build_ollama_httpx_timeout(timeout)
     try:
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.post(
-                f"{str(base_url).rstrip('/')}/api/generate",
-                json={"model": model, "prompt": prompt, "stream": False, "format": "json"},
-            )
-            resp.raise_for_status()
-            payload = resp.json()
+        with qa_admission_slot():
+            release_idle_db_connections()
+            with httpx.Client(timeout=client_timeout) as client:
+                resp = client.post(
+                    f"{str(base_url).rstrip('/')}/api/generate",
+                    json={"model": model, "prompt": prompt, "stream": False, "format": "json"},
+                )
+                resp.raise_for_status()
+                payload = resp.json()
         raw_response = payload.get("response", "")
         if not isinstance(raw_response, str) or not raw_response.strip():
             raise ValueError("Empty Ollama response")
