@@ -294,6 +294,31 @@ SHA_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 
 TYPE_RANK = {"daily": 1, "weekly": 2, "label": 3}
 
+INFRA_MARKERS = (
+    "docker:",
+    "cannot connect to the docker daemon",
+    "is the docker daemon running",
+    "error response from daemon",
+    "unable to find image",
+    "no such image",
+    "pull access denied",
+    "permission denied",
+    "oci runtime",
+    "failed to create",
+    "failed to start",
+    "connection refused",
+)
+
+NON_CORRUPTION_PG_RESTORE_MARKERS = (
+    "could not open input file",
+    "no such file or directory",
+    "input/output error",
+    "cannot allocate memory",
+    "out of memory",
+    "too many open files",
+    "device or resource busy",
+)
+
 warnings = []
 def warn(msg: str) -> None:
     warnings.append(msg)
@@ -310,6 +335,58 @@ def parse_ts(raw: str):
         return datetime.datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
     except ValueError:
         return None
+
+def parse_iso_week(raw: str):
+    if len(raw) != 7 or raw[4] != "W":
+        return None
+    try:
+        iso_year = int(raw[:4])
+        iso_week = int(raw[5:7])
+        datetime.date.fromisocalendar(iso_year, iso_week, 1)
+    except ValueError:
+        return None
+    return iso_year, iso_week
+
+def validate_weekly_iso_week(iso_str: str, ts: datetime.datetime) -> tuple[bool, str]:
+    parsed = parse_iso_week(iso_str)
+    if parsed is None:
+        return False, f"invalid ISO week '{iso_str}'"
+    expected_year, expected_week = parsed
+    actual_iso = ts.isocalendar()
+    actual_year, actual_week = actual_iso[0], actual_iso[1]
+    if (actual_year, actual_week) != (expected_year, expected_week):
+        return False, (
+            f"ISO week mismatch: filename declares {expected_year:04d}W{expected_week:02d}, "
+            f"UTC timestamp belongs to {actual_year:04d}W{actual_week:02d}"
+        )
+    return True, ""
+
+def classify_pg_restore_result(returncode: int, stderr_text: str) -> tuple[str, str]:
+    """Classify docker/pg_restore --list outcome conservatively.
+
+    Returns ('valid'|'invalid'|'infra_error', reason).
+    Only demonstrably pg_restore-reported archive corruption is classified as 'invalid';
+    ambiguous exit codes and infrastructure/IO errors are treated as 'infra_error'.
+    """
+    if returncode == 0:
+        return "valid", ""
+
+    err_txt = (stderr_text or "").strip()
+    err_low = err_txt.lower()
+
+    if returncode in (125, 126, 127) or returncode < 0 or returncode >= 128:
+        return "infra_error", err_txt or f"docker exited {returncode}"
+    if any(marker in err_low for marker in INFRA_MARKERS):
+        return "infra_error", err_txt or f"docker exited {returncode}"
+
+    has_pg_restore_line = any(
+        ln.lstrip().lower().startswith("pg_restore:")
+        for ln in err_txt.splitlines()
+    )
+    if has_pg_restore_line and not any(marker in err_low for marker in NON_CORRUPTION_PG_RESTORE_MARKERS):
+        return "invalid", f"pg_restore --list failed: {err_txt}"
+
+    return "infra_error", err_txt or f"ambiguous exit {returncode} without pg_restore archive error"
 
 def check_infra_ready() -> None:
     try:
@@ -399,24 +476,16 @@ def validate_archive(dump_path: Path) -> tuple[str, str]:
             text=True,
             timeout=60,
         )
+    except subprocess.TimeoutExpired as exc:
+        res = ("infra_error", f"docker pg_restore timed out after {exc.timeout}s")
+        validation_cache[name] = res
+        return res
     except Exception as exc:
         res = ("infra_error", f"docker pg_restore execution failed ({exc})")
         validation_cache[name] = res
         return res
 
-    if proc.returncode == 0:
-        res = ("valid", "")
-        validation_cache[name] = res
-        return res
-
-    err_txt = (proc.stderr or "").strip()
-    infra_markers = ("docker:", "Cannot connect to the Docker daemon", "Unable to find image", "permission denied")
-    if proc.returncode in (125, 126, 127) or any(mk in err_txt for mk in infra_markers):
-        res = ("infra_error", err_txt or f"docker exited {proc.returncode}")
-    elif "pg_restore:" in err_txt or proc.returncode == 1:
-        res = ("invalid", f"pg_restore --list failed: {err_txt or 'exit 1'}")
-    else:
-        res = ("infra_error", err_txt or f"unexpected exit {proc.returncode}")
+    res = classify_pg_restore_result(proc.returncode, proc.stderr or "")
     validation_cache[name] = res
     return res
 
@@ -438,11 +507,16 @@ def scan_candidates():
             continue
         m = WEEKLY_RE.match(name)
         if m:
+            iso_str = m.group(1)
             ts = parse_ts(m.group(2))
             if ts is None:
                 warn(f"Ignoring weekly backup with invalid UTC timestamp: {name}")
                 continue
-            weeklies.append((ts, TYPE_RANK["weekly"], name, entry, m.group(1)))
+            ok_iso, iso_reason = validate_weekly_iso_week(iso_str, ts)
+            if not ok_iso:
+                warn(f"Preserving weekly backup with invalid ISO week metadata: {name} ({iso_reason})")
+                continue
+            weeklies.append((ts, TYPE_RANK["weekly"], name, entry, iso_str))
             continue
         m = LABEL_RE.match(name)
         if m:
@@ -451,6 +525,9 @@ def scan_candidates():
                 warn(f"Ignoring labelled backup with invalid UTC timestamp: {name}")
                 continue
             labels.append((ts, TYPE_RANK["label"], name, entry, m.group(1)))
+            continue
+        if name.startswith("researchlens_weekly_") and name.endswith(".dump"):
+            warn(f"Preserving malformed weekly backup filename: {name}")
     return dailies, weeklies, labels
 
 def abort_infra(reason: str) -> None:
@@ -516,6 +593,10 @@ def remove_pair(dump_path: Path) -> None:
         sha_path.unlink(missing_ok=True)
     print(f"PRUNED: {dump_path.name}")
 
+# Validate ALL candidate deletions first so an infra_error anywhere during retention
+# aborts before deleting any existing dump or checksum.
+pairs_to_prune: list[Path] = []
+
 # Daily retention: preserve newest valid overall, current, and any invalid archive.
 for ts, _rank, name, path, _meta in sorted(dailies, key=lambda x: (x[0], x[2])):
     if name in protected:
@@ -527,7 +608,7 @@ for ts, _rank, name, path, _meta in sorted(dailies, key=lambda x: (x[0], x[2])):
         if status == "invalid":
             warn(f"Preserving invalid daily backup past retention: {name} ({reason})")
             continue
-        remove_pair(path)
+        pairs_to_prune.append(path)
 
 # Weekly retention: count ONLY valid weekly archives; preserve invalid archives without consuming slots.
 valid_weeklies_kept = 0
@@ -541,6 +622,9 @@ for ts, _rank, name, path, _wk in sorted(weeklies, key=lambda x: (x[0], x[2]), r
     if valid_weeklies_kept < weekly_retention or name in protected:
         valid_weeklies_kept += 1
         continue
+    pairs_to_prune.append(path)
+
+for path in pairs_to_prune:
     remove_pair(path)
 
 flush_warnings()
@@ -550,9 +634,25 @@ PY
     printf '%s\n' "$weekly_out"
 }
 
+iso_week_from_utc_stamp() {
+    local stamp="$1"
+    local ts_part="${stamp%%_*}"
+    RL_TS_PART="$ts_part" python3 - <<'PY'
+import datetime, os, sys
+raw = os.environ["RL_TS_PART"]
+try:
+    ts = datetime.datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+except ValueError:
+    print(f"Invalid UTC timestamp prefix: {raw!r}", file=sys.stderr)
+    raise SystemExit(1)
+iso_year, iso_week, _iso_day = ts.isocalendar()
+print(f"{iso_year:04d}W{iso_week:02d}")
+PY
+}
+
 promote_weekly_if_needed() {
-    local iso_week check_out weekly_base weekly_final weekly_sha_final weekly_sha_hex suffix=0
-    iso_week="$(date -u +%GW%V)"
+    local iso_week="$1"
+    local check_out weekly_base weekly_final weekly_sha_final weekly_sha_hex suffix=0
 
     check_out="$(PHASE=check_weekly run_maintenance_after_backup "$iso_week")" \
         || die "Integrity check for weekly promotion failed; no existing backups were deleted."
@@ -592,10 +692,9 @@ promote_weekly_if_needed() {
 }
 
 prune_backups() {
-    local iso_week
-    iso_week="$(date -u +%GW%V)"
+    local iso_week="$1"
     PHASE=prune CURRENT_WEEKLY="$WEEKLY_NAME" run_maintenance_after_backup "$iso_week" \
-        || die "Integrity-aware retention failed due to validation infrastructure error; no additional backups were deleted."
+        || die "Integrity-aware retention failed due to validation infrastructure error; no existing backups were deleted."
 }
 
 main() {
@@ -678,6 +777,8 @@ main() {
     fi
 
     UTC_STAMP="$(date -u +%Y%m%dT%H%M%SZ)_$(printf '%05d' $$)"
+    BACKUP_ISO_WEEK="$(iso_week_from_utc_stamp "$UTC_STAMP")" \
+        || die "Failed to derive ISO week from backup timestamp '${UTC_STAMP}'."
     CONTAINER_TMP="/tmp/rl_backup_${UTC_STAMP}.dump"
 
     if [[ "$BACKUP_TYPE" == "label" ]]; then
@@ -729,8 +830,8 @@ main() {
 
     # Integrity-aware weekly promotion & retention run ONLY after new backup passes verification.
     if [[ "$BACKUP_TYPE" == "daily" ]]; then
-        promote_weekly_if_needed
-        prune_backups
+        promote_weekly_if_needed "$BACKUP_ISO_WEEK"
+        prune_backups "$BACKUP_ISO_WEEK"
     fi
 
     AVAILABLE_KIB="$(get_free_kib "$BACKUP_DIR")"

@@ -40,26 +40,28 @@ Configurable variables: `PROJECT_DIR`, `COMPOSE_PROJECT` (`rlprod`), `COMPOSE_FI
 - Weekly: `researchlens_weekly_<YYYYWVV>_<YYYYmmddTHHMMSSZ>_<pid>.dump` + `.sha256`
 - Labelled: `researchlens_label_<label>_<YYYYmmddTHHMMSSZ>_<pid>.dump` + `.sha256`
 
-Deterministic ordering when two valid filenames share the same UTC timestamp: `(timestamp, type_rank, filename)` with `label=3 > weekly=2 > daily=1`. Invalid calendar timestamps (e.g., `20261399T250000Z`), symlinks, hidden/temp files (`.backup_tmp.*`, `.weekly_tmp.*`, `.last_backup_status.*`, `last_backup_status.json`), and unrelated files are ignored safely.
+Deterministic ordering when two valid filenames share the same UTC timestamp: `(timestamp, type_rank, filename)` with `label=3 > weekly=2 > daily=1`. Invalid calendar timestamps (e.g., `20261399T250000Z`), impossible or mismatched ISO weeks on weekly filenames (e.g., `W00`, `W54`, `W99`, `W53` in a 52-week year, or `YYYYWVV` disagreeing with the embedded UTC timestamp's `isocalendar()`), symlinks, hidden/temp files (`.backup_tmp.*`, `.weekly_tmp.*`, `.last_backup_status.*`, `last_backup_status.json`), and unrelated files are ignored safely for ranking/promotion and preserved on disk with warnings.
 
 An archive is considered **valid** only when all 5 checks pass:
-1. Filename matches the expected daily/weekly/label pattern with a valid UTC calendar timestamp (regular non-symlink file).
+1. Filename matches the expected daily/weekly/label pattern with a valid UTC calendar timestamp (and, for weekly archives, a valid calendar ISO week matching the embedded UTC timestamp's ISO year and week via `isocalendar()`), as a regular non-symlink file.
 2. Matching regular non-symlink `.sha256` file exists.
 3. `.sha256` contains exactly one non-empty line matching `^([0-9a-f]{64})  (.+)$` with the exact `.dump` basename (no slashes, backslashes, `..`, or alternate filenames).
 4. `sha256sum -c` succeeds.
 5. `pg_restore --list` succeeds inside a disposable `--rm --pull=never --network=none` container using the configured local PostgreSQL image (`PG_IMAGE`).
 
-If Docker or the local image is unavailable during validation, `backup.sh` treats it as an infrastructure error and **does not delete any existing backup**.
+Only demonstrably `pg_restore`-reported archive-corruption errors are classified as `invalid`. Docker daemon errors, permission failures (case-insensitive), missing images, container startup failures, timeouts, and ambiguous non-zero exit codes (including bare exit code `1` without `pg_restore:` error output) are classified as `infra_error`. On any `infra_error`, `backup.sh` aborts weekly promotion or retention before deleting **any** existing dump or checksum, exits non-zero, and records `status: "failed"` for that run.
 
 **Integrity-aware weekly promotion:**
-- Inspects **all** weekly candidates matching the current ISO week (`%GW%V`), sorted newest-first.
+- Derives the weekly archive's ISO week (`YYYYWVV`) strictly from the backup's own `UTC_STAMP` captured before `pg_dump` (preventing Monday `00:00` UTC boundary mismatches).
+- Inspects **all** valid-pattern weekly candidates matching that ISO week (ISO year and week validated against the embedded timestamp), sorted newest-first.
 - Skips promotion only if at least one candidate passes full validity verification.
-- If all existing weekly candidates are invalid, preserves them with `WARN` messages and creates a new unique weekly archive (hard link `ln` on the same filesystem, or `cp -p` fallback) with its own basename `.sha256` without overwriting any existing filename.
+- If all existing weekly candidates are invalid or mismatched, preserves them with `WARN` messages and creates a new unique weekly archive (hard link `ln` on the same filesystem, or `cp -p` fallback) with its own basename `.sha256` without overwriting any existing filename.
 
 **Integrity-aware retention (runs only after the new backup passes verification):**
 - Lazily finds the newest **valid** backup overall and protects it (an invalid newer backup can never displace an older valid recovery point).
+- Validates all candidate deletions before removing any file so an `infra_error` encountered mid-retention aborts without deleting any existing dump or checksum.
 - Deletes **valid** daily pairs older than `RETENTION_DAYS` (`14`), excluding the newest valid overall and current backup.
-- Retains the newest `WEEKLY_RETENTION` (`4`) **valid** weekly pairs (invalid weekly archives do not consume retention slots).
+- Retains the newest `WEEKLY_RETENTION` (`4`) **valid** weekly pairs (invalid or ISO-week-mismatched weekly archives do not consume retention slots).
 - **Preserves** all invalid archives for investigation (emitting `WARN` messages and recording them in `integrity_warnings`), all labelled backups (including invalid ones), and all unrelated files.
 
 ## 4. Permissions, Ownership & Lock Directory
@@ -88,6 +90,20 @@ sudo systemd-tmpfiles --create /etc/tmpfiles.d/researchlens-backup.conf
 `/etc/tmpfiles.d/researchlens-backup.conf` creates `/run/lock/researchlens` with mode `0700`, owner `researchlens-backup:researchlens-backup`.
 
 Note: `docker` group membership grants root-equivalent Docker daemon access on the host; dedicate this account solely to backup execution.
+
+### Deployment Directory Prerequisites
+
+In addition to `BACKUP_DIR`, `LOCK_DIR`, and `ENV_FILE`, the dedicated `researchlens-backup` account (configured in systemd as `User=researchlens-backup`, `Group=researchlens-backup`, `SupplementaryGroups=docker`) requires:
+
+- **Execute/traverse (`x`)** permission on `PROJECT_DIR` and every parent directory above it.
+- **Read (`r`)** permission on `docker-compose.prod.yml`.
+- **Read (`r`) and execute (`x`)** permission on `scripts/backup.sh`.
+- **Read (`r`)** permission on the configured `ENV_FILE` (e.g., `root:researchlens-backup 0640`).
+- **Docker socket access** via supplementary `docker` group membership.
+- **Write (`w`)** permission on `BACKUP_DIR` (`researchlens-backup:researchlens-backup 0700`).
+- **Ownership and write (`w`)** permission on `LOCK_DIR` (`researchlens-backup:researchlens-backup 0700`).
+
+Deploy/clone the repository under `/opt/researchlens` rather than a private user home directory (such as `/home/<user>/ResearchLens`), because Ubuntu/Linux Mint home directories typically deny traversal to other accounts. Do **not** make private home directories world-readable and do **not** run blind recursive `chmod` or `chown` across the repository; keep source files and deployment secrets narrowly protected.
 
 ## 5. Automated systemd Scheduling
 
@@ -165,7 +181,7 @@ Production secrets in `.env.prod` are **not** included in PostgreSQL dumps:
 
 `scripts/restore_drill.sh` is **strictly for non-destructive verification** — it is **not** a production recovery command and never touches the live database or `pgdata_prod`.
 
-When no file argument is passed, it selects the single newest matching backup by **embedded UTC timestamp** (tie-break: `label > weekly > daily`, then filename; ignores symlinks, hidden/temp files, unrelated files, and invalid calendar dates). It **never** silently skips an invalid newest backup to test an older one — if the selected backup's checksum is missing/malformed/mismatched or `pg_restore --list` fails, it exits loudly.
+When no file argument is passed, it selects the single newest matching backup by **embedded UTC timestamp** (tie-break: `label > weekly > daily`, then filename; ignores symlinks, hidden/temp files, unrelated files, invalid calendar dates, and weekly filenames with impossible or mismatched ISO weeks). It **never** silently skips an invalid newest valid-pattern backup to test an older one — if the selected backup's checksum is missing/malformed/mismatched or `pg_restore --list` fails, it exits loudly. Passing an explicit `researchlens_weekly_*` file with a malformed pattern, invalid UTC date, or mismatched ISO week also fails immediately instead of being reinterpreted as daily or labelled.
 
 ```bash
 # Drill the newest archive by UTC timestamp in BACKUP_DIR

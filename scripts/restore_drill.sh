@@ -85,6 +85,31 @@ def parse_ts(raw: str):
     except ValueError:
         return None
 
+def parse_iso_week(raw: str):
+    if len(raw) != 7 or raw[4] != "W":
+        return None
+    try:
+        iso_year = int(raw[:4])
+        iso_week = int(raw[5:7])
+        datetime.date.fromisocalendar(iso_year, iso_week, 1)
+    except ValueError:
+        return None
+    return iso_year, iso_week
+
+def validate_weekly_iso_week(iso_str: str, ts: datetime.datetime) -> tuple[bool, str]:
+    parsed = parse_iso_week(iso_str)
+    if parsed is None:
+        return False, f"invalid ISO week '{iso_str}'"
+    expected_year, expected_week = parsed
+    actual_iso = ts.isocalendar()
+    actual_year, actual_week = actual_iso[0], actual_iso[1]
+    if (actual_year, actual_week) != (expected_year, expected_week):
+        return False, (
+            f"ISO week mismatch: filename declares {expected_year:04d}W{expected_week:02d}, "
+            f"UTC timestamp belongs to {actual_year:04d}W{actual_week:02d}"
+        )
+    return True, ""
+
 candidates = []
 for entry in backup_dir.iterdir():
     name = entry.name
@@ -95,20 +120,34 @@ for entry in backup_dir.iterdir():
     m = DAILY_RE.match(name)
     if m:
         ts = parse_ts(m.group(1))
-        if ts is not None:
-            candidates.append((ts, TYPE_RANK["daily"], name))
+        if ts is None:
+            print(f"WARN: Ignoring daily backup with invalid UTC timestamp: {name}", file=sys.stderr)
+            continue
+        candidates.append((ts, TYPE_RANK["daily"], name))
         continue
     m = WEEKLY_RE.match(name)
     if m:
+        iso_str = m.group(1)
         ts = parse_ts(m.group(2))
-        if ts is not None:
-            candidates.append((ts, TYPE_RANK["weekly"], name))
+        if ts is None:
+            print(f"WARN: Ignoring weekly backup with invalid UTC timestamp: {name}", file=sys.stderr)
+            continue
+        ok_iso, iso_reason = validate_weekly_iso_week(iso_str, ts)
+        if not ok_iso:
+            print(f"WARN: Ignoring weekly backup with invalid ISO week metadata: {name} ({iso_reason})", file=sys.stderr)
+            continue
+        candidates.append((ts, TYPE_RANK["weekly"], name))
         continue
     m = LABEL_RE.match(name)
     if m:
         ts = parse_ts(m.group(2))
-        if ts is not None:
-            candidates.append((ts, TYPE_RANK["label"], name))
+        if ts is None:
+            print(f"WARN: Ignoring labelled backup with invalid UTC timestamp: {name}", file=sys.stderr)
+            continue
+        candidates.append((ts, TYPE_RANK["label"], name))
+        continue
+    if name.startswith("researchlens_weekly_") and name.endswith(".dump"):
+        print(f"WARN: Ignoring malformed weekly backup filename: {name}", file=sys.stderr)
 
 if not candidates:
     raise SystemExit(1)
@@ -117,6 +156,63 @@ if not candidates:
 # Never silently skip an invalid newest backup in favor of an older one.
 candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
 print(backup_dir / candidates[0][2])
+PY
+}
+
+validate_explicit_weekly_filename() {
+    local base_name="$1"
+    if [[ "$base_name" != researchlens_weekly_* ]]; then
+        return 0
+    fi
+    WEEKLY_BASENAME="$base_name" python3 - <<'PY' || die "Invalid weekly backup filename '${base_name}'." 2
+import datetime, os, re, sys
+
+name = os.environ["WEEKLY_BASENAME"]
+WEEKLY_RE = re.compile(r"^researchlens_weekly_(\d{4}W\d{2})_(\d{8}T\d{6}Z)(?:_[A-Za-z0-9]+)?\.dump$")
+
+def parse_ts(raw: str):
+    try:
+        return datetime.datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+def parse_iso_week(raw: str):
+    if len(raw) != 7 or raw[4] != "W":
+        return None
+    try:
+        iso_year = int(raw[:4])
+        iso_week = int(raw[5:7])
+        datetime.date.fromisocalendar(iso_year, iso_week, 1)
+    except ValueError:
+        return None
+    return iso_year, iso_week
+
+def validate_weekly_iso_week(iso_str: str, ts: datetime.datetime) -> tuple[bool, str]:
+    parsed = parse_iso_week(iso_str)
+    if parsed is None:
+        return False, f"invalid ISO week '{iso_str}'"
+    expected_year, expected_week = parsed
+    actual_iso = ts.isocalendar()
+    actual_year, actual_week = actual_iso[0], actual_iso[1]
+    if (actual_year, actual_week) != (expected_year, expected_week):
+        return False, (
+            f"ISO week mismatch: filename declares {expected_year:04d}W{expected_week:02d}, "
+            f"UTC timestamp belongs to {actual_year:04d}W{actual_week:02d}"
+        )
+    return True, ""
+
+m = WEEKLY_RE.match(name)
+if not m:
+    print(f"ERROR: Weekly filename does not match expected pattern: {name}", file=sys.stderr)
+    raise SystemExit(1)
+ts = parse_ts(m.group(2))
+if ts is None:
+    print(f"ERROR: Weekly filename has invalid UTC timestamp: {name}", file=sys.stderr)
+    raise SystemExit(1)
+ok_iso, iso_reason = validate_weekly_iso_week(m.group(1), ts)
+if not ok_iso:
+    print(f"ERROR: Weekly filename rejected ({iso_reason}): {name}", file=sys.stderr)
+    raise SystemExit(1)
 PY
 }
 
@@ -227,6 +323,7 @@ main() {
     abs_dir="$(cd "$(dirname "$BACKUP_FILE")" && pwd)"
     base_name="$(basename "$BACKUP_FILE")"
     [[ "$base_name" == *.dump ]] || die "Backup file must end with .dump: ${base_name}" 2
+    validate_explicit_weekly_filename "$base_name"
     sha_name="${base_name%.dump}.sha256"
 
     validate_checksum_strict "$abs_dir" "$base_name" "$sha_name"
