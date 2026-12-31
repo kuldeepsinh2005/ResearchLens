@@ -1,0 +1,74 @@
+# ResearchLens — Optional LAN TLS overlay for production Docker Compose.
+#
+# Base `docker-compose.prod.yml` intentionally remains usable over HTTP for
+# isolated tests (e.g. scripts/test_stage_a_saturation.py) and Stage B1 tooling.
+# For department LAN HTTPS deployment, combine both files:
+#
+#   docker compose -p rlprod --env-file .env.prod \
+#     -f docker-compose.prod.yml \
+#     -f docker-compose.tls.yml \
+#     up -d
+#
+# TLS certificate and private key files are mounted read-only ONLY into the
+# non-root `frontend` Nginx container (uid 101 / gid 101). Missing host files
+# fail startup immediately (create_host_path: false) without falling back to HTTP.
+
+services:
+  backend-web:
+    environment:
+      DJANGO_USE_X_FORWARDED_PROTO: ${DJANGO_USE_X_FORWARDED_PROTO:-True}
+      DJANGO_NUM_PROXIES: ${DJANGO_NUM_PROXIES:-1}
+      DJANGO_SECURE_SSL_REDIRECT: ${DJANGO_SECURE_SSL_REDIRECT:-True}
+      DJANGO_SESSION_COOKIE_SECURE: ${DJANGO_SESSION_COOKIE_SECURE:-True}
+      DJANGO_CSRF_COOKIE_SECURE: ${DJANGO_CSRF_COOKIE_SECURE:-True}
+
+  backend-qa:
+    environment:
+      DJANGO_USE_X_FORWARDED_PROTO: ${DJANGO_USE_X_FORWARDED_PROTO:-True}
+      DJANGO_NUM_PROXIES: ${DJANGO_NUM_PROXIES:-1}
+      DJANGO_SECURE_SSL_REDIRECT: ${DJANGO_SECURE_SSL_REDIRECT:-True}
+      DJANGO_SESSION_COOKIE_SECURE: ${DJANGO_SESSION_COOKIE_SECURE:-True}
+      DJANGO_CSRF_COOKIE_SECURE: ${DJANGO_CSRF_COOKIE_SECURE:-True}
+
+  frontend:
+    ports: !override
+      - "${FRONTEND_HTTP_PORT:-80}:8080"
+      - "${FRONTEND_HTTPS_PORT:-443}:8443"
+    volumes:
+      - type: bind
+        source: ${TLS_CERT_FILE:?TLS_CERT_FILE must be set to the server certificate PEM path}
+        target: /etc/nginx/tls/server.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TLS_KEY_FILE:?TLS_KEY_FILE must be set to the server private key PEM path}
+        target: /etc/nginx/tls/server.key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./frontend/nginx.tls.conf
+        target: /etc/nginx/conf.d/default.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    command:
+      - sh
+      - -c
+      - |
+        if [ ! -f /etc/nginx/tls/server.crt ] || [ ! -s /etc/nginx/tls/server.crt ]; then
+          echo "ERROR: Missing or empty TLS certificate at /etc/nginx/tls/server.crt" >&2
+          exit 1
+        fi
+        if [ ! -f /etc/nginx/tls/server.key ] || [ ! -s /etc/nginx/tls/server.key ]; then
+          echo "ERROR: Missing or empty TLS private key at /etc/nginx/tls/server.key" >&2
+          exit 1
+        fi
+        exec nginx -g "daemon off;"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s

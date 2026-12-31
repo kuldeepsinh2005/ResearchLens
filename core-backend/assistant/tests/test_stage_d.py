@@ -429,6 +429,7 @@ class TestStageD2AndD4DB(TestCase):
         self.assertLessEqual(len(enriched["last_interpreted_summary"]), MAX_SUMMARY_CHARS)
         self.assertNotIn("secret@ddu.ac.in", enriched["recent_messages"][-1]["content"])
 
+    @override_settings(ASSISTANT_V2_PLANNER_MODE="query_spec")
     def test_d2_api_end_to_end_populates_verified_summary_in_context(self):
         client = APIClient()
         spec = _empty_spec(intent="count", target_entity="Publication", count_unit="UNIQUE_PUBLICATIONS")

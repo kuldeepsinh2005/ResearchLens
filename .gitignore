@@ -41,6 +41,8 @@ dist/
 !.env.prod.example
 *.pem
 *.key
+*.crt
+certs/
 secrets/
 credentials.json
 

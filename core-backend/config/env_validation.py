@@ -6,6 +6,104 @@ import math
 import os
 import shlex
 from typing import Mapping
+from urllib.parse import urlparse
+
+DISALLOWED_DB_PASSWORDS = frozenset(
+    {
+        "postgres",
+        "password",
+        "admin",
+        "changeme",
+        "changeme_local_admin",
+        "replace-with-strong-unique-db-password",
+    }
+)
+MIN_PROD_DB_PASSWORD_LENGTH = 16
+
+
+def validate_db_password(value: object, *, name: str = "POSTGRES_PASSWORD") -> None:
+    """Validate production database password without echoing secret values in errors."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be set to a strong non-empty password in production.")
+    stripped = value.strip()
+    if stripped.lower() in DISALLOWED_DB_PASSWORDS:
+        raise ValueError(f"{name} uses a known weak or placeholder value and must be replaced.")
+    if len(stripped) < MIN_PROD_DB_PASSWORD_LENGTH:
+        raise ValueError(
+            f"{name} must be at least {MIN_PROD_DB_PASSWORD_LENGTH} characters long in production."
+        )
+
+
+def validate_allowed_hosts(hosts: list[str]) -> list[str]:
+    """Validate DJANGO_ALLOWED_HOSTS entries for production (no blanks or wildcards)."""
+    cleaned: list[str] = []
+    for raw in hosts:
+        item = raw.strip() if isinstance(raw, str) else ""
+        if not item:
+            continue
+        if "*" in item:
+            raise ValueError(
+                "DJANGO_ALLOWED_HOSTS must list explicit hostnames in production (wildcards are not allowed)."
+            )
+        if "://" in item or "/" in item or any(ch.isspace() for ch in item):
+            raise ValueError(
+                f"DJANGO_ALLOWED_HOSTS entry {item!r} must be a hostname without scheme, path, or whitespace."
+            )
+        cleaned.append(item)
+    if not cleaned:
+        raise ValueError(
+            "DJANGO_ALLOWED_HOSTS must list explicit hostnames in production (wildcards are not allowed)."
+        )
+    return cleaned
+
+
+def validate_http_url(name: str, value: object, *, require_https: bool = False) -> str:
+    """Validate an HTTP(S) URL setting without exposing credentials in errors."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a valid HTTP(S) URL.")
+    raw = value.strip()
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
+        raise ValueError(f"{name} must not contain whitespace or control characters.")
+    parsed = urlparse(raw)
+    scheme = parsed.scheme.lower()
+    allowed_schemes = ("https",) if require_https else ("http", "https")
+    if scheme not in allowed_schemes:
+        expected = "https" if require_https else "http or https"
+        raise ValueError(f"{name} must use scheme {expected}.")
+    if not parsed.hostname:
+        raise ValueError(f"{name} must include a valid hostname.")
+    if parsed.port is not None:
+        _ = parsed.port  # raises ValueError on malformed port
+    return raw.rstrip("/")
+
+
+def validate_origin_list(name: str, origins: list[str], *, require_https: bool = False) -> list[str]:
+    """Validate CSRF/CORS origin entries (scheme://host[:port], no path/query/fragment)."""
+    validated: list[str] = []
+    for raw in origins:
+        item = raw.strip() if isinstance(raw, str) else ""
+        if not item:
+            continue
+        if any(ch.isspace() or ord(ch) < 0x20 for ch in item):
+            raise ValueError(f"{name} contains an origin with invalid whitespace or control characters.")
+        parsed = urlparse(item)
+        scheme = parsed.scheme.lower()
+        allowed_schemes = ("https",) if require_https else ("http", "https")
+        if scheme not in allowed_schemes:
+            expected = "https://" if require_https else "http:// or https://"
+            raise ValueError(f"{name} origin must start with {expected}.")
+        if not parsed.hostname:
+            raise ValueError(f"{name} contains an origin without a hostname.")
+        if parsed.username or parsed.password:
+            raise ValueError(f"{name} origins must not contain embedded credentials.")
+        if parsed.path not in {"", "/"} or parsed.query or parsed.fragment or parsed.params:
+            raise ValueError(f"{name} origins must be scheme://host[:port] without path, query, or fragment.")
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"{name} contains an origin with an invalid port.") from exc
+        validated.append(item.rstrip("/"))
+    return validated
 
 
 def validate_int_value(
@@ -232,9 +330,15 @@ def validate_qa_gunicorn_config(
 
 
 __all__ = [
+    "DISALLOWED_DB_PASSWORDS",
+    "MIN_PROD_DB_PASSWORD_LENGTH",
     "parse_float_env",
     "parse_int_env",
+    "validate_allowed_hosts",
+    "validate_db_password",
     "validate_float_value",
+    "validate_http_url",
     "validate_int_value",
+    "validate_origin_list",
     "validate_qa_gunicorn_config",
 ]

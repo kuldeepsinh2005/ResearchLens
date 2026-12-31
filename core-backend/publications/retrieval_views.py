@@ -5,6 +5,7 @@ from __future__ import annotations
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from faculty.serializers import PublicFacultySerializer
@@ -26,6 +27,8 @@ class PublicationFTSSearchView(APIView):
     """Public read-only weighted PostgreSQL full-text search across visible publications."""
 
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "retrieval_search"
 
     def get(self, request):
         query, limit = validate_retrieval_params(
@@ -55,6 +58,8 @@ class PublicationVectorSearchView(APIView):
     """Public read-only pgvector semantic search across visible publications."""
 
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "retrieval_search"
 
     def get(self, request):
         query, limit = validate_retrieval_params(
@@ -96,6 +101,8 @@ class FacultyFTSSearchView(APIView):
     """Public read-only weighted PostgreSQL full-text search across active faculty profiles."""
 
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "retrieval_search"
 
     def get(self, request):
         query, limit = validate_retrieval_params(
@@ -125,6 +132,8 @@ class FacultyVectorSearchView(APIView):
     """Public read-only pgvector semantic search across active public faculty profiles."""
 
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "retrieval_search"
 
     def get(self, request):
         query, limit = validate_retrieval_params(
@@ -166,6 +175,8 @@ class PublicationHybridSearchView(APIView):
     """Public read-only hybrid (FTS + pgvector + RRF) search across visible publications."""
 
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "retrieval_search"
 
     def get(self, request):
         query, limit = validate_retrieval_params(
@@ -207,6 +218,8 @@ class FacultyHybridSearchView(APIView):
     """Public read-only hybrid (FTS + pgvector + RRF) search across active faculty profiles."""
 
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "retrieval_search"
 
     def get(self, request):
         query, limit = validate_retrieval_params(

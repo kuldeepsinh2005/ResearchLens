@@ -135,13 +135,48 @@ def classify_publication_candidate(
     cand_total = len(cand_norm_authors)
     norm_cand_venue = normalize_title(candidate.get("venue_name"))
 
-    pubs = (
-        existing_publications
-        if existing_publications is not None
-        else list(
-            Publication.objects.prefetch_related("authors").order_by("created_at", "id")
+    if existing_publications is not None:
+        pubs = existing_publications
+    else:
+        # Exact DB-side prefilter preserving 100% classification parity:
+        # - Tier 1 checks exact normalized_doi (handled via direct indexed lookup below).
+        # - Tier 2 requires exact normalized_title and publication_year.
+        # - Tier 3 checks exact normalized_title (any year) OR |publication_year - pub_year| <= 1.
+        if norm_doi:
+            exact_doi_pub = (
+                Publication.objects.prefetch_related("authors")
+                .filter(normalized_doi=norm_doi)
+                .order_by("created_at", "id")
+                .first()
+            )
+            if exact_doi_pub is not None:
+                return {
+                    "classification": "EXACT_DOI_MATCH",
+                    "matching_publication_id": str(exact_doi_pub.id),
+                    "candidate_publication_ids": [str(exact_doi_pub.id)],
+                    "candidates": [_serialize_dedup_candidate(exact_doi_pub)],
+                    "safe_to_reuse": True,
+                    "requires_review": False,
+                    "reason": f"Exact normalized DOI match ({norm_doi}).",
+                }
+        if not norm_title:
+            return {
+                "classification": "NEW",
+                "matching_publication_id": None,
+                "candidate_publication_ids": [],
+                "candidates": [],
+                "safe_to_reuse": False,
+                "requires_review": False,
+                "reason": "No matching canonical publication found.",
+            }
+        cand_filter = Q(normalized_title=norm_title)
+        if pub_year is not None:
+            cand_filter |= Q(publication_year__in=[pub_year - 1, pub_year, pub_year + 1])
+        pubs = list(
+            Publication.objects.prefetch_related("authors")
+            .filter(cand_filter)
+            .order_by("created_at", "id")
         )
-    )
 
     # Tier 1: Exact normalized DOI match
     if norm_doi:

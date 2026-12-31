@@ -1,6 +1,7 @@
 """Publication repository, shared metadata update, and faculty association views."""
 
 import logging
+import uuid
 
 from django.db import IntegrityError, transaction
 from django.db.models import Q
@@ -999,8 +1000,12 @@ class AdminDuplicateDecisionListView(generics.ListAPIView):
         pub_id = self.request.query_params.get("publication_id")
         if pub_id:
             clean_pub_id = pub_id.strip()
+            try:
+                parsed_pub_uuid = uuid.UUID(clean_pub_id)
+            except ValueError as exc:
+                raise ValidationError({"publication_id": "Invalid UUID format."}) from exc
             qs = qs.filter(
-                Q(publication_a_uuid=clean_pub_id) | Q(publication_b_uuid=clean_pub_id)
+                Q(publication_a_uuid=parsed_pub_uuid) | Q(publication_b_uuid=parsed_pub_uuid)
             )
         return qs
 

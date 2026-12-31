@@ -76,9 +76,37 @@ async function performRefresh() {
   });
 
   if (!response.ok) {
-    clearTokens();
-    if (authFailureHandler) authFailureHandler();
-    throw new ApiError("Session expired. Please log in again.", 401);
+    let errData = null;
+    try {
+      const errText = await response.text();
+      if (errText) {
+        try {
+          errData = JSON.parse(errText);
+        } catch {
+          errData = errText;
+        }
+      }
+    } catch {
+      errData = null;
+    }
+
+    // Only clear stored tokens and log out on auth rejection (400/401/403).
+    // Preserve tokens on rate-limit (429) and transient server errors (5xx).
+    if (response.status === 400 || response.status === 401 || response.status === 403) {
+      clearTokens();
+      if (authFailureHandler) authFailureHandler();
+      throw new ApiError("Session expired. Please log in again.", 401, errData);
+    }
+
+    const err = new ApiError(
+      response.status === 429
+        ? "Too many requests. Please wait a moment and retry."
+        : `Token refresh temporarily unavailable (${response.status}).`,
+      response.status,
+      errData
+    );
+    err.message = formatApiError(err, err.message);
+    throw err;
   }
 
   const data = await response.json();

@@ -364,6 +364,7 @@ class TestStageD5AnswerGeneratorAndVerifier(SimpleTestCase):
 
 
 class TestStageD5SecurityAndInternalFields(TestCase):
+    @override_settings(ASSISTANT_V2_PLANNER_MODE="query_spec")
     def test_internal_recent_context_not_exposed_in_api_response(self):
         client = APIClient()
         spec = _empty_spec(intent="count", target_entity="Publication", count_unit="UNIQUE_PUBLICATIONS")

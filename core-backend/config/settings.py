@@ -5,9 +5,37 @@ import os
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 from .env_validation import parse_float_env, parse_int_env
+
+
+def _cfg_int(name: str, default: int, *, min_value: int, max_value: int) -> int:
+    try:
+        return parse_int_env(name, default, min_value=min_value, max_value=max_value)
+    except ValueError as exc:
+        raise ImproperlyConfigured(str(exc)) from exc
+
+
+def _cfg_float(
+    name: str,
+    default: float,
+    *,
+    min_value: float,
+    max_value: float,
+    allow_zero: bool = False,
+) -> float:
+    try:
+        return parse_float_env(
+            name,
+            default,
+            min_value=min_value,
+            max_value=max_value,
+            allow_zero=allow_zero,
+        )
+    except ValueError as exc:
+        raise ImproperlyConfigured(str(exc)) from exc
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR.parent / ".env")
@@ -96,7 +124,7 @@ TEMPLATES = [
 WSGI_APPLICATION = "config.wsgi.application"
 ASGI_APPLICATION = "config.asgi.application"
 
-DB_CONN_MAX_AGE = parse_int_env("DB_CONN_MAX_AGE", 0, min_value=0, max_value=600)
+DB_CONN_MAX_AGE = _cfg_int("DB_CONN_MAX_AGE", 0, min_value=0, max_value=600)
 
 DATABASES = {
     "default": {
@@ -137,7 +165,13 @@ REST_FRAMEWORK = {
     ),
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
+    # Development does not sit behind a trusted edge proxy; ignore spoofed X-Forwarded-For.
+    "NUM_PROXIES": 0,
     "DEFAULT_THROTTLE_RATES": {
+        "auth_login": os.getenv("AUTH_LOGIN_THROTTLE_RATE", "30/min"),
+        "auth_refresh": os.getenv("AUTH_REFRESH_THROTTLE_RATE", "60/min"),
+        "retrieval_search": os.getenv("RETRIEVAL_SEARCH_THROTTLE_RATE", "60/min"),
+        "assistant_plan": os.getenv("ASSISTANT_PLAN_THROTTLE_RATE", "30/min"),
         "assistant_ask": os.getenv("ASSISTANT_ASK_THROTTLE_RATE", "15/min"),
         "assistant_v2_plan": os.getenv("ASSISTANT_V2_PLAN_THROTTLE_RATE", "15/min"),
         "assistant_v2_ask": os.getenv("ASSISTANT_V2_ASK_THROTTLE_RATE", "15/min"),
@@ -150,17 +184,21 @@ EMAIL_BACKEND = os.getenv(
     "EMAIL_BACKEND", "django.core.mail.backends.console.EmailBackend"
 )
 EMAIL_HOST = os.getenv("EMAIL_HOST", "localhost")
-EMAIL_PORT = int(os.getenv("EMAIL_PORT", "587"))
+EMAIL_PORT = _cfg_int("EMAIL_PORT", 587, min_value=1, max_value=65535)
 EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "True").lower() in {"1", "true", "yes"}
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "ResearchLens <noreply@ddu.ac.in>")
 FRONTEND_BASE_URL = os.getenv("FRONTEND_BASE_URL", "http://localhost:5173").strip().rstrip("/")
-PASSWORD_RESET_TIMEOUT = int(os.getenv("PASSWORD_RESET_TIMEOUT", "3600"))
+PASSWORD_RESET_TIMEOUT = _cfg_int("PASSWORD_RESET_TIMEOUT", 3600, min_value=60, max_value=86400)
 
 SIMPLE_JWT = {
-    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=int(os.getenv("JWT_ACCESS_TOKEN_MINUTES", "30"))),
-    "REFRESH_TOKEN_LIFETIME": timedelta(days=int(os.getenv("JWT_REFRESH_TOKEN_DAYS", "7"))),
+    "ACCESS_TOKEN_LIFETIME": timedelta(
+        minutes=_cfg_int("JWT_ACCESS_TOKEN_MINUTES", 30, min_value=1, max_value=1440)
+    ),
+    "REFRESH_TOKEN_LIFETIME": timedelta(
+        days=_cfg_int("JWT_REFRESH_TOKEN_DAYS", 7, min_value=1, max_value=90)
+    ),
     "ROTATE_REFRESH_TOKENS": False,
     "AUTH_HEADER_TYPES": ("Bearer",),
     "USER_ID_FIELD": "id",
@@ -175,32 +213,44 @@ EMBEDDING_MODEL = (
     os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5").strip()
     or "BAAI/bge-small-en-v1.5"
 )
-EMBEDDING_DIMENSIONS = int(os.getenv("EMBEDDING_DIMENSIONS", "384"))
+EMBEDDING_DIMENSIONS = _cfg_int("EMBEDDING_DIMENSIONS", 384, min_value=1, max_value=4096)
 QUERY_PLANNER_LLM_FALLBACK_ENABLED = (
     os.getenv("QUERY_PLANNER_LLM_FALLBACK_ENABLED", "False").strip().lower()
     in {"1", "true", "yes"}
 )
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434").strip().rstrip("/")
 OLLAMA_ANSWER_MODEL = os.getenv("OLLAMA_ANSWER_MODEL", "qwen3:4b-instruct-2507-q4_K_M").strip()
-OLLAMA_ANSWER_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_ANSWER_TIMEOUT_SECONDS", "60.0"))
+OLLAMA_ANSWER_TIMEOUT_SECONDS = _cfg_float(
+    "OLLAMA_ANSWER_TIMEOUT_SECONDS", 60.0, min_value=1.0, max_value=300.0
+)
 OLLAMA_DISABLE_THINKING = os.getenv("OLLAMA_DISABLE_THINKING", "false").strip().lower() in {"1", "true", "yes"}
 QUERY_PLANNER_OLLAMA_MODEL = os.getenv("QUERY_PLANNER_OLLAMA_MODEL", "qwen3:4b-instruct-2507-q4_K_M").strip()
 ASSISTANT_V2_PLANNER_MODE = os.getenv("ASSISTANT_V2_PLANNER_MODE", "query_spec").strip()
-QUERY_PLANNER_TIMEOUT_SECONDS = float(os.getenv("QUERY_PLANNER_TIMEOUT_SECONDS", "5.0"))
-ASSISTANT_V2_PLANNER_TIMEOUT_SECONDS = float(os.getenv("ASSISTANT_V2_PLANNER_TIMEOUT_SECONDS", "25.0"))
-ASSISTANT_V2_ANSWER_TIMEOUT_SECONDS = float(os.getenv("ASSISTANT_V2_ANSWER_TIMEOUT_SECONDS", "25.0"))
+QUERY_PLANNER_TIMEOUT_SECONDS = _cfg_float(
+    "QUERY_PLANNER_TIMEOUT_SECONDS", 5.0, min_value=1.0, max_value=120.0
+)
+ASSISTANT_V2_PLANNER_TIMEOUT_SECONDS = _cfg_float(
+    "ASSISTANT_V2_PLANNER_TIMEOUT_SECONDS", 25.0, min_value=1.0, max_value=120.0
+)
+ASSISTANT_V2_ANSWER_TIMEOUT_SECONDS = _cfg_float(
+    "ASSISTANT_V2_ANSWER_TIMEOUT_SECONDS", 25.0, min_value=1.0, max_value=120.0
+)
 ASSISTANT_V2_REACT_THINKING = os.getenv("ASSISTANT_V2_REACT_THINKING", "true").strip().lower() in {"1", "true", "yes"}
-QA_MAX_CONCURRENT = parse_int_env("QA_MAX_CONCURRENT", 2, min_value=1, max_value=8)
-QA_MAX_WAITING = parse_int_env("QA_MAX_WAITING", 2, min_value=0, max_value=8)
-QA_QUEUE_WAIT_SECONDS = parse_float_env("QA_QUEUE_WAIT_SECONDS", 2.0, min_value=0.5, max_value=30.0)
-OLLAMA_CONNECT_TIMEOUT_SECONDS = parse_float_env(
+QA_MAX_CONCURRENT = _cfg_int("QA_MAX_CONCURRENT", 2, min_value=1, max_value=8)
+QA_MAX_WAITING = _cfg_int("QA_MAX_WAITING", 2, min_value=0, max_value=8)
+QA_QUEUE_WAIT_SECONDS = _cfg_float("QA_QUEUE_WAIT_SECONDS", 2.0, min_value=0.5, max_value=30.0)
+OLLAMA_CONNECT_TIMEOUT_SECONDS = _cfg_float(
     "OLLAMA_CONNECT_TIMEOUT_SECONDS", 5.0, min_value=1.0, max_value=15.0
 )
-EMBEDDING_SYNC_READ_TIMEOUT_SECONDS = parse_float_env(
+EMBEDDING_SYNC_READ_TIMEOUT_SECONDS = _cfg_float(
     "EMBEDDING_SYNC_READ_TIMEOUT_SECONDS", 5.0, min_value=1.0, max_value=30.0
 )
-PUBLICATION_VECTOR_MIN_SIMILARITY = float(os.getenv("PUBLICATION_VECTOR_MIN_SIMILARITY", "0.62"))
-FACULTY_VECTOR_MIN_SIMILARITY = float(os.getenv("FACULTY_VECTOR_MIN_SIMILARITY", "0.60"))
+PUBLICATION_VECTOR_MIN_SIMILARITY = _cfg_float(
+    "PUBLICATION_VECTOR_MIN_SIMILARITY", 0.62, min_value=0.0, max_value=1.0, allow_zero=True
+)
+FACULTY_VECTOR_MIN_SIMILARITY = _cfg_float(
+    "FACULTY_VECTOR_MIN_SIMILARITY", 0.60, min_value=0.0, max_value=1.0, allow_zero=True
+)
 
 LOGGING = {
     "version": 1,

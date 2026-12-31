@@ -1,6 +1,6 @@
 # ResearchLens — Containerization & Deployment Guide
 
-This guide covers the separate **development** (`docker-compose.yml`) and **production** (`docker-compose.prod.yml`) Docker setups. Production containers are prepared locally; cloud deployment, DNS, and TLS termination are performed outside this repository.
+This guide covers the separate **development** (`docker-compose.yml`), **base HTTP production** (`docker-compose.prod.yml`), and **LAN TLS production overlay** (`docker-compose.prod.yml` + `docker-compose.tls.yml`) Docker setups for a private department LAN (not public internet exposure).
 
 ## 1. Development vs Production
 
@@ -16,34 +16,54 @@ This guide covers the separate **development** (`docker-compose.yml`) and **prod
 
 ## 2. Production Build & Startup Commands
 
+The base `docker-compose.prod.yml` intentionally remains usable over HTTP without TLS certificates so isolated verification and maintenance tooling (`scripts/test_stage_a_saturation.py`, `scripts/backup.sh`, `scripts/restore_drill.sh`) continue working unchanged. **Actual department LAN deployment should use the TLS overlay (`docker-compose.tls.yml`).**
+
 1. Copy the production env template and replace all placeholders (never commit `.env.prod`):
 
 ```bash
 cp .env.prod.example .env.prod
 ```
 
-2. Validate the resolved configuration:
+2. Run the read-only preflight check before deploying (add `--tls` for LAN HTTPS and `--check-ollama` when verifying host Ollama models; never pulls models):
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml config --quiet
+./scripts/preflight_check.sh --env-file .env.prod --tls
+./scripts/preflight_check.sh --env-file .env.prod --tls --check-ollama
 ```
 
-3. Build production images:
+3. Validate the resolved configuration:
+
+```bash
+# Base HTTP production config (for isolated testing / maintenance)
+docker compose --env-file .env.prod -f docker-compose.prod.yml config --quiet
+
+# LAN TLS production config (recommended department deployment)
+docker compose --env-file .env.prod -f docker-compose.prod.yml -f docker-compose.tls.yml config --quiet
+```
+
+4. Build production images:
 
 ```bash
 docker compose --env-file .env.prod -f docker-compose.prod.yml build
 ```
 
-4. Start the stack (`backend-migrate` runs once after `db` is healthy, then exits before `backend-web` and `backend-qa` start):
+5. Start the stack (`backend-migrate` runs once after `db` is healthy, then exits before `backend-web` and `backend-qa` start):
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml up -d
+# Base HTTP mode (testing/maintenance only)
+docker compose -p rlprod --env-file .env.prod -f docker-compose.prod.yml up -d
+
+# LAN TLS mode (department deployment; fails immediately if cert/key files are missing)
+docker compose -p rlprod --env-file .env.prod \
+  -f docker-compose.prod.yml \
+  -f docker-compose.tls.yml \
+  up -d
 ```
 
 To re-run migrations and static collection explicitly after an upgrade without starting duplicate workers:
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm backend-migrate
+docker compose -p rlprod --env-file .env.prod -f docker-compose.prod.yml run --rm backend-migrate
 ```
 
 ## 3. Environment Files & Loading
@@ -63,9 +83,11 @@ In production, `frontend/Dockerfile.prod` receives `VITE_API_URL=/api/v1` as a D
 
 See `.env.prod.example` for the complete documented template. Mandatory variables enforced by Compose and `config.settings_prod`:
 
-- `POSTGRES_PASSWORD` — unique strong PostgreSQL password.
+- `POSTGRES_PASSWORD` — unique strong PostgreSQL password (`>= 16` chars; exact weak/placeholder values rejected in production).
 - `DJANGO_SECRET_KEY` — random string, at least 32 characters (placeholders rejected when `DJANGO_DEBUG=False`).
-- `DJANGO_ALLOWED_HOSTS` — explicit comma-separated hostnames (wildcards rejected when `DJANGO_DEBUG=False`; include `backend-web`, `backend-qa`, and `127.0.0.1` for Nginx proxy and container healthchecks).
+- `DJANGO_ALLOWED_HOSTS` — explicit comma-separated hostnames (wildcards rejected when `DJANGO_DEBUG=False`; include `backend-web`, `backend-qa`, `127.0.0.1`, and the LAN hostname/IP).
+- `OLLAMA_ANSWER_MODEL` and `QUERY_PLANNER_OLLAMA_MODEL` — explicit non-empty model tags (never queried over the network during Django startup).
+- `EMAIL_PORT` (`1–65535`), `PASSWORD_RESET_TIMEOUT` (`60–86400`), `JWT_ACCESS_TOKEN_MINUTES` (`1–1440`), `JWT_REFRESH_TOKEN_DAYS` (`1–90`), `EMBEDDING_DIMENSIONS` (`1–4096`), `PUBLICATION_VECTOR_MIN_SIMILARITY` / `FACULTY_VECTOR_MIN_SIMILARITY` (`0.0–1.0`), `OLLAMA_ANSWER_TIMEOUT_SECONDS` (`1.0–300.0`), `QUERY_PLANNER_TIMEOUT_SECONDS` / `ASSISTANT_V2_PLANNER_TIMEOUT_SECONDS` / `ASSISTANT_V2_ANSWER_TIMEOUT_SECONDS` (`1.0–120.0`), `OLLAMA_BASE_URL` / `NLP_SERVICE_URL` (valid `http://` or `https://` URLs), `DJANGO_NUM_PROXIES` (`0–5`, default `1`), and `DJANGO_SECURE_HSTS_SECONDS` (`0–63072000`, default `0`) are all strictly validated (`NaN`, `Inf`, malformed values, and out-of-range values raise `ImproperlyConfigured` without printing secret values).
 
 Stage A availability-isolation variables (validated on startup; non-numeric, `NaN`, `Inf`, zero/negative where invalid, and out-of-range values are rejected):
 
@@ -83,15 +105,99 @@ Stage A availability-isolation variables (validated on startup; non-numeric, `Na
 | `NLP_MAX_CONCURRENT_REQUESTS` | `2` | integer `1–16` | Maximum simultaneous PyTorch `model.encode()` calls in single-worker `nlp`. |
 | `DB_CONN_MAX_AGE` | `0` | integer `0–600` | DB connection persistence for `backend-web`; `backend-qa` always forces `0`. |
 
-When terminating HTTPS in front of Nginx, also configure:
+When deploying on the department LAN with `docker-compose.tls.yml`, configure:
 
-- `DJANGO_CSRF_TRUSTED_ORIGINS=https://your-domain.example`
-- `DJANGO_SECURE_SSL_REDIRECT=True` (only if redirecting HTTP→HTTPS at Django instead of your edge proxy)
-- `DJANGO_SESSION_COOKIE_SECURE=True`
-- `DJANGO_CSRF_COOKIE_SECURE=True`
-- `DJANGO_SECURE_HSTS_SECONDS=31536000` (once HTTPS is verified)
+- `TLS_CERT_FILE=/etc/researchlens/tls/server.crt`
+- `TLS_KEY_FILE=/etc/researchlens/tls/server.key`
+- `FRONTEND_HTTP_PORT=80` and `FRONTEND_HTTPS_PORT=443` (mapped to non-root Nginx container ports `8080` and `8443`)
+- `DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1,backend-web,backend-qa,researchlens.ddu.lan,192.168.x.x`
+- `DJANGO_CSRF_TRUSTED_ORIGINS=https://researchlens.ddu.lan` (HTTPS origins are required when `DJANGO_SECURE_SSL_REDIRECT=True`; add `https://192.168.x.x` if IP access is supported)
+- `CORS_ALLOWED_ORIGINS=` (leave empty for same-origin `/api/v1/` Nginx routing; set explicit HTTPS origins only if cross-origin access is required)
+- `DJANGO_NUM_PROXIES=1` and `DJANGO_USE_X_FORWARDED_PROTO=True` (direct LAN Nginx edge proxy; set `0` if bypassing a reverse proxy)
+- `DJANGO_SECURE_SSL_REDIRECT=True` (`SECURE_REDIRECT_EXEMPT = [r"^api/v1/health/?$"]` keeps internal HTTP healthchecks returning `200`)
+- `DJANGO_SESSION_COOKIE_SECURE=True` and `DJANGO_CSRF_COOKIE_SECURE=True`
+- `DJANGO_SECURE_HSTS_SECONDS=0` (keep disabled until internal CA trust is verified on all lab PCs; never enable `DJANGO_SECURE_HSTS_PRELOAD=True` or `includeSubDomains` for private LAN domains)
 
-## 5. Service Responsibilities, Exact Nginx Routing & Health Checks
+`docker-compose.tls.yml` also sets `:-True` defaults on `backend-web` and `backend-qa` for `DJANGO_SECURE_SSL_REDIRECT`, `DJANGO_SESSION_COOKIE_SECURE`, and `DJANGO_CSRF_COOKIE_SECURE`, and fails startup immediately if `TLS_CERT_FILE` or `TLS_KEY_FILE` is missing (`bind.create_host_path: false`).
+
+## 5. LAN TLS Certificates, Internal CA, Trust & Renewal
+
+Browser access URL on the department LAN: `https://researchlens.ddu.lan` (or `https://<LAN-IP>` if included in the certificate IP SAN and `DJANGO_ALLOWED_HOSTS`). Never place certificates or private keys inside Git, Docker image layers, or `BACKUP_DIR`, and never mount private keys into Django, NLP, or migration containers.
+
+### 5.1 Create an Internal CA and SAN Server Certificate
+
+Modern browsers reject CN-only certificates; include **both** a DNS SAN (and IP SAN if direct LAN IP access is used):
+
+```bash
+sudo mkdir -p /etc/researchlens/tls
+sudo chmod 0750 /etc/researchlens/tls
+
+# 1. Generate internal CA key and certificate (store ca.key securely offline/root-only 0600)
+openssl genrsa -out /etc/researchlens/tls/ca.key 4096
+openssl req -x509 -new -nodes -key /etc/researchlens/tls/ca.key -sha256 -days 1825 \
+  -subj "/CN=ResearchLens Internal LAN CA" \
+  -out /etc/researchlens/tls/ca.crt
+
+# 2. Generate server key and CSR
+openssl genrsa -out /etc/researchlens/tls/server.key 2048
+openssl req -new -key /etc/researchlens/tls/server.key \
+  -subj "/CN=researchlens.ddu.lan" \
+  -out /etc/researchlens/tls/server.csr
+
+# 3. Create SAN extension config (adjust DNS/IP to match deployment hostname and static LAN IP)
+cat <<'EOF' | sudo tee /etc/researchlens/tls/san.ext >/dev/null
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=@alt_names
+
+[alt_names]
+DNS.1=researchlens.ddu.lan
+IP.1=192.168.1.50
+EOF
+
+# 4. Sign server certificate (valid 397 days)
+openssl x509 -req -in /etc/researchlens/tls/server.csr \
+  -CA /etc/researchlens/tls/ca.crt -CAkey /etc/researchlens/tls/ca.key -CAcreateserial \
+  -out /etc/researchlens/tls/server.crt -days 397 -sha256 \
+  -extfile /etc/researchlens/tls/san.ext
+```
+
+### 5.2 Non-Root Nginx Certificate Permissions
+
+`nginxinc/nginx-unprivileged:1.27-alpine` runs as **`uid=101(nginx) gid=101(nginx)`** and binds unprivileged container ports `8080` (HTTP redirect + `/healthz`) and `8443` (HTTPS):
+
+```bash
+sudo chown root:101 /etc/researchlens/tls /etc/researchlens/tls/server.crt /etc/researchlens/tls/server.key
+sudo chmod 0750 /etc/researchlens/tls
+sudo chmod 0644 /etc/researchlens/tls/server.crt
+sudo chmod 0640 /etc/researchlens/tls/server.key
+sudo chmod 0600 /etc/researchlens/tls/ca.key
+```
+
+### 5.3 Install Internal CA Trust on Department Computers
+
+Distribute **only `ca.crt`** (never `ca.key` or `server.key`):
+
+- **Ubuntu / Linux Mint / Debian:** Copy `ca.crt` to `/usr/local/share/ca-certificates/researchlens-ca.crt` and run `sudo update-ca-certificates`.
+- **Windows:** Import `ca.crt` into **Local Computer → Trusted Root Certification Authorities** (`certlm.msc`, or `certutil -addstore Root ca.crt` from an elevated prompt).
+- **Firefox:** Firefox maintains its own NSS trust store by default; either import `ca.crt` via *Settings → Privacy & Security → Certificates → View Certificates → Authorities*, or enable `security.enterprise_roots.enabled=true` via enterprise policy / `about:config`.
+
+### 5.4 Certificate Renewal & Replacement
+
+Re-run steps 2–4 above (reusing `ca.key`/`ca.crt`), apply `root:101` + `0640` permissions on the new `server.key`, then reload or recreate `frontend`:
+
+```bash
+docker compose -p rlprod --env-file .env.prod -f docker-compose.prod.yml -f docker-compose.tls.yml exec frontend nginx -t
+docker compose -p rlprod --env-file .env.prod -f docker-compose.prod.yml -f docker-compose.tls.yml exec frontend nginx -s reload
+```
+
+### 5.5 Firewall Restrictions (Department LAN Only)
+
+- Permit inbound TCP `80` (HTTP→HTTPS redirect) and `443` (HTTPS) **only from the department LAN subnet** (e.g., `ufw allow from 192.168.0.0/16 to any port 443 proto tcp` and port `80`).
+- Do **not** expose ports `5432` (PostgreSQL), `8000` (Django), `8001` (NLP), or `11434` (Ollama) to the LAN or internet; bind Ollama to localhost / Docker bridge only.
+
+## 6. Service Responsibilities, Exact Nginx Routing, Proxy Trust & Throttling
 
 ```text
 Browser ──► Nginx (:8080, server_name _)
@@ -123,7 +229,11 @@ Health checks:
 - **Backend (`backend-web` and `backend-qa`):** `GET /api/v1/health/` → checks **only** PostgreSQL connectivity (`"status": "ok" | "degraded"`). Never depends on Ollama or NLP availability.
 - **NLP (internal only):** `async def` `GET /health/` (process liveness) and `GET /health/ready/` (model readiness, `503` until loaded), running directly on the Uvicorn event loop so saturation of inference worker threads cannot stall probes.
 
-## 6. Concurrency Enforcement & Migration Ownership
+- **Trusted proxy & forwarded headers:** Nginx is the direct LAN edge proxy, so **every** proxied location explicitly sets `proxy_set_header X-Forwarded-For $remote_addr;` and `proxy_set_header X-Forwarded-Proto $scheme;` (never `$proxy_add_x_forwarded_for` or raw `$http_x_forwarded_proto`). Django uses `DJANGO_NUM_PROXIES=1` (`REST_FRAMEWORK["NUM_PROXIES"]`), disables `USE_X_FORWARDED_HOST`, and sets `SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")` only when `DJANGO_USE_X_FORWARDED_PROTO=True` and `DJANGO_NUM_PROXIES >= 1`. If an additional upstream reverse proxy is ever inserted ahead of Nginx, explicitly configure `set_real_ip_from` / `real_ip_header` and adjust `DJANGO_NUM_PROXIES`.
+- **Shared edge authentication throttling + DRF throttling:** Because DRF `LocMemCache` is process-local per Gunicorn worker, `frontend/nginx.conf` and `frontend/nginx.tls.conf` enforce shared edge throttling on `location ~ ^/api/v1/auth/(?:login|refresh)/?$` via `limit_req_zone $binary_remote_addr zone=auth_per_ip:10m rate=15r/s;` with `burst=30 nodelay` (NAT-safe for shared lab IPs) returning JSON HTTP `429` with `Retry-After: 2` (`@auth_rate_limited`). Process-local DRF `ScopedRateThrottle` additionally protects `LoginView` (`AUTH_LOGIN_THROTTLE_RATE=30/min`), `RefreshView` (`AUTH_REFRESH_THROTTLE_RATE=60/min`), password-reset endpoints, all `AllowAny` search views (`RETRIEVAL_SEARCH_THROTTLE_RATE=60/min`), legacy `AssistantPlanView` (`ASSISTANT_PLAN_THROTTLE_RATE=30/min`), and Q&A endpoints (`15/min`). `frontend/src/api/client.js` preserves tokens and avoids logout/retry loops on `429` and `5xx` responses.
+- **Security headers:** `server_tokens off`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` (with `proxy_hide_header X-Frame-Options` preventing duplicate upstream headers), and `Referrer-Policy: strict-origin-when-cross-origin` are applied consistently across normal, static/asset, and error responses.
+
+## 7. Concurrency Enforcement & Migration Ownership
 
 - **Why `backend-qa` uses exactly 1 worker process:** Q&A admission control is process-local and thread-safe (`threading.Condition` tracking active and waiting counts with idempotent single-release slot leases). Running `--workers 1 --worker-class gthread` guarantees the configured `QA_MAX_CONCURRENT` and `QA_MAX_WAITING` limits hold across the entire `backend-qa` service without introducing Redis or external coordinators. On `backend-qa` (`BACKEND_SERVICE_ROLE=qa`), `config.settings_prod` validates `QA_GUNICORN_THREADS >= QA_MAX_CONCURRENT + QA_MAX_WAITING + 2` and rejects worker overrides (`QA_GUNICORN_WORKERS`, `WEB_CONCURRENCY`, or `GUNICORN_CMD_ARGS` `-w`/`--workers` != `1`) before Gunicorn serves traffic.
 - **Global Nginx Q&A connection limit:** `frontend/nginx.conf` declares `limit_conn_zone $server_name zone=qa_global_conn:10m;` in the `http` context (using `$server_name`, **not** `$binary_remote_addr`, so NAT-shared lab clients are neither unfairly blocked per-IP nor able to bypass aggregate capacity across multiple IPs) and applies `limit_conn qa_global_conn 5;` **only** to the exact four Q&A routes (`/api/v1/assistant/(v2/)?(ask|plan)/?`), never to `/api/v1/health/`, `/api/v1/faculty/`, `/api/v1/publications/`, or other routes. With defaults `QA_MAX_CONCURRENT=2`, `QA_MAX_WAITING=2`, and `QA_GUNICORN_THREADS=6`: `5` allows 2 active + 2 waiting + 1 request to reach Django's structured `503`, while reserving 1 thread for direct Docker container healthchecks (which hit `backend-qa:8000` bypassing Nginx). Because `nginxinc/nginx-unprivileged` does not expand arbitrary env vars in static `nginx.conf`, update `limit_conn qa_global_conn` manually whenever `QA_MAX_CONCURRENT + QA_MAX_WAITING` changes. Note that `limit_conn` counts active Nginx request-processing connections (depending on HTTP protocol and connection behavior), so treat `5` as a coarse edge cap rather than an exact application-request counter.
@@ -133,7 +243,7 @@ Health checks:
 - **Migration & collectstatic ownership:** `backend-migrate` is the sole container running `migrate --noinput` and `collectstatic --noinput` (with `restart: "no"`). Both `backend-web` and `backend-qa` wait for `backend-migrate` (`service_completed_successfully`). `backend-web` mounts `backend_staticfiles` read-only (`:ro`), and `backend-qa` does not mount it at all.
 - **DB connection hygiene:** `backend-qa` enforces `DB_CONN_MAX_AGE=0`, and Q&A Ollama callers close idle non-atomic DB connections immediately before blocking on Ollama HTTP calls.
 
-## 7. Timeout Hierarchy
+## 8. Timeout Hierarchy
 
 | Layer | Connect | Read / Budget | Rationale |
 |---|---:|---:|---|
@@ -153,9 +263,24 @@ Health checks:
 
 Note: If you raise `QA_QUEUE_WAIT_SECONDS` substantially above `2.0s` (e.g., toward `30s`), raise Nginx `proxy_read_timeout` and `backend-qa` Gunicorn `--timeout` proportionally so `QA_QUEUE_WAIT_SECONDS + 90s < proxy_read_timeout < gunicorn_timeout`.
 
-## 8. Diagnosing Ollama & NLP Outages + Linux Host Connectivity
+## 9. Diagnosing Startup, Health, Ollama & NLP Outages + Linux Host Connectivity
 
-Ollama runs on the Docker host (not inside Docker Compose). Only `backend-qa` configures `extra_hosts: ["host.docker.internal:host-gateway"]` for Linux compatibility; keep port `11434` bound/firewalled so it is not accessible directly from the department LAN.
+Ollama runs on the Docker host (not inside Docker Compose). Only `backend-qa` configures `extra_hosts: ["host.docker.internal:host-gateway"]` for Linux compatibility; keep port `11434` bound/firewalled so it is not accessible directly from the department LAN. **Django never calls Ollama `/api/tags` during import or startup**, so `backend-web`, `backend-qa`, `/api/v1/health/`, and ordinary portal APIs continue working even while Ollama is stopped.
+
+Run the read-only preflight script to verify env configuration and (optionally) confirm configured Ollama models exist without pulling:
+
+```bash
+# Portal + TLS config check (does NOT contact Ollama)
+./scripts/preflight_check.sh --env-file .env.prod --tls
+
+# Include read-only Ollama /api/tags verification for configured models
+./scripts/preflight_check.sh --env-file .env.prod --tls --check-ollama
+```
+
+- **Missing model reported by `--check-ollama`:** Run `ollama pull <model>` manually on the host (exact tag matching `OLLAMA_ANSWER_MODEL` / `QUERY_PLANNER_OLLAMA_MODEL`), then re-run `--check-ollama`.
+- **Startup failure with `ImproperlyConfigured`:** Check which setting name is named in `docker compose logs backend-web backend-qa` (secret values are never printed).
+- **TLS startup failure:** Confirm `TLS_CERT_FILE` and `TLS_KEY_FILE` exist on the host, are non-empty, and are readable by `gid 101` (`root:101`, mode `0640`).
+- **Health check returning `301` or `400`:** Ensure `DJANGO_ALLOWED_HOSTS` includes `127.0.0.1`, `backend-web`, and `backend-qa`; internal HTTP `/healthz` (Nginx) and `/api/v1/health/` (Django `SECURE_REDIRECT_EXEMPT`) never redirect.
 
 Quick diagnostics:
 
@@ -173,7 +298,7 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml exec backend-qa p
 docker compose --env-file .env.prod -f docker-compose.prod.yml exec nlp python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8001/health/ready/', timeout=3).read().decode())"
 ```
 
-## 9. Repeatable Stage A Load-Test Procedure
+## 10. Repeatable Stage A Load-Test Procedure
 
 Use `scripts/load_test_stage_a.py` (explicit `--base-url` required; read-only against portal endpoints; Q&A/NLP POSTs require explicit opt-in flags). Run `docker stats` in a second terminal to capture CPU and RAM during each scenario:
 
@@ -198,7 +323,7 @@ For deterministic end-to-end saturation verification with a delayed mock Ollama 
 python scripts/test_stage_a_saturation.py
 ```
 
-## 10. Security & Static/Media Notes
+## 11. Security & Static/Media Notes
 
 - **No paper/file uploads:** ResearchLens stores metadata and external links only; no `MEDIA_ROOT` volume is required.
 - **Static files:** Collected once by `backend-migrate` into `STATIC_ROOT=/app/staticfiles`, mounted read-only by `backend-web` and Nginx (`/var/www/static/`).

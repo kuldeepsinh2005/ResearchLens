@@ -26,6 +26,8 @@ class AssistantPlanView(APIView):
     """
 
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "assistant_plan"
 
     def post(self, request):
         data = request.data if isinstance(request.data, dict) else {}

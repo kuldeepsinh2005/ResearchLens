@@ -202,6 +202,8 @@ def _check_qa_startup_rejection() -> None:
                 "DJANGO_DEBUG=False",
                 "-e",
                 "DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1,backend-qa",
+                "-e",
+                "POSTGRES_PASSWORD=sat-only-not-real-password-12345",
                 *extra_env,
                 "researchlens-backend:prod",
                 "python",

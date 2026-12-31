@@ -65,7 +65,11 @@ from departments.models import Department
 from faculty.models import FacultyProfile
 from publications.author_matching import author_names_match_for_slot, normalize_person_name
 from publications.models import ApprovalStatus, Publication, PublicationAuthor, PublicationEmbedding
-from publications.retrieval import get_active_public_faculty_queryset
+from publications.retrieval import (
+    _get_configured_dimensions,
+    _get_configured_model,
+    get_active_public_faculty_queryset,
+)
 from publications.services import get_public_publications_queryset
 
 logger = logging.getLogger(__name__)
@@ -1563,18 +1567,26 @@ def _tool_find_similar_faculty(args: dict[str, Any], book: _CitationBook, exec_c
                         terms_by_fac[fk][t] += 2
 
         # Compute each faculty member's approved publication-embedding centroid (zero surname/dept bias!).
+        active_model = _get_configured_model()
+        expected_dim = _get_configured_dimensions()
         pub_vecs: dict[str, list[float]] = {}
         if all_pub_ids:
-            for pid, emb in PublicationEmbedding.objects.filter(publication_id__in=list(all_pub_ids)).values_list("publication_id", "embedding"):
-                if emb is not None:
-                    pub_vecs[str(pid)] = [float(x) for x in emb]
+            for pid, emb in PublicationEmbedding.objects.filter(
+                publication_id__in=list(all_pub_ids),
+                model_name=active_model,
+            ).values_list("publication_id", "embedding"):
+                if emb is None:
+                    continue
+                vec = [float(x) for x in emb]
+                if len(vec) != expected_dim or not all(math.isfinite(x) for x in vec):
+                    continue
+                pub_vecs[str(pid)] = vec
         centroids: dict[str, list[float]] = {}
         for fk, pids in pubs_by_fac.items():
             vecs = [pub_vecs[pk] for pk in pids if pk in pub_vecs]
             if not vecs:
                 continue
-            dim = len(vecs[0])
-            mean_v = [sum(v[d] for v in vecs) / len(vecs) for d in range(dim)]
+            mean_v = [sum(v[d] for v in vecs) / len(vecs) for d in range(expected_dim)]
             norm = math.sqrt(sum(x * x for x in mean_v))
             if norm > 0:
                 centroids[fk] = [x / norm for x in mean_v]

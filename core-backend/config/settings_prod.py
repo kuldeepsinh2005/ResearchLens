@@ -2,13 +2,21 @@
 
 Imports the established base settings unchanged and applies explicit,
 environment-driven production configuration without altering development defaults.
+Never makes outbound network calls (e.g. Ollama /api/tags) during import/startup.
 """
 
 import os
 
 from django.core.exceptions import ImproperlyConfigured
 
-from .env_validation import validate_qa_gunicorn_config
+from .env_validation import (
+    parse_int_env,
+    validate_allowed_hosts,
+    validate_db_password,
+    validate_http_url,
+    validate_origin_list,
+    validate_qa_gunicorn_config,
+)
 from .settings import *  # noqa: F401, F403
 
 
@@ -40,31 +48,75 @@ if not DEBUG:
             "DJANGO_SECRET_KEY must be set to a strong random value (at least 32 characters) in production."
         )
 
-ALLOWED_HOSTS = _env_csv("DJANGO_ALLOWED_HOSTS")
-if not DEBUG and (not ALLOWED_HOSTS or "*" in ALLOWED_HOSTS):
-    raise ImproperlyConfigured(
-        "DJANGO_ALLOWED_HOSTS must list explicit hostnames in production (wildcards are not allowed)."
-    )
+    db_pwd_source = "DATABASE_URL" if os.getenv("DATABASE_URL", "").strip() else "POSTGRES_PASSWORD"
+    try:
+        validate_db_password(DATABASES["default"].get("PASSWORD", ""), name=db_pwd_source)
+    except ValueError as exc:
+        raise ImproperlyConfigured(str(exc)) from exc
 
-CSRF_TRUSTED_ORIGINS = _env_csv("DJANGO_CSRF_TRUSTED_ORIGINS")
-CORS_ALLOWED_ORIGINS = _env_csv("CORS_ALLOWED_ORIGINS")
+    try:
+        ALLOWED_HOSTS = validate_allowed_hosts(_env_csv("DJANGO_ALLOWED_HOSTS"))
+    except ValueError as exc:
+        raise ImproperlyConfigured(str(exc)) from exc
+else:
+    ALLOWED_HOSTS = _env_csv("DJANGO_ALLOWED_HOSTS")
 
-# Static files collected into STATIC_ROOT and served read-only by Nginx.
-STATIC_ROOT = BASE_DIR / "staticfiles"
+# Reverse-proxy & TLS security flags (direct LAN Nginx edge proxy defaults to 1 trusted hop).
+try:
+    DJANGO_NUM_PROXIES = parse_int_env("DJANGO_NUM_PROXIES", 1, min_value=0, max_value=5)
+    SECURE_HSTS_SECONDS = parse_int_env("DJANGO_SECURE_HSTS_SECONDS", 0, min_value=0, max_value=63072000)
+except ValueError as exc:
+    raise ImproperlyConfigured(str(exc)) from exc
 
-# Reverse-proxy & TLS security flags (configurable so local HTTP validation works
-# without silently breaking; enable these when terminating HTTPS in front of Nginx).
-if _env_bool("DJANGO_USE_X_FORWARDED_PROTO", True):
-    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+REST_FRAMEWORK = {
+    **REST_FRAMEWORK,
+    "NUM_PROXIES": DJANGO_NUM_PROXIES,
+}
 
 SECURE_SSL_REDIRECT = _env_bool("DJANGO_SECURE_SSL_REDIRECT", False)
+# Keep internal Docker HTTP health checks (/api/v1/health/) exempt from HTTPS redirect loops.
+SECURE_REDIRECT_EXEMPT = [r"^api/v1/health/?$"]
+USE_X_FORWARDED_HOST = False
+
+if _env_bool("DJANGO_USE_X_FORWARDED_PROTO", True) and DJANGO_NUM_PROXIES >= 1:
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+else:
+    SECURE_PROXY_SSL_HEADER = None
+
 SESSION_COOKIE_SECURE = _env_bool("DJANGO_SESSION_COOKIE_SECURE", False)
 CSRF_COOKIE_SECURE = _env_bool("DJANGO_CSRF_COOKIE_SECURE", False)
-SECURE_HSTS_SECONDS = int(os.getenv("DJANGO_SECURE_HSTS_SECONDS", "0"))
 SECURE_HSTS_INCLUDE_SUBDOMAINS = _env_bool("DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS", False)
 SECURE_HSTS_PRELOAD = _env_bool("DJANGO_SECURE_HSTS_PRELOAD", False)
 SECURE_CONTENT_TYPE_NOSNIFF = True
 X_FRAME_OPTIONS = "DENY"
+
+try:
+    CSRF_TRUSTED_ORIGINS = validate_origin_list(
+        "DJANGO_CSRF_TRUSTED_ORIGINS",
+        _env_csv("DJANGO_CSRF_TRUSTED_ORIGINS"),
+        require_https=(not DEBUG and SECURE_SSL_REDIRECT),
+    )
+    CORS_ALLOWED_ORIGINS = validate_origin_list(
+        "CORS_ALLOWED_ORIGINS",
+        _env_csv("CORS_ALLOWED_ORIGINS"),
+        require_https=False,
+    )
+    if not DEBUG:
+        OLLAMA_BASE_URL = validate_http_url("OLLAMA_BASE_URL", OLLAMA_BASE_URL)
+        NLP_SERVICE_URL = validate_http_url("NLP_SERVICE_URL", NLP_SERVICE_URL)
+except ValueError as exc:
+    raise ImproperlyConfigured(str(exc)) from exc
+
+if not DEBUG:
+    if not OLLAMA_ANSWER_MODEL:
+        raise ImproperlyConfigured("OLLAMA_ANSWER_MODEL must be explicitly set and non-empty in production.")
+    if not QUERY_PLANNER_OLLAMA_MODEL:
+        raise ImproperlyConfigured(
+            "QUERY_PLANNER_OLLAMA_MODEL must be explicitly set and non-empty in production."
+        )
+
+# Static files collected into STATIC_ROOT and served read-only by Nginx.
+STATIC_ROOT = BASE_DIR / "staticfiles"
 
 # Enforce backend-qa single-worker and Gunicorn thread headroom invariants strictly
 # on the dedicated production backend-qa service (never on backend-web, migrate, or dev).

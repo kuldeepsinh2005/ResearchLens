@@ -693,11 +693,23 @@ class ManualSubmitCreateSerializer(serializers.Serializer):
         return value
 
 
+MAX_DISCOVERY_BIBTEX_CHARS = 512 * 1024
+MAX_DISCOVERY_RECORDS = 200
+
+
 class DiscoveryPreviewSerializer(serializers.Serializer):
     """Validate BibTeX or structured JSON discovery payload (mutually exclusive)."""
 
-    bibtex = serializers.CharField(required=False, allow_blank=False)
-    records = serializers.ListField(required=False, allow_empty=False)
+    bibtex = serializers.CharField(
+        required=False,
+        allow_blank=False,
+        max_length=MAX_DISCOVERY_BIBTEX_CHARS,
+    )
+    records = serializers.ListField(
+        required=False,
+        allow_empty=False,
+        max_length=MAX_DISCOVERY_RECORDS,
+    )
 
     def validate(self, attrs):
         has_bibtex = "bibtex" in attrs

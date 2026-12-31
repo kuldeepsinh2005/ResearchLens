@@ -34,10 +34,14 @@ GENERIC_PASSWORD_RESET_MESSAGE = (
 class LoginView(TokenObtainPairView):
     permission_classes = [AllowAny]
     serializer_class = ResearchLensTokenObtainPairSerializer
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth_login"
 
 
 class RefreshView(TokenRefreshView):
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth_refresh"
 
 
 class MeView(APIView):
