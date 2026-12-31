@@ -8,6 +8,7 @@ import os
 
 from django.core.exceptions import ImproperlyConfigured
 
+from .env_validation import validate_qa_gunicorn_config
 from .settings import *  # noqa: F401, F403
 
 
@@ -64,3 +65,15 @@ SECURE_HSTS_INCLUDE_SUBDOMAINS = _env_bool("DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAIN
 SECURE_HSTS_PRELOAD = _env_bool("DJANGO_SECURE_HSTS_PRELOAD", False)
 SECURE_CONTENT_TYPE_NOSNIFF = True
 X_FRAME_OPTIONS = "DENY"
+
+# Enforce backend-qa single-worker and Gunicorn thread headroom invariants strictly
+# on the dedicated production backend-qa service (never on backend-web, migrate, or dev).
+if os.getenv("BACKEND_SERVICE_ROLE", "").strip().lower() == "qa":
+    try:
+        validate_qa_gunicorn_config(
+            os.environ,
+            max_concurrent=QA_MAX_CONCURRENT,
+            max_waiting=QA_MAX_WAITING,
+        )
+    except ValueError as exc:
+        raise ImproperlyConfigured(str(exc)) from exc

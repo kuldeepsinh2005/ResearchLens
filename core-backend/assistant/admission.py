@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import logging
 import math
 import threading
 import time
@@ -21,6 +22,8 @@ from rest_framework import status
 from rest_framework.response import Response
 
 from config.env_validation import validate_float_value, validate_int_value
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_QA_MAX_CONCURRENT: int = 2
 DEFAULT_QA_MAX_WAITING: int = 2
@@ -60,7 +63,18 @@ class _QAAdmissionLease:
             self._released = True
             if self._controller._active > 0:
                 self._controller._active -= 1
+            active = self._controller._active
+            waiting = self._controller._waiting
+            max_c = self._controller.max_concurrent
+            max_w = self._controller.max_waiting
             self._controller._cond.notify()
+        logger.info(
+            "qa_admission event=released active=%d waiting=%d max_concurrent=%d max_waiting=%d",
+            active,
+            waiting,
+            max_c,
+            max_w,
+        )
 
 
 class _QAAdmissionController:
@@ -90,24 +104,58 @@ class _QAAdmissionController:
         with self._cond:
             if self._active < self.max_concurrent:
                 self._active += 1
-                return _QAAdmissionLease(self)
-
-            if self._waiting >= self.max_waiting:
+                active, waiting = self._active, self._waiting
+                acquired_immediate = True
+            elif self._waiting >= self.max_waiting:
+                active, waiting = self._active, self._waiting
+                logger.warning(
+                    "qa_admission event=rejected_queue_full active=%d waiting=%d max_concurrent=%d max_waiting=%d",
+                    active,
+                    waiting,
+                    self.max_concurrent,
+                    self.max_waiting,
+                )
                 raise QAOverloadedError(retry_after=retry_after)
-
-            self._waiting += 1
-            deadline = time.monotonic() + self.queue_wait_seconds
-            try:
-                while True:
-                    if self._active < self.max_concurrent:
-                        self._active += 1
-                        return _QAAdmissionLease(self)
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
-                        raise QAOverloadedError(retry_after=retry_after)
-                    self._cond.wait(timeout=remaining)
-            finally:
-                self._waiting -= 1
+            else:
+                acquired_immediate = False
+                self._waiting += 1
+                logger.info(
+                    "qa_admission event=queued active=%d waiting=%d max_concurrent=%d max_waiting=%d",
+                    self._active,
+                    self._waiting,
+                    self.max_concurrent,
+                    self.max_waiting,
+                )
+                deadline = time.monotonic() + self.queue_wait_seconds
+                try:
+                    while True:
+                        if self._active < self.max_concurrent:
+                            self._active += 1
+                            active = self._active
+                            waiting = self._waiting - 1
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            logger.warning(
+                                "qa_admission event=rejected_queue_timeout active=%d waiting=%d max_concurrent=%d max_waiting=%d",
+                                self._active,
+                                self._waiting - 1,
+                                self.max_concurrent,
+                                self.max_waiting,
+                            )
+                            raise QAOverloadedError(retry_after=retry_after)
+                        self._cond.wait(timeout=remaining)
+                finally:
+                    self._waiting -= 1
+        logger.info(
+            "qa_admission event=%s active=%d waiting=%d max_concurrent=%d max_waiting=%d",
+            "acquired" if acquired_immediate else "acquired_after_wait",
+            active,
+            waiting,
+            self.max_concurrent,
+            self.max_waiting,
+        )
+        return _QAAdmissionLease(self)
 
     def snapshot(self) -> dict[str, int | float]:
         with self._cond:

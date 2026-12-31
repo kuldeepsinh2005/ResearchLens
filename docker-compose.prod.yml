@@ -177,7 +177,9 @@ services:
     restart: unless-stopped
     environment:
       <<: *backend-environment
+      BACKEND_SERVICE_ROLE: "qa"
       DB_CONN_MAX_AGE: "0"
+      QA_GUNICORN_THREADS: "${QA_GUNICORN_THREADS:-6}"
     command:
       - gunicorn
       - config.wsgi:application
