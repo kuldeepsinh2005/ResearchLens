@@ -205,3 +205,4 @@ python scripts/test_stage_a_saturation.py
 - **Non-root containers:** `backend-migrate`/`backend-web`/`backend-qa` (`uid 10001`), `nlp` (`uid 10001`), and `frontend` (`nginxinc/nginx-unprivileged`, `uid 101`) all run as non-root users.
 - **No secrets in image layers:** `VITE_API_URL=/api/v1` is a public relative path; all credentials are runtime environment variables only.
 - **Never run `docker compose down -v`** against an environment holding data you want to keep.
+- **Backups, restore drills, systemd scheduling & log rotation:** See [BACKUP_AND_RECOVERY.md](./BACKUP_AND_RECOVERY.md).

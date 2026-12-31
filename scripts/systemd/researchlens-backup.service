@@ -1,0 +1,15 @@
+[Unit]
+Description=ResearchLens automated PostgreSQL backup
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=researchlens-backup
+Group=docker
+UMask=0077
+EnvironmentFile=/etc/researchlens/backup.env
+ExecStart=/opt/researchlens/scripts/backup.sh
+TimeoutStartSec=900
+StandardOutput=journal
+StandardError=journal

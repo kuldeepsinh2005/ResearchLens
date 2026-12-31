@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily automated PostgreSQL backup timer for ResearchLens
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+Unit=researchlens-backup.service
+
+[Install]
+WantedBy=timers.target
